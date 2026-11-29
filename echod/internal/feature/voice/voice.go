@@ -102,6 +102,8 @@ type Voice struct {
 	xiaozhiSlot atomic.Int32
 
 	wakeCalls wakeCallSelects // Call on wake word (wakecall_select.go)
+
+	backendSlots backendSlotSelects // Assistant on wake word (backendslot_select.go)
 }
 
 var (
@@ -221,22 +223,26 @@ func build() *Voice {
 
 func (v *Voice) Name() string { return "conversation" }
 
-// Entities is the switch, and Call on wake word for each wake word. The satellite itself is not
-// here: it is the connection's own, and a pipeline has no entity to be.
+// Entities is the switch, and Call on wake word and Assistant on wake word for each wake word. The
+// satellite itself is not here: it is the connection's own, and a pipeline has no entity to be.
 func (v *Voice) Entities() []esphome.Entity {
 	out := []esphome.Entity{v.backend}
 	for _, sel := range v.wakeCallSelects() {
 		out = append(out, sel)
 	}
+	for _, sel := range v.backendSlotSelects() {
+		out = append(out, sel)
+	}
 	return out
 }
 
-// Restore puts the switch back the way the device was left, and shows each slot's saved call choice,
-// before Home Assistant connects.
+// Restore puts the switch back the way the device was left, and shows each slot's saved call choice and
+// assistant, before Home Assistant connects.
 func (v *Voice) Restore(c config.Config) {
 	v.restore(c)
 	v.wakeCallSelects()
 	v.showWakeCalls()
+	v.backendSlotSelects()
 }
 
 // Actions is voice_effect (ShowEffect).

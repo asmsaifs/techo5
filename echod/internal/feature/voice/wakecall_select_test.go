@@ -44,7 +44,8 @@ func TestWakeCallSelectsSitOnTheirAssistants(t *testing.T) {
 	config.Use(filepath.Join(t.TempDir(), "state.json"))
 	standIn(t)
 	v, sels := wakeCallSelectVoice(t)
-	if len(sels) != 2 || len(v.Entities()) != 3 { // the backend switch and one select for each wake word
+	// the backend switch, one Call on wake word for each wake word, and one Assistant on wake word
+	if len(sels) != 2 || len(v.Entities()) != 5 {
 		t.Fatalf("%d selects, want one for each wake word", len(sels))
 	}
 	for n, sel := range sels {
