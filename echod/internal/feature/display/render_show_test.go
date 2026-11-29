@@ -18,6 +18,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/btaudio"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/houseword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notification"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
@@ -123,6 +124,16 @@ func TestShowScenesDraw(t *testing.T) {
 		"nowplaying-position": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
 			radio:         home.Radio{Playing: true, Now: "Spotify", Title: "Take It Easy", Artist: "Eagles", Music: true},
 			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1}},
+		// A phone over Bluetooth that names its song over AVRCP (#792): the song under the phone's name,
+		// with how far into it the phone is, a bar only to show. One that names nothing has its name alone.
+		"nowplaying-bluetooth": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
+			radio:         home.Radio{Playing: true, Now: media.BluetoothPrefix + "Redmi 12", Title: "Take It Easy", Artist: "Eagles", Album: "Eagles", Music: true},
+			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1}},
+		"nowplaying-modern-bluetooth": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky,
+			radio:         home.Radio{Playing: true, Now: media.BluetoothPrefix + "Redmi 12", Title: "Take It Easy", Artist: "Eagles", Album: "Eagles", Music: true},
+			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1}},
+		"nowplaying-bluetooth-unnamed": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
+			radio: home.Radio{Playing: true, Now: media.BluetoothPrefix + "Redmi 12", Music: true}},
 		"nowplaying-seekbar": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky, libraryWord: "Library", queue: true, seek: true,
 			radio:         home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true},
 			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1},
@@ -150,6 +161,9 @@ func TestShowScenesDraw(t *testing.T) {
 		"weather-partly-night": {now: at, phase: "idle", weather: home.Weather{Condition: home.PartlyCloudyNight, Temp: "58°"}, forecast: week, showWeather: true},
 		"weather-clear-night":  {now: at, phase: "idle", weather: home.Weather{Condition: "clear-night", Temp: "58°"}, forecast: week, showWeather: true},
 		"setup-ask":            {now: at, phase: "idle", weather: sky, setupAsking: true},
+		// Another device offering its house word (#786): the code to compare, and the same two answers.
+		"house-word-ask": {now: at, phase: "idle", weather: sky, setupAsking: true,
+			join: houseword.Ask{ID: "1", From: "Kitchen", Code: "042 917"}},
 		// Record wake word: asked for on the setup page, a take to say now, and one not heard and asked again.
 		"record-word-armed": {now: at, phase: "idle", weather: sky, setupAsking: true,
 			takes: takes.Card{ID: 2, Phase: takes.Armed, Run: true, Take: 1, Of: 20, Gap: 3 * time.Second}},

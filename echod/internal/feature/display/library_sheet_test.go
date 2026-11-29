@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"image"
@@ -553,13 +554,15 @@ func TestTheLibraryLeavesAfterAPlay(t *testing.T) {
 }
 
 // With Music Assistant set up and a queue to name, the shuffle is set through Music Assistant's own
-// player_queues/shuffle before the play goes to Home Assistant, and Home Assistant's shuffle_set is not
-// asked; a server that refuses it leaves Home Assistant's to try.
+// player_queues/shuffle and the play goes to it too, saying shuffled or not, since Music Assistant
+// switches the shuffle off again for an album otherwise (#762); Home Assistant's shuffle_set is not
+// asked. A server that refuses the play leaves it to Home Assistant, and one that refuses the shuffle
+// leaves both to Home Assistant.
 func TestTheLibraryShufflesThroughMusicAssistant(t *testing.T) {
 	noLibrary(t)
 	var mu sync.Mutex
 	var events []string
-	refuse := false
+	refuse := map[string]bool{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Command string         `json:"command"`
@@ -567,8 +570,12 @@ func TestTheLibraryShufflesThroughMusicAssistant(t *testing.T) {
 		}
 		json.NewDecoder(r.Body).Decode(&body)
 		mu.Lock()
-		events = append(events, fmt.Sprintf("ma %s %v %v", body.Command, body.Args["queue_id"], body.Args["shuffle_enabled"]))
-		no := refuse
+		if body.Command == "player_queues/play_media" {
+			events = append(events, fmt.Sprintf("ma %s %v %v %v %v", body.Command, body.Args["queue_id"], body.Args["media"], body.Args["option"], body.Args["shuffle"]))
+		} else {
+			events = append(events, fmt.Sprintf("ma %s %v %v", body.Command, body.Args["queue_id"], body.Args["shuffle_enabled"]))
+		}
+		no := refuse[body.Command]
 		mu.Unlock()
 		if no {
 			w.WriteHeader(http.StatusForbidden)
@@ -593,17 +600,104 @@ func TestTheLibraryShufflesThroughMusicAssistant(t *testing.T) {
 	album := libEntries("album", 1)[0]
 	d.libPlay("media_player.ma_kitchen", album, "album", true, libEnqueueReplace)
 	waitUntil(t, "a play", func() bool { return strings.Contains(got(), "play_media") })
-	if want := "ma player_queues/shuffle up0a1b2c3d true; ha music_assistant.play_media"; got() != want {
+	want := fmt.Sprintf("ma player_queues/shuffle up0a1b2c3d true; ma player_queues/play_media up0a1b2c3d %s replace true", album.URI)
+	if got() != want {
 		t.Errorf("asked %q, want %q", got(), want)
 	}
 
 	mu.Lock()
-	events, refuse = nil, true
+	events, refuse = nil, map[string]bool{"player_queues/play_media": true}
+	mu.Unlock()
+	d.libPlay("media_player.ma_kitchen", album, "album", true, libEnqueueReplace)
+	waitUntil(t, "a play", func() bool { return strings.Contains(got(), "ha music_assistant.play_media") })
+	want = fmt.Sprintf("ma player_queues/shuffle up0a1b2c3d true; ma player_queues/play_media up0a1b2c3d %s replace true; ha music_assistant.play_media", album.URI)
+	if got() != want {
+		t.Errorf("play refused, asked %q, want %q", got(), want)
+	}
+
+	mu.Lock()
+	events, refuse = nil, map[string]bool{"player_queues/shuffle": true, "player_queues/play_media": true}
 	mu.Unlock()
 	d.libPlay("media_player.ma_kitchen", album, "album", false, libEnqueueReplace)
 	waitUntil(t, "a play", func() bool { return strings.Contains(got(), "play_media") })
 	if want := "ma player_queues/shuffle up0a1b2c3d false; ha media_player.shuffle_set; ha music_assistant.play_media"; got() != want {
 		t.Errorf("refused, asked %q, want %q", got(), want)
+	}
+}
+
+// A play through Music Assistant that times out may have been taken, only slow to be answered: Home
+// Assistant's play is not asked for on top of it, which would play the album again, in order. A play
+// Music Assistant refuses still goes to Home Assistant (above).
+func TestALibraryPlayThatTimesOutIsNotPlayedAgain(t *testing.T) {
+	noLibrary(t)
+	var mu sync.Mutex
+	var events []string
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Command string `json:"command"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		events = append(events, "ma "+body.Command)
+		mu.Unlock()
+		if body.Command == "player_queues/play_media" {
+			<-release
+		}
+		w.Write([]byte(`null`))
+	}))
+	defer srv.Close()
+	defer close(release)
+	libClient = func() (musicassistant.Client, bool) { return musicassistant.Client{URL: srv.URL, Token: "tok"}, true }
+	libQueueOf = func(string) string { return "up0a1b2c3d" }
+	prev, prevAfter, prevWait := sheetTap, libAfter, libQueueWait
+	sheetTap = func(a dashboard.Action) {
+		mu.Lock()
+		events = append(events, "ha "+a.Service)
+		mu.Unlock()
+	}
+	libAfter = func(_ time.Duration, f func()) *time.Timer { f(); return nil }
+	libQueueWait = 50 * time.Millisecond
+	t.Cleanup(func() { sheetTap, libAfter, libQueueWait = prev, prevAfter, prevWait })
+	got := func() string { mu.Lock(); defer mu.Unlock(); return strings.Join(events, "; ") }
+
+	if !libQueuePlay("media_player.ma_kitchen", []string{"library://album/1"}, true) {
+		t.Fatal("a play that timed out after it was sent is left for Home Assistant to play again")
+	}
+	d := &Display{poke: make(chan struct{}, 1)}
+	album := libEntries("album", 1)[0]
+	d.libPlay("media_player.ma_kitchen", album, "album", true, libEnqueueReplace)
+	waitUntil(t, "a play", func() bool { return strings.Count(got(), "play_media") >= 2 })
+	time.Sleep(4 * libQueueWait)
+	if strings.Contains(got(), "ha music_assistant.play_media") {
+		t.Errorf("asked %q: Home Assistant played it again after the timeout", got())
+	}
+}
+
+// A Music Assistant that cannot be reached at all, its connection timing out before the play is sent,
+// played nothing: Home Assistant's play is the one that goes.
+func TestALibraryPlayThatNeverWentFallsBack(t *testing.T) {
+	noLibrary(t)
+	// TEST-NET-1: never answers, so the connection is still being made when the wait runs out (or is
+	// refused at once where the network says so): either way the play never went.
+	libClient = func() (musicassistant.Client, bool) {
+		return musicassistant.Client{URL: "http://192.0.2.1:8095", Token: "tok"}, true
+	}
+	libQueueOf = func(string) string { return "up0a1b2c3d" }
+	prevWait := libQueueWait
+	libQueueWait = 100 * time.Millisecond
+	t.Cleanup(func() { libQueueWait = prevWait })
+	if libQueuePlay("media_player.ma_kitchen", []string{"library://album/1"}, true) {
+		t.Fatal("a play that never reached Music Assistant was taken as played")
+	}
+	// The rule itself: a timeout counts only once the play went.
+	for _, err := range []error{context.DeadlineExceeded, fmt.Errorf("music assistant did not answer: %w", context.DeadlineExceeded)} {
+		if libTakenAsPlayed(err, false) || !libTakenAsPlayed(err, true) {
+			t.Errorf("%v: taken unsent %v, sent %v", err, libTakenAsPlayed(err, false), libTakenAsPlayed(err, true))
+		}
+	}
+	if libTakenAsPlayed(errors.New("music assistant answered 403 Forbidden"), true) {
+		t.Error("a refusal was taken as played")
 	}
 }
 

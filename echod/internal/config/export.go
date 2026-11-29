@@ -405,6 +405,8 @@ func KeepOwn(c *Config, from Config) {
 	c.Wake.Stop.ID = from.Wake.Stop.ID
 	c.Wake.OnHA.Stream, c.Wake.OnHA.Confirm = from.Wake.OnHA.Stream, from.Wake.OnHA.Confirm
 	c.Wake.KeepClips = from.Wake.KeepClips
+	// Where each wake word came from, which says where somebody is in the room.
+	c.Wake.SendDirection = from.Wake.SendDirection
 	// Where kept clips are uploaded to, and with what token: the device's own, never a file's.
 	c.Wake.Send = from.Wake.Send
 	c.Presence.On, c.Presence.Gestures = from.Presence.On, from.Presence.Gestures
@@ -453,6 +455,9 @@ func KeepOwn(c *Config, from Config) {
 	// Home Assistant. Neither is a restore's to turn on: Sendspin is on by default, so a file from before
 	// it was turned off would turn it back on.
 	c.Sendspin = from.Sendspin
+	// Cast from a phone holds a port open that takes pictures and sound from the network (#670): turned
+	// on here, never by a file. A restore that turned it on would also make a new key and open the port.
+	c.Cast.Enabled = from.Cast.Enabled
 	// Snapcast dials out to a server and plays whatever it sends: which server, and whether at all, is the
 	// device's own, not a file's from a device in another house.
 	c.Snapcast = from.Snapcast

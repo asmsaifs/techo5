@@ -16,6 +16,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/houseword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/remind"
@@ -74,6 +75,11 @@ func (r *roundRenderer) timeLine(now time.Time, baseline int) {
 const ampmEdge = 48
 
 type roundScene struct {
+	// addonPage is an add-on's page, when one is up and nothing more pressing is; addonCard the newest
+	// add-on's card over the clock face or the night clock (addon_screen_spot.go).
+	addonPage *addonPageView
+	addonCard *addonCardView
+
 	// notifyPulse is how strongly a ringing critical notification pulses red (notifyPulse), 0 for none.
 	notifyPulse float64
 	// firstRunUp is first run still to do (firstrun_spot.go), and firstRun the step it shows.
@@ -229,9 +235,11 @@ type roundScene struct {
 	// setupAsking is the setup page asking something of whoever is at the device: a browser waiting to
 	// be let in, or takes of a word to start or a recording of them running (takes, when nobody is
 	// waiting to be let in). Said on the face so that a request for a press is never something only the
-	// browser knows about.
+	// browser knows about. join is an offer of the house word waiting for an answer here
+	// (feature/houseword), when no browser is waiting to be let in.
 	setupAsking bool
 	takes       takes.Card
+	join        houseword.Ask
 
 	// sunrise is how far the light before an alarm has come, 0 to 1, and sunriseFace whether the sun
 	// is drawn with a face on it.
@@ -273,6 +281,8 @@ type roundScene struct {
 type roundRenderer struct {
 	nightBuf                         *image.RGBA // the night layer kept between frames (nightLayerFor)
 	paint                                        // the canvas, and the settings screen's tap zones
+	addon                            addonDrawn  // the add-on page's and card's layouts, and where they were drawn
+	squeeze                          *image.RGBA // a face drawn whole before it is drawn smaller over an add-on's card
 	callDrawn                        bool        // the frame last drawn has the Call button on it; for taps
 	clock, title, body, small, label font.Face
 	tiny                             font.Face
@@ -375,6 +385,8 @@ func (r *roundRenderer) draw(s roundScene) {
 	}
 	r.videoOver = image.Rectangle{}
 	r.setCaptionsAt(image.Rectangle{}) // until a frame draws them (render_cue_spot.go)
+	// Where an add-on's page or card was is nothing to tap once something else is drawn there.
+	r.addonForget(&r.addon, s.addonPage == nil, s.addonCard == nil)
 	// A video is over everything it is not covered by (video_spot.go decides which): the picture is
 	// the face, with no rim.
 	if s.showVideo {
@@ -399,6 +411,7 @@ func (r *roundRenderer) draw(s roundScene) {
 	// The red night clock is the whole face: nothing else, not even the rim, is drawn over it.
 	if s.nightClockFace() {
 		r.nightFace(s)
+		r.addonCardSpot(s)
 		return
 	}
 
@@ -424,9 +437,12 @@ func (r *roundRenderer) draw(s roundScene) {
 		return
 	}
 	if s.setupAsking {
-		if s.takes.Up() {
+		switch {
+		case s.takes.Up():
 			r.takesFace(s)
-		} else {
+		case s.join.Up():
+			r.joinFace(s)
+		default:
 			r.setupAskFace(s)
 		}
 		return
@@ -477,6 +493,10 @@ func (r *roundRenderer) draw(s roundScene) {
 		r.sheetFace(s)
 		return
 	}
+	if s.addonPage != nil {
+		r.addonPageSpot(s)
+		return
+	}
 	// Under the ring menu a finger is on the menu, not on the face it dims.
 	r.press.on = s.press.on && !s.menuOpen
 	r.rim(s)
@@ -520,6 +540,7 @@ func (r *roundRenderer) draw(s roundScene) {
 			r.callButtonFace()
 			r.callDrawn = true
 		}
+		r.addonCardSpot(s)
 	}
 	if s.menuOpen {
 		r.press.on = s.press.on
@@ -589,6 +610,18 @@ func (r *roundRenderer) rim(s roundScene) {
 
 func (r *roundRenderer) clockFace(s roundScene) {
 	defer r.styleNameTag(s)
+	// An add-on's card along the foot of the face: the classic face moves its time and date up clear of
+	// it (classicClockFace); every other face, laid out for the whole circle, is drawn whole and smaller
+	// above the card (addonSqueezed), so nothing of it is under the card.
+	if top := r.addonCardTop(s); top > 0 && (s.style.style() != styleClassic || (clockAtFoot() && footStyle(s.style.style()))) {
+		r.addonSqueezed(top-10, func() { r.clockFaceWhole(s) })
+		return
+	}
+	r.clockFaceWhole(s)
+}
+
+// clockFaceWhole is the clock face in the style in force, laid out for the whole circle.
+func (r *roundRenderer) clockFaceWhole(s roundScene) {
 	if style := s.style.style(); clockAtFoot() && footStyle(style) {
 		r.footClockFace(s, style)
 		return
@@ -604,8 +637,18 @@ func (r *roundRenderer) clockFace(s roundScene) {
 func (r *roundRenderer) classicClockFace(s roundScene) {
 	now := s.now
 	r.alertPill(s.alerts.Here, clockPillY)
-	r.timeLine(now, 240)
-	r.centered(r.small, locale.LongDate(now, screenLang()), 290, colDim)
+	// An add-on's card along the foot of the face: the time and the date move up clear of it, and the
+	// lines that go under the date (the weather, a timer, a missed call) wait under the card.
+	up, under := 0, true
+	if top := r.addonCardTop(s); top > 0 {
+		up, under = max(0, 290+14-top), false
+	}
+	r.timeLine(now, 240-up)
+	r.centered(r.small, locale.LongDate(now, screenLang()), 290-up, colDim)
+	if !under {
+		r.statusWord(s, 118)
+		return
+	}
 
 	line := 332
 	if weatherLine(s.weather) != "" {

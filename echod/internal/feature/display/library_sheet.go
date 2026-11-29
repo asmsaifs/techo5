@@ -4,8 +4,11 @@ package display
 
 import (
 	"context"
+	"errors"
 	"image"
 	"log/slog"
+	"net"
+	"net/http/httptrace"
 	"slices"
 	"strings"
 	"sync"
@@ -1501,9 +1504,18 @@ func (d *Display) libPlay(target string, e musicassistant.Entry, kind string, sh
 		return
 	}
 	putOn.Store(target, e.URI)
+	uris := []string{e.URI}
+	for _, r := range rest {
+		uris = append(uris, r.URI)
+	}
 	go func() {
 		if libQueueShuffle(target, shuffle) {
-			play() // Music Assistant has answered, so the shuffle is set before the play is asked for
+			// Music Assistant has answered, so the shuffle is set before the play is asked for. The play
+			// goes to it too, saying shuffled or not: it switches the shuffle off again for an album
+			// otherwise (#762). Home Assistant's play_media has no way to say it.
+			if !libQueuePlay(target, uris, shuffle) {
+				play()
+			}
 			return
 		}
 		libTap(dashboard.Action{Entity: target, Service: "media_player.shuffle_set", Data: map[string]any{"shuffle": shuffle}})
@@ -1541,6 +1553,58 @@ func libTracksAfter(s libSection, i int) []musicassistant.Entry {
 		}
 	}
 	return rest
+}
+
+// libQueuePlay plays uris on target's queue through Music Assistant's own API, shuffled or in order,
+// and says whether Home Assistant's play_media is to be left alone: Music Assistant played them, or may
+// have. A play that timed out after it was sent may well have been taken, Music Assistant only slow to
+// answer, and Home Assistant's play on top of it would play everything again, and in order, whatever
+// the shuffle. Anything else (a refusal, no connection, a connection that timed out before the play
+// went) is left for Home Assistant to try.
+func libQueuePlay(target string, uris []string, shuffle bool) bool {
+	c, set := libClient()
+	if !set {
+		return false
+	}
+	q := libQueueOf(target)
+	if q == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), libQueueWait)
+	defer cancel()
+	var sent atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(i httptrace.WroteRequestInfo) {
+			if i.Err == nil {
+				sent.Store(true)
+			}
+		},
+	})
+	if err := c.PlayShuffled(ctx, q, uris, shuffle); err != nil {
+		if libTakenAsPlayed(err, sent.Load()) {
+			slog.Warn("dashboard music library play: sent, and no answer in time, taken as played", "err", err)
+			return true
+		}
+		slog.Warn("dashboard music library play", "err", err, "sent", sent.Load())
+		return false
+	}
+	return true
+}
+
+// libQueueWait is how long a play through Music Assistant's API is waited for. A variable for tests.
+var libQueueWait = 10 * time.Second
+
+// libTakenAsPlayed is whether a play that failed with err may have been taken: it timed out after the
+// request was written whole (sent). A timeout connecting, or any other failure, is no play.
+func libTakenAsPlayed(err error, sent bool) bool {
+	if !sent {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // libQueueShuffle sets the shuffle of target's queue through Music Assistant's own API, and says
@@ -1610,13 +1674,26 @@ func (d *Display) libraryKey(k string) {
 }
 
 // tileAction does what a tile's card says. A card that navigates to dashboard.AlarmsPath opens the
-// alarms (#651). One that navigates to dashboard.LibraryPath opens the music library, to play on the
+// alarms (#651). One that navigates to dashboard.WeatherPath or dashboard.RadarPath opens the forecast
+// or the rain map (#772), unless this device is set to no weather, as the weather_show action refuses
+// there. A finger on the dashboard means its screen is already lit, so nothing is lit for it; on the
+// dashboard a tap on the night light opened (dashNight), the page is held over the night as one Home
+// Assistant asks for is (askedAtNight), at the night light's level, or the red night clock would take
+// its place and the tap would seem to close the dashboard. One that navigates to dashboard.LibraryPath opens the music library, to play on the
 // card's media player when it names one; while this device is playing and the card is for its own
 // player, it opens Now Playing instead, which has the library's button.
 func (d *Display) tileAction(t *dashTile) {
 	a := *t.action
 	if a.View == dashboard.AlarmsPath {
 		d.OpenSheet("alarms")
+		return
+	}
+	if a.View == dashboard.WeatherPath || a.View == dashboard.RadarPath {
+		if config.Get().Home.WeatherEntity() != "" {
+			slog.Info("dashboard weather tile", "radar", a.View == dashboard.RadarPath)
+			d.ShowWeather(a.View == dashboard.RadarPath)
+			d.askedAtNight(time.Now())
+		}
 		return
 	}
 	if a.View == dashboard.LibraryPath {

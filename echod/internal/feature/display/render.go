@@ -20,6 +20,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/btaudio"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/houseword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notification"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
@@ -63,6 +64,10 @@ type scene struct {
 	playing bool
 	paused  bool
 	muted   bool
+	// unlitMute is a mute on that no mute light shows: the software mute on the 2nd gen Show 8 on
+	// TECHO5's mainline kernel, whose red light is the button's latch alone (mute.UnlitMute). Show
+	// Microphone off never takes the pill away for it (micOffSaid).
+	unlitMute bool
 	// linkDown is what the device has lost, for the header to say: its Wi-Fi or Home Assistant
 	// (link_status.go). Empty while it has both.
 	linkDown string
@@ -194,7 +199,11 @@ type scene struct {
 	// showDeck is the deck page, deck what it shows (render_deck.go).
 	showDeck bool
 	custom   customView // a custom screen, when custom.name is set (custom_screens.go)
-	deck     deckView
+	// addonPage is an add-on's page, when one is up and nothing more pressing is; addonCard the newest
+	// add-on's card over the clock or the night clock (addon_screen.go).
+	addonPage *addonPageView
+	addonCard *addonCardView
+	deck      deckView
 
 	// alerts are the weather alerts at home and nearby (the clock's badge, the rain map's pills and
 	// outlines); showAlert is the alert page, on alertIdx of them, scrolled alertScroll lines (alerts.go).
@@ -327,9 +336,11 @@ type scene struct {
 	// setupAsking is the setup page asking something of whoever is at the device: a browser waiting to
 	// be let in, or takes of a word to start or a recording of them running (takes, when nobody is
 	// waiting to be let in). It is said on the screen so that a request for a press is never something
-	// only the browser knows about.
+	// only the browser knows about. join is an offer of the house word waiting for an answer here
+	// (feature/houseword), when no browser is waiting to be let in.
 	setupAsking bool
 	takes       takes.Card
+	join        houseword.Ask
 
 	// activation is the Xiaozhi code the owner still has to redeem, and empty when there is none:
 	// a device that is connected has nothing to redeem, and the code goes the moment it is cleared.
@@ -403,6 +414,11 @@ type renderer struct {
 	// lcarsDrawn is whether LCARS's frame, its top bar included, was drawn in the frame in hand: only
 	// around the home clock (lcarsFrame).
 	lcarsDrawn bool
+
+	// addon is the add-on page's and card's layouts, and where they were last drawn (addon_screen.go);
+	// cardUp is a styled clock drawn this frame over one by day, whose box is short for it (render_styles.go).
+	addon  addonDrawn
+	cardUp bool
 
 	// deckZones are the deck's buttons where they were last drawn, in order, read by the touch
 	// goroutine under zmu (render_deck.go).
@@ -686,6 +702,8 @@ func (r *renderer) draw(s scene) {
 	defer r.streamingDot(s)  // over everything, the update overlay included: deferred first, drawn last
 	defer r.updateOverlay(s) // Draw update overlay at the end of frame using defer
 
+	// Where an add-on's page or card was is nothing to tap once something else is drawn there.
+	r.addonClear(s)
 	if !s.showDeck {
 		// Where the deck's buttons were is nothing to tap once something else is drawn there.
 		r.zmu.Lock()
@@ -767,9 +785,12 @@ func (r *renderer) draw(s scene) {
 	// A browser waiting to be let in: the answer is a tap here, since this device has no button for
 	// it. Under a call and under a ringing alarm, both of which are somebody already being answered.
 	if s.setupAsking {
-		if s.takes.Up() {
+		switch {
+		case s.takes.Up():
 			r.takesPage(s)
-		} else {
+		case s.join.Up():
+			r.joinPage(s)
+		default:
 			r.setupAskPage(s)
 		}
 		return
@@ -866,6 +887,13 @@ func (r *renderer) draw(s scene) {
 	}
 	if s.showCalendar {
 		r.calendarPage(s)
+		if s.showVolume {
+			r.volumeBar(s)
+		}
+		return
+	}
+	if s.addonPage != nil {
+		r.addonPage(s)
 		if s.showVolume {
 			r.volumeBar(s)
 		}
@@ -1010,6 +1038,7 @@ func (r *renderer) draw(s scene) {
 	}
 	if clock {
 		r.pressClock(s)
+		r.addonCard(s)
 	}
 	if s.strip && s.phase == "idle" && s.sunrise == 0 {
 		r.musicStrip(s)
@@ -1208,6 +1237,18 @@ func (r *renderer) bigClock(s scene) {
 		glance = false
 		box, _ := r.nextUpRect(s)
 		base = min(base, box.Min.Y-r.s(102))
+	}
+	// An add-on's card takes the foot as the next-up card does: the clock, the date and the timers'
+	// line under it move up clear of it, the clock smaller where it must be (clockFaces).
+	if top := r.addonCardTop(s); top > 0 {
+		under := r.s(102)
+		if foot {
+			under = r.s(74)
+		}
+		if timers {
+			under = timersAt + r.s(18)
+		}
+		base = min(base, top-under)
 	}
 	switch {
 	case glance && s.strip:
@@ -1539,6 +1580,10 @@ func (r *renderer) headerAt(s scene, y int) {
 	w := r.width(r.tiny, line)
 	pad := r.s(14)
 	x := (r.w - w) / 2
+	if at := r.addonPillAt(s); !at.Empty() {
+		// Over an add-on's page, in its name bar beside the way out, clear of the add-on's name.
+		x, y = at.Min.X+pad, at.Min.Y
+	}
 	fill, ink := walnut, amber
 	if s.micOffSaid() {
 		// The microphone off is red with black words, the way a mute light is red: 5.7 to 1, readable
@@ -1606,6 +1651,8 @@ func (r *renderer) footer(s scene) {
 		r.text(r.tiny, tr("record_wake_word"), r.margin, y, amber)
 	case s.setupAsking && s.takes.Up():
 		r.text(r.tiny, tr("record_takes_of_a_word"), r.margin, y, amber)
+	case s.setupAsking && s.join.Up():
+		r.text(r.tiny, tr("ui_house_word_offered"), r.margin, y, amber)
 	case s.setupAsking:
 		r.text(r.tiny, tr("ui_setup_footer_asking"), r.margin, y, amber)
 	case s.missed != "":

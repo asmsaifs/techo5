@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	neturl "net/url"
 	"os"
@@ -48,6 +49,13 @@ type Client struct {
 	// 401, a websocket auth_invalid), and cleared by any word it took. A device whose stored token
 	// was revoked otherwise looks the same as one whose Home Assistant has not come up yet (#706).
 	refused bool
+	// notAdmin is the access whose user Home Assistant said is not an administrator (whoOf), and empty
+	// while that is not known: what only an administrator may do is then not asked for again, since
+	// Home Assistant counts each such refusal over REST as a failed login and bans the address once
+	// there are enough of them (#796). New access is asked about afresh.
+	notAdmin string
+	// admin is the access Home Assistant said is an administrator's, the same way.
+	admin string
 	// closed: the access is being left (api's leave, a reset), so nothing is written back to the file
 	// that leaving removes, though what is in memory serves until the restart (Close).
 	closed bool
@@ -198,39 +206,139 @@ func (c *Client) do(method, path string, body any) ([]byte, error) {
 
 // doContext is do that gives up when ctx is done.
 func (c *Client) doContext(ctx context.Context, method, path string, body any) ([]byte, error) {
-	acc, err := c.token(ctx, false)
+	resp, out, err := c.request(ctx, method, path, body, nil)
 	if err != nil {
 		return nil, err
 	}
+	if err := statusError(method, path, resp); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// request is one request to Home Assistant with the token and hdr's headers, renewed and asked once
+// more if a sign-in's token is refused, with the reply as it came: what its status means is the
+// caller's (statusError), as a 304 is no failure to a fetch that asked whether a picture changed.
+func (c *Client) request(ctx context.Context, method, path string, body any, hdr http.Header) (*http.Response, []byte, error) {
+	acc, err := c.token(ctx, false)
+	if err != nil {
+		return nil, nil, err
+	}
 	if acc.URL == "" || acc.Token == "" {
-		return nil, errors.New("hass: no access configured")
+		return nil, nil, errors.New("hass: no access configured")
 	}
 	var payload []byte
 	if body != nil {
 		if payload, err = json.Marshal(body); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	resp, out, err := c.send(ctx, method, acc, path, payload)
+	admin := adminOnly(method, path)
+	if admin && c.isNotAdmin(acc) {
+		return nil, nil, ErrNeedsAdmin // asked again, it would be one more failed login (#796)
+	}
+	resp, out, err := c.send(ctx, method, acc, path, payload, hdr)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized && admin {
+		// What only an administrator may do, refused: the token works, its user is not one. Neither
+		// renewed and asked again, which would be a second strike, nor taken for a token refused.
+		c.learnAdmin(acc, false)
+		return nil, nil, ErrNeedsAdmin
+	}
 	if err == nil && resp.StatusCode == http.StatusUnauthorized && acc.Refresh != "" {
 		// A sign-in's token refused before its time (Home Assistant restarted with its clock off, say):
 		// renewed, and asked once more.
 		if acc, err = c.token(ctx, true); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		resp, out, err = c.send(ctx, method, acc, path, payload)
+		resp, out, err = c.send(ctx, method, acc, path, payload, hdr)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	c.heard(acc.Token, resp.StatusCode != http.StatusUnauthorized)
+	return resp, out, nil
+}
+
+// ErrNeedsAdmin is what only a Home Assistant administrator may do, not asked for: the device's user is
+// not one.
+var ErrNeedsAdmin = errors.New("hass: this needs a Home Assistant administrator's token, and the device's user is not one")
+
+// adminOnly is whether Home Assistant lets only an administrator make this REST request: rendering a
+// template, deleting a config entry. Its refusal is a 401, which its ban middleware counts the same as
+// a wrong password.
+func adminOnly(method, path string) bool {
+	return method == "POST" && path == "/api/template" ||
+		method == "DELETE" && strings.HasPrefix(path, "/api/config/config_entries/entry/")
+}
+
+// whoOf is what tells one access from another for what its user may do: a sign-in's refresh token,
+// which its renewals keep, or the long-lived token.
+func whoOf(acc access) string {
+	if acc.Refresh != "" {
+		return acc.Refresh
+	}
+	return acc.Token
+}
+
+func (c *Client) isNotAdmin(acc access) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.notAdmin != "" && c.notAdmin == whoOf(acc)
+}
+
+// learnAdmin notes whether acc's user is an administrator, and says once per access when it is not.
+func (c *Client) learnAdmin(acc access, is bool) {
+	who := whoOf(acc)
+	c.mu.Lock()
+	first := !is && c.notAdmin != who
+	if is {
+		c.admin = who
+		if c.notAdmin == who {
+			c.notAdmin = ""
+		}
+	} else {
+		c.notAdmin = who
+	}
+	c.mu.Unlock()
+	if first {
+		slog.Warn("hass: the device's Home Assistant user is not an administrator, which is fine; " +
+			"deleting this device's entry in Home Assistant when it leaves or is reset needs an administrator's token, and is left for doing by hand")
+	}
+}
+
+// adminOn is whether the session's user is an administrator, asked once per access with
+// auth/current_user, which any user may ask and nothing counts against.
+func (c *Client) adminOn(s *wsSession) (bool, error) {
+	who := whoOf(s.acc)
+	c.mu.Lock()
+	known, is := c.admin == who || c.notAdmin == who, c.admin == who
+	c.mu.Unlock()
+	if known {
+		return is, nil
+	}
+	raw, err := s.call(map[string]any{"type": "auth/current_user"})
+	if err != nil {
+		return false, err
+	}
+	var u struct {
+		IsAdmin bool `json:"is_admin"`
+	}
+	if err := json.Unmarshal(raw, &u); err != nil {
+		return false, err
+	}
+	c.learnAdmin(s.acc, u.IsAdmin)
+	return u.IsAdmin, nil
+}
+
+// statusError is what Home Assistant's reply to method on path means when it is not a success.
+func statusError(method, path string, resp *http.Response) error {
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("hass: %s %s: %w", method, path, ErrNotFound)
+		return fmt.Errorf("hass: %s %s: %w", method, path, ErrNotFound)
 	}
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("hass: %s %s: %s", method, path, resp.Status)
+		return fmt.Errorf("hass: %s %s: %s", method, path, resp.Status)
 	}
-	return out, nil
+	return nil
 }
 
 // heard notes whether Home Assistant took token on its last word. An answer about a token since
@@ -253,7 +361,7 @@ func (c *Client) Refused() bool {
 }
 
 // send is one request with acc's token, and the reply read whole.
-func (c *Client) send(ctx context.Context, method string, acc access, path string, payload []byte) (*http.Response, []byte, error) {
+func (c *Client) send(ctx context.Context, method string, acc access, path string, payload []byte, hdr http.Header) (*http.Response, []byte, error) {
 	var rd io.Reader
 	if payload != nil {
 		rd = bytes.NewReader(payload)
@@ -261,6 +369,9 @@ func (c *Client) send(ctx context.Context, method string, acc access, path strin
 	req, err := http.NewRequestWithContext(ctx, method, acc.URL+path, rd)
 	if err != nil {
 		return nil, nil, err
+	}
+	for k, v := range hdr {
+		req.Header[k] = v
 	}
 	req.Header.Set("Authorization", "Bearer "+acc.Token)
 	if payload != nil {
@@ -278,13 +389,28 @@ func (c *Client) send(ctx context.Context, method string, acc access, path strin
 // ErrNotFound is Home Assistant saying there is no such thing: for a state, an entity it does not have.
 var ErrNotFound = errors.New("404 Not Found")
 
-// Day is one day of a forecast.
+// Day is one day of a forecast, or one hour or half day of one that comes by the hour or twice a day.
 type Day struct {
 	When      time.Time
 	Condition string
 	High      float64
 	Low       float64
 	Rain      int // precipitation probability, percent, -1 when not given
+	// HasHigh and HasLow are whether the forecast gave them: an hour's has a temperature and no low.
+	HasHigh, HasLow bool
+	// Night is a twice-daily forecast's night (is_daytime false); a daily one has none.
+	Night bool
+}
+
+// forecastEntry is one entry of a forecast as Home Assistant sends it, from weather.get_forecasts or
+// weather/subscribe_forecast.
+type forecastEntry struct {
+	Datetime      string   `json:"datetime"`
+	Condition     string   `json:"condition"`
+	Temperature   *float64 `json:"temperature"`
+	Templow       *float64 `json:"templow"`
+	Precipitation *float64 `json:"precipitation_probability"`
+	IsDaytime     *bool    `json:"is_daytime"`
 }
 
 // Forecast is the daily forecast for a weather entity, as many days as it gives.
@@ -296,13 +422,7 @@ func (c *Client) Forecast(entity string) ([]Day, error) {
 	}
 	var resp struct {
 		ServiceResponse map[string]struct {
-			Forecast []struct {
-				Datetime      string   `json:"datetime"`
-				Condition     string   `json:"condition"`
-				Temperature   *float64 `json:"temperature"`
-				Templow       *float64 `json:"templow"`
-				Precipitation *float64 `json:"precipitation_probability"`
-			} `json:"forecast"`
+			Forecast []forecastEntry `json:"forecast"`
 		} `json:"service_response"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
@@ -312,30 +432,56 @@ func (c *Client) Forecast(entity string) ([]Day, error) {
 	if !ok {
 		return nil, fmt.Errorf("hass: no forecast for %s", entity)
 	}
-	days := make([]Day, 0, len(fc.Forecast))
-	today := time.Now()
-	today = time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.Local)
-	for i, f := range fc.Forecast {
+	return forecastDays(fc.Forecast, 24*time.Hour), nil
+}
+
+// forecastDays is a forecast's entries as Days. step is how far apart entries are meant to be, for
+// one whose time can't be read: it is put where it comes in the list, from now.
+func forecastDays(list []forecastEntry, step time.Duration) []Day {
+	days := make([]Day, 0, len(list))
+	start := time.Now()
+	if step >= 24*time.Hour {
+		start = time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.Local)
+	} else {
+		start = start.Truncate(time.Hour)
+	}
+	for i, f := range list {
 		d := Day{Condition: f.Condition, Rain: -1}
 		if t, ok := forecastTime(f.Datetime); ok {
 			d.When = t
 		} else {
 			// A day whose date can't be read is the day it comes in the list, today first: left as the
 			// zero time, every such day read as a Monday.
-			d.When = today.AddDate(0, 0, i)
+			if step >= 24*time.Hour {
+				d.When = start.AddDate(0, 0, i)
+			} else {
+				d.When = start.Add(time.Duration(i) * step)
+			}
 		}
 		if f.Temperature != nil {
-			d.High = *f.Temperature
+			d.High, d.HasHigh = *f.Temperature, true
 		}
 		if f.Templow != nil {
-			d.Low = *f.Templow
+			d.Low, d.HasLow = *f.Templow, true
 		}
 		if f.Precipitation != nil {
 			d.Rain = int(*f.Precipitation)
 		}
+		d.Night = f.IsDaytime != nil && !*f.IsDaytime
 		days = append(days, d)
 	}
-	return days, nil
+	return days
+}
+
+// forecastStep is how far apart a forecast of a type's entries are.
+func forecastStep(kind string) time.Duration {
+	switch kind {
+	case "hourly":
+		return time.Hour
+	case "twice_daily":
+		return 12 * time.Hour
+	}
+	return 24 * time.Hour
 }
 
 // forecastLayouts are the forms a forecast's datetime comes in without a zone, as some integrations
@@ -395,15 +541,76 @@ func (c *Client) FetchURL(url string) ([]byte, error) {
 // errors; a caller that no longer wants the bytes (a picture that has been replaced) does not hold its
 // place for the client's whole timeout.
 func (c *Client) FetchURLContext(ctx context.Context, url string) ([]byte, error) {
-	if strings.HasPrefix(url, "/") {
-		return c.doContext(ctx, "GET", url, nil)
+	resp, out, own, err := c.fetchURL(ctx, url, nil)
+	if err != nil {
+		return nil, err
 	}
-	if rest, ok := ownURL(c.baseURL(), url); ok {
-		return c.doContext(ctx, "GET", rest, nil)
+	if err := fetchError(url, own, resp); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Fetched is a picture as FetchFresh got it, with what its server said about keeping it.
+type Fetched struct {
+	Body []byte
+	// NotModified is the server's 304: the bytes the ETag or Last-Modified asked about are still its
+	// own, and Body is empty.
+	NotModified bool
+	// CacheControl, ETag and LastModified are the reply's headers of those names, as they came.
+	CacheControl, ETag, LastModified string
+}
+
+// FetchFresh is FetchURLContext that also says what the server said about keeping the bytes, and asks
+// whether they have changed when it is given what a fetch before said they were (etag, lastModified):
+// a server that knows they have not answers 304 without sending them again. The token, the guarded
+// client for other hosts and the size limit are FetchURL's.
+func (c *Client) FetchFresh(ctx context.Context, url, etag, lastModified string) (Fetched, error) {
+	hdr := http.Header{}
+	if etag != "" {
+		hdr.Set("If-None-Match", etag)
+	}
+	if lastModified != "" {
+		hdr.Set("If-Modified-Since", lastModified)
+	}
+	resp, out, own, err := c.fetchURL(ctx, url, hdr)
+	if err != nil {
+		return Fetched{}, err
+	}
+	f := Fetched{CacheControl: resp.Header.Get("Cache-Control"), ETag: resp.Header.Get("ETag"),
+		LastModified: resp.Header.Get("Last-Modified")}
+	// Only a 304 to a question asked: one to a plain GET is a server confused, and nothing is kept to
+	// stand for the bytes it did not send.
+	if resp.StatusCode == http.StatusNotModified && len(hdr) > 0 {
+		f.NotModified = true
+		return f, nil
+	}
+	if err := fetchError(url, own, resp); err != nil {
+		return Fetched{}, err
+	}
+	f.Body = out
+	return f, nil
+}
+
+// fetchURL is one GET of url with hdr's headers, sent as FetchURL sends it, with the reply as it came
+// and the path on Home Assistant it went to, empty for another host.
+func (c *Client) fetchURL(ctx context.Context, url string, hdr http.Header) (*http.Response, []byte, string, error) {
+	own := ""
+	if strings.HasPrefix(url, "/") {
+		own = url
+	} else if rest, ok := ownURL(c.baseURL(), url); ok {
+		own = rest
+	}
+	if own != "" {
+		resp, out, err := c.request(ctx, "GET", own, nil, hdr)
+		return resp, out, own, err
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, "", err
+	}
+	for k, v := range hdr {
+		req.Header[k] = v
 	}
 	hc := c.outside
 	if hc == nil {
@@ -416,17 +623,26 @@ func (c *Client) FetchURLContext(ctx context.Context, url string) ([]byte, error
 			// The transport's own text repeats the whole address, login and query too.
 			err = ue.Err
 		}
-		return nil, fmt.Errorf("hass: GET %s: %w", withoutLogin(url), err)
+		return nil, nil, "", fmt.Errorf("hass: GET %s: %w", withoutLogin(url), err)
 	}
 	defer resp.Body.Close()
 	out, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, err
+		return nil, nil, "", err
+	}
+	return resp, out, "", nil
+}
+
+// fetchError is what the reply to a fetch of url means when it is not a success: for a path on Home
+// Assistant (own), as do says it; for another host, without the address's login or query.
+func fetchError(url, own string, resp *http.Response) error {
+	if own != "" {
+		return statusError("GET", own, resp)
 	}
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("hass: GET %s: %s", withoutLogin(url), resp.Status)
+		return fmt.Errorf("hass: GET %s: %s", withoutLogin(url), resp.Status)
 	}
-	return out, nil
+	return nil
 }
 
 // withoutLogin is an address as an error or a log line may repeat it: no user:pass@, no query and no
@@ -641,13 +857,25 @@ func (c *Client) RemoveOwnEntry(ctx context.Context, mac string) (int, error) {
 	if !macForm.MatchString(mac) {
 		return 0, errors.New("hass: not a MAC address")
 	}
+	s, err := c.wsOpen(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer s.conn.Close()
+	// Asked first: without an administrator nothing below would be let through, and the deletion's
+	// refusal would count as a failed login (#796).
+	if admin, err := c.adminOn(s); err != nil {
+		return 0, err
+	} else if !admin {
+		return 0, ErrNeedsAdmin
+	}
 	// The device registry is not on the REST API, but its templates can read it: the config entries of the
 	// ESPHome devices with this address among their connections.
 	tmpl := "{% set ns = namespace(ids=[]) %}{% for e in integration_entities('esphome') %}{% set d = device_id(e) %}" +
 		"{% if d and ('mac', '" + mac + "') in device_attr(d, 'connections') %}" +
 		"{% set ns.ids = ns.ids + (device_attr(d, 'config_entries') | list) %}{% endif %}{% endfor %}" +
 		"{{ ns.ids | unique | join(',') }}"
-	out, err := c.doContext(ctx, "POST", "/api/template", map[string]any{"template": tmpl})
+	out, err := s.render(tmpl)
 	if err != nil {
 		return 0, err
 	}
@@ -670,7 +898,7 @@ func (c *Client) RemoveOwnEntry(ctx context.Context, mac string) (int, error) {
 		}
 	}
 	n := 0
-	for _, id := range strings.Split(strings.TrimSpace(string(out)), ",") {
+	for _, id := range strings.Split(strings.TrimSpace(out), ",") {
 		if !esphome[id] {
 			continue
 		}
@@ -684,13 +912,21 @@ func (c *Client) RemoveOwnEntry(ctx context.Context, mac string) (int, error) {
 
 var macForm = regexp.MustCompile(`^[0-9a-f]{2}(:[0-9a-f]{2}){5}$`)
 
-// Render has Home Assistant render a template and returns the text.
+// Render has Home Assistant render a template and returns the text. It goes over the websocket, which
+// renders for any user, not REST's /api/template, which renders for administrators only (#796).
 func (c *Client) Render(template string) (string, error) {
-	out, err := c.do("POST", "/api/template", map[string]any{"template": template})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	s, err := c.wsOpen(ctx)
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	defer s.conn.Close()
+	out, err := s.render(template)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
 }
 
 // Call runs a Home Assistant action.

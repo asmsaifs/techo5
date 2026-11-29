@@ -328,6 +328,8 @@ func (f *Feature) save(w http.ResponseWriter, r *http.Request) {
 		problem = saveReplyPlayer(r.PostFormValue("player"))
 	case "house":
 		problem = saveHouse(r.PostFormValue("word"))
+	case "house-add", "house-send", "house-cancel", "house-decline", "house-join", "house-join-stop":
+		problem = saveHandover(r.Context(), what, r.PostFormValue("device"), r.PostFormValue("id"))
 	case "update-install", "update-check", "update-auto":
 		problem = saveUpdates(what, r.PostFormValue("auto") == "yes")
 	case "brain":
@@ -468,9 +470,14 @@ var doneSaid = map[string]string{
 	"checked":    "Checked for an update.",
 	"installing": "Installing the update.",
 	"forgotten":  "Forgotten.",
+	"offered":    "Offered. Compare the codes on both devices.",
+	"handed":     "The house word was sent. The other device has it now.",
+	"canceled":   "Canceled.",
+	"joining":    "Open to join a house for three minutes.",
 	"removed":    "Removed.",
 	"reached":    "The trainer answered.",
 	"trusted":    "Trusted. Test it again.",
+	"tested":     "The add-on says these settings work. They are not saved until Save is pressed.",
 }
 
 // doneWords is what the page says for a redirect's code; anything else is a save.
@@ -501,12 +508,24 @@ func doneCode(what string, r *http.Request) string {
 		return "installing"
 	case "forget", "immich-forget":
 		return "forgotten"
+	case "house-add":
+		return "offered"
+	case "house-send":
+		return "handed"
+	case "house-cancel", "house-decline", "house-join-stop":
+		return "canceled"
+	case "house-join":
+		return "joining"
 	case "font-remove", "sound-remove", "wakeword-remove":
 		return "removed"
 	case "wakeclips-test":
 		return "reached"
 	case "wakeclips-trust":
 		return "trusted"
+	case "addon-settings":
+		if r.PostFormValue("test") != "" {
+			return "tested"
+		}
 	}
 	return "1"
 }
@@ -1176,9 +1195,10 @@ func houseSection(w http.ResponseWriter, token string) {
 	hidden(w, token, "house")
 	fmt.Fprintf(w, `<label for="word">House word</label>
 	 <input id="word" name="word" value="%s" maxlength="63" autocomplete="off">
-	 <p class="note">Type the <strong>same word on every device in this house</strong>. They then find
-	  each other on the network, and speaking to one plays it on the others. Anything that does not
-	  have the word is ignored.</p>
+	 <p class="note">Type the <strong>same word on every device in this house</strong>, or type it on one
+	  and add the others from its setup page, below: nothing to type on them. They then find each other on
+	  the network, and speaking to one plays it on the others. Anything that does not have the word is
+	  ignored.</p>
 	 <p class="note">Case-sensitive: it has to match the other devices' exactly, capitals included.</p>%s
 	 <p class="note">Leave it empty to turn announcements and intercom calls off here: the device takes
 	  neither. The other devices can still see it on the network, but what they send it is refused.
@@ -1188,6 +1208,7 @@ func houseSection(w http.ResponseWriter, token string) {
 	 <p><button type="submit">Save</button></p></form>`,
 		html.EscapeString(word), otherWordNote(announce.OtherWords()), longHouseWord,
 		shortWordNote(word)+nearestWordNote(word, config.Get().Nearest.Enabled()))
+	handoverPart(w, token, word)
 	sectionClose(w)
 }
 
@@ -1244,7 +1265,8 @@ func shortWordNote(word string) string {
 // saveHouse keeps the word, and then tells the web feature to look again: the port announcements
 // arrive on is only listening while the word is set, and without the nudge it opens on that
 // feature's own next look, up to a minute later. The first announcement after setup is exactly the
-// one somebody is standing there waiting for.
+// one somebody is standing there waiting for. Home Assistant's House word sensor is told too, so the
+// device page stops showing it as not set the moment it is.
 func saveHouse(v string) string {
 	word := strings.TrimSpace(v)
 	if strings.ContainsAny(word, "\r\n") {
@@ -1255,6 +1277,7 @@ func saveHouse(v string) string {
 	}
 	slog.Info("setup page: the house word was set", "set", word != "")
 	web.Wake()
+	diag.HouseWordChanged()
 	return ""
 }
 

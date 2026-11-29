@@ -310,6 +310,7 @@ func TestARestoreDoesNotStartListening(t *testing.T) {
 	from.Home.DropIn = true
 	from.Wake.OnHA.Stream, from.Wake.OnHA.Confirm = true, true
 	from.Wake.KeepClips = true
+	from.Wake.SendDirection = true
 	from.Presence.On, from.Presence.Gestures = true, true
 	from.Security.Takes = true
 	from.Security.Baby, from.Security.BabyKey = true, "the-file-s-key"
@@ -319,10 +320,10 @@ func TestARestoreDoesNotStartListening(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := r.Config
-	if c.Home.DropIn || c.Wake.OnHA.Stream || c.Wake.OnHA.Confirm || c.Wake.KeepClips || c.Presence.On || c.Presence.Gestures ||
+	if c.Home.DropIn || c.Wake.OnHA.Stream || c.Wake.OnHA.Confirm || c.Wake.KeepClips || c.Wake.SendDirection || c.Presence.On || c.Presence.Gestures ||
 		c.Security.Takes || c.Security.Baby {
-		t.Errorf("a restore turned listening or watching on: drop-in %v stream %v confirm %v clips %v presence %v gestures %v takes %v baby %v",
-			c.Home.DropIn, c.Wake.OnHA.Stream, c.Wake.OnHA.Confirm, c.Wake.KeepClips, c.Presence.On, c.Presence.Gestures, c.Security.Takes, c.Security.Baby)
+		t.Errorf("a restore turned listening or watching on: drop-in %v stream %v confirm %v clips %v direction %v presence %v gestures %v takes %v baby %v",
+			c.Home.DropIn, c.Wake.OnHA.Stream, c.Wake.OnHA.Confirm, c.Wake.KeepClips, c.Wake.SendDirection, c.Presence.On, c.Presence.Gestures, c.Security.Takes, c.Security.Baby)
 	}
 	if strings.Contains(string(file), "the-file-s-key") || c.Security.BabyKey != "" {
 		t.Errorf("the baby monitor's link key travels in a settings file: %q", c.Security.BabyKey)
@@ -337,6 +338,25 @@ func TestARestoreDoesNotStartListening(t *testing.T) {
 	}
 	if !r.Config.Security.Baby || r.Config.Security.BabyKey != "mine" {
 		t.Errorf("a restore changed this device's baby monitor: %v %q", r.Config.Security.Baby, r.Config.Security.BabyKey)
+	}
+}
+
+// Ask for the PIN to open Settings is this device's own (#799): a settings file with it off does not
+// turn it off here, and one with it on does not turn it on.
+func TestARestoreKeepsThePINToOpen(t *testing.T) {
+	for _, here := range []bool{true, false} {
+		from := Defaults()
+		from.Security.LockToOpen = !here
+		file, _ := Export(from, "m", "v0")
+		mine := Defaults()
+		mine.Security.LockToOpen = here
+		r, err := Restored(mine, file, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Config.Security.LockToOpen != here {
+			t.Errorf("a restore changed the PIN to open Settings from %v to %v", here, r.Config.Security.LockToOpen)
+		}
 	}
 }
 
@@ -442,6 +462,32 @@ func TestARestoreKeepsWhatIsOnByDefaultOff(t *testing.T) {
 	c := r.Config
 	if c.Sendspin.Enabled || c.Bluetooth.Proxy || !c.Wake.NoneChosen || len(c.Wake.Words) != 0 {
 		t.Errorf("sendspin %v proxy %v none chosen %v words %v", c.Sendspin.Enabled, c.Bluetooth.Proxy, c.Wake.NoneChosen, c.Wake.Words)
+	}
+}
+
+// Cast from a phone is the device's own (#670): a file from a device with it on does not turn it on
+// here, and a file with it off does not turn off the one this device has. The key stays this device's.
+func TestARestoreKeepsCast(t *testing.T) {
+	here := Defaults()
+	from := Defaults()
+	from.Cast = Cast{Enabled: true, Key: "theirs"}
+	file, _ := Export(from, "m", "v0")
+	r, err := Restored(here, file, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Config.Cast.Enabled || r.Config.Cast.Key != "" {
+		t.Errorf("off here: restored %+v", r.Config.Cast)
+	}
+
+	here.Cast = Cast{Enabled: true, Key: "mine"}
+	from.Cast = Cast{}
+	file, _ = Export(from, "m", "v0")
+	if r, err = Restored(here, file, "m"); err != nil {
+		t.Fatal(err)
+	}
+	if r.Config.Cast != here.Cast {
+		t.Errorf("on here: restored %+v, want %+v", r.Config.Cast, here.Cast)
 	}
 }
 

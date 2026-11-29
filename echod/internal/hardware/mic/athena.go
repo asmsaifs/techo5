@@ -11,9 +11,11 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/asp"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/privacy"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/alsa"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/audio"
@@ -326,12 +328,123 @@ func athenaInit(k *athenaKernel) {
 	}
 	defer m.Close()
 	failed := 0
+	// The mute is read and the channels written as one, against athenaCodecCut: a mute from Home
+	// Assistant that lands while the capture opens is either seen here or written after these writes,
+	// never lost between the read and the write.
+	athenaChannels.Lock()
+	defer athenaChannels.Unlock()
+	cut := privacy.SoftwareCut()
+	here := privacy.MuteHeldHere()
+	skipped := false
 	for _, c := range k.controls {
-		if !athenaWrite(m, c.name, c.value) {
+		v := c.value
+		if athenaChannelEnable(c.name) {
+			var write bool
+			if v, write = athenaChannelValue(c.value, cut, here); !write {
+				skipped = true
+				continue
+			}
+		}
+		if !athenaWrite(m, c.name, v) {
 			failed++
 		}
 	}
-	slog.Info("athena: converter set up", "controls", len(k.controls), "failed", failed)
+	slog.Info("athena: converter set up", "controls", len(k.controls), "failed", failed, "software_mute", cut)
+	if skipped {
+		if off, err := athenaCodecRead(); err == nil && off {
+			slog.Warn("athena: the converter's channels are off; the daemon's mute holds them")
+		}
+	}
+}
+
+// athenaChannels is held while the converter's channel switches are decided and written, by the
+// capture opening (athenaInit) and by the software mute (athenaCodecCut).
+var athenaChannels sync.Mutex
+
+// athenaChannelValue is what a channel enable gets when the capture opens, and whether it is written at
+// all. The software mute's own switches: a microphone opened while it is on opens with its channels off,
+// so not one frame of the room reaches the bus (privacy, platform_athena.go). Only the daemon, which
+// holds the mute (privacy.MuteHeldHere), writes them at all. Any other process (the CLI's tools) has
+// only its own copy of the mute, which means nothing: written from it, the switches could go on behind
+// a software mute the daemon holds, or off under a daemon whose microphones are live, with nothing to
+// say why. There they are left as they are (athenaInit warns when they are off).
+func athenaChannelValue(want uint32, cut, here bool) (v uint32, write bool) {
+	if !here {
+		return 0, false
+	}
+	if cut {
+		return 0, true
+	}
+	return want, true
+}
+
+// athenaChannelEnable is whether a control is one of the mainline converter's channel enables, which
+// the software mute switches off.
+func athenaChannelEnable(name string) bool {
+	return strings.HasPrefix(name, "CH") && strings.HasSuffix(name, "_ASI_EN Switch")
+}
+
+// athenaCodecCut switches the converter's microphone channels off (cut) or back on, under a running
+// capture as well: every sample reads zero within a period, and the stream does not have to be opened
+// again (measured on a unit, 2026-11-22). It is the software mute's hold on the hardware on TECHO5's
+// mainline kernel, handed to privacy at start.
+func athenaCodecCut(cut bool) error {
+	athenaChannels.Lock()
+	defer athenaChannels.Unlock()
+	k := athenaRunning()
+	m, err := alsa.OpenMixer(Card)
+	if err != nil {
+		return fmt.Errorf("athena: opening the mixer: %w", err)
+	}
+	defer m.Close()
+	var v uint32
+	if !cut {
+		v = 1
+	}
+	failed := 0
+	for _, c := range k.controls {
+		if athenaChannelEnable(c.name) && !athenaWrite(m, c.name, v) {
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("athena: %d of the converter's channel switches did not take", failed)
+	}
+	return nil
+}
+
+// athenaCodecRead is whether the converter's microphone channels are off: every channel enable reads
+// off. A channel left on is live, so one is enough to say not cut.
+func athenaCodecRead() (bool, error) {
+	k := athenaRunning()
+	m, err := alsa.OpenMixer(Card)
+	if err != nil {
+		return false, fmt.Errorf("athena: opening the mixer: %w", err)
+	}
+	defer m.Close()
+	for _, c := range k.controls {
+		if !athenaChannelEnable(c.name) {
+			continue
+		}
+		ctl, err := m.Lookup(c.name)
+		if err != nil {
+			return false, fmt.Errorf("athena: %s: %w", c.name, err)
+		}
+		v, err := m.Get(ctl)
+		if err != nil {
+			return false, err
+		}
+		if len(v) > 0 && v[0] != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func init() {
+	if layout.AthenaMainline() {
+		privacy.SetCodec(athenaCodecCut, athenaCodecRead)
+	}
 }
 
 // pairedCapture is the two devices read as one.

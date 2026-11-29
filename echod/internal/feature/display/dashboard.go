@@ -170,7 +170,8 @@ func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 	d.mu.Unlock()
 
 	free := s.phase == "idle" && !sheetOrDrawer && !hidden &&
-		!s.showCamera && !s.showWeather && !s.showRadar && !s.showCalendar && !s.showDeck && s.custom.name == "" && !s.showWifi && !s.bt.Pairing
+		!s.showCamera && !s.showWeather && !s.showRadar && !s.showCalendar && !s.showDeck && s.custom.name == "" && !s.showWifi && !s.bt.Pairing &&
+		s.addonPage == nil
 	// The deck is its own page, whatever the dashboard's mode: asked for by a swipe from the right, or
 	// standing in for the clock. A dashboard that was asked for by hand wins over an idle deck, and an
 	// idle deck over an idle dashboard.
@@ -418,7 +419,7 @@ func (d *Display) dashGesture(g touch.Gesture) {
 			}
 		case edgeTop:
 			if g.Y-start.Y > far {
-				d.showSheet(true)
+				d.askFirst(func() { d.showSheet(true) })
 			}
 		}
 	}

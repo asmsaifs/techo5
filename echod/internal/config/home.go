@@ -81,6 +81,13 @@ type Home struct {
 	// Go2RTC is a go2rtc server whose streams are cameras on the list (feature/home/go2rtc.go).
 	Go2RTC Go2RTC `json:"go2rtc,omitempty"`
 
+	// SunriseEntity and SunsetEntity are Home Assistant timestamp sensors whose times stand in for the
+	// sunrise and sunset worked out from home's place (feature/home/sun.go), for a house whose hills or
+	// buildings hide the sun well after it is up (#747): the Sun clock style, the night sky and the
+	// weather art follow them. Empty, or a sensor with no time for today, is the worked-out time.
+	SunriseEntity string `json:"sunrise_entity,omitempty"`
+	SunsetEntity  string `json:"sunset_entity,omitempty"`
+
 	// Glance are Home Assistant entities shown as chips along the foot of the clock page, each only
 	// while it has something to say (feature/home/glance.go), in the order given.
 	Glance []string `json:"glance,omitempty"`
@@ -139,8 +146,8 @@ type Home struct {
 	// automatic, which is the NWS when home is in the lower 48 and RainViewer anywhere else.
 	RadarSource string `json:"radar_source,omitempty"`
 
-	// AlertsOff turns the National Weather Service's alerts off (they are on for a device with a
-	// screen in the U.S.): no badge, no pills, no fetching.
+	// AlertsOff turns the weather alerts off (they are on for a device with a screen in the U.S. and
+	// in Europe): no badge, no pills, no fetching.
 	AlertsOff bool `json:"alerts_off,omitempty"`
 
 	// CameraSound plays a camera's own audio on this device while its view is up: the yard or the
@@ -497,6 +504,11 @@ func (w HomeWriter) RadarSource(source string) error {
 
 func (w HomeWriter) RadioSource(source string) error {
 	return w.st.Update(func(c *Config) { c.Home.RadioSource = source })
+}
+
+// SunEntities sets the sensors sunrise and sunset are taken from, empty for the worked-out times.
+func (w HomeWriter) SunEntities(rise, set string) error {
+	return w.st.Update(func(c *Config) { c.Home.SunriseEntity, c.Home.SunsetEntity = rise, set })
 }
 
 func (w HomeWriter) Glance(entities []string) error {

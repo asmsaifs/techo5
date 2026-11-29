@@ -177,7 +177,7 @@ func categoryRows(sv sheetView) (rows []settingRow, note string) {
 		rows = append(rows,
 			settingRow{label: tr("weather"), kind: ctlHeading},
 			settingRow{id: "weatherfx", label: tr("weather_animation"), sub: tr("rain_snow_and_storms_move_on_the_forecast"), kind: ctlToggle, on: weatherAnimation.Load()},
-			settingRow{id: "alerts", label: tr("weather_alerts"), sub: tr("the_nws_s_alerts_for_home_in_the_u_s"), kind: ctlToggle, on: home.AlertsOn()},
+			settingRow{id: "alerts", label: tr("weather_alerts"), sub: tr("official_weather_alerts_for_home"), kind: ctlToggle, on: home.AlertsOn()},
 			settingRow{id: "radarsrc", label: tr("radar_source"), sub: tr("automatic_uses_the_nws_in_the_lower_48"), kind: ctlChoice, value: home.RadarSourceOptions()[home.RadarSourceIndex()]},
 		)
 		// How the calendar looks, on a screen with a calendar page and once it shows a calendar.
@@ -340,6 +340,12 @@ func securityRows(sv sheetView) []settingRow {
 		lockSub = tr("ui_on_turn_off_to_remove_the_pin")
 	}
 	rows = append(rows, settingRow{id: "settingslock", label: tr("settings_lock"), sub: lockSub, kind: ctlToggle, on: security.LockSet()})
+	if security.LockSet() {
+		// The screen itself behind the PIN (#799), for a child's device: off, it opens to everyone and only
+		// the rows behind the lock ask. Behind the lock itself, so turning it off takes the PIN.
+		rows = append(rows, settingRow{id: "locktoopen", label: tr("lock_to_open"), sub: tr("ui_lock_to_open_sub"),
+			kind: ctlToggle, on: config.Get().Security.LockToOpen})
+	}
 	rows = append(rows, settingRow{id: "dropin", label: tr("allow_drop_in"), sub: tr("intercom_calls_connect_by_themselves_after_a_chime"),
 		kind: ctlToggle, on: config.Get().Home.DropIn})
 	remoteSub := tr("ui_scripts_signed_with_this_device_s_key")
@@ -1369,6 +1375,10 @@ func (d *Display) rowTap(id string, p part, opt int) {
 			}
 		} else {
 			openPINSet() // a new PIN, typed twice on the pad
+		}
+	case "locktoopen":
+		if err := security.Get().SetLockToOpen(!config.Get().Security.LockToOpen); err != nil {
+			slog.Warn("saving the PIN to open the settings failed", "err", err)
 		}
 	case "allalarms":
 		alarm.Get().SetAllOn(config.Get().Alarms.AllOff)

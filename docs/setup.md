@@ -297,8 +297,9 @@ next one from the new list is ready. Otherwise the device reads the list again e
 With access set up (step 1), the clock shows Home Assistant's own forecast for your home with no
 setup at all. To use a different `weather.*` entity, or none, use
 [`home_weather`](actions.md#choose-the-weather-shown-on-the-idle-screen). Settings → Display also
-has **Weather animation**, **Radar source** and **Weather alerts** (alerts are U.S. only, from the
-National Weather Service).
+has **Weather animation**, **Weather alerts** and **Radar source** (alerts are from the National
+Weather Service in the U.S. and MeteoAlarm in Europe, by Home Assistant's country, so set the country
+in Home Assistant's general settings).
 
 ## 4. Cameras
 
@@ -751,7 +752,7 @@ HTTP.
   the Dot is connected to a Bluetooth speaker. Tried on a Dot, a Show and a Spot.
   **Turn the Bluetooth proxy off** on a device a phone plays to: the proxy keeps scanning on the same
   radio, and the phone's sound stutters or drops while it does (#105).
-- **Bluetooth proxy connections.** On the Show and the Spot, the **Bluetooth proxy connections**
+- **Bluetooth proxy connections.** On the Show, the Spot and the Echo Dot 5th gen, the **Bluetooth proxy connections**
   switch in Home Assistant, off by default, lets Home Assistant connect to BLE devices through the
   device, up to three at a time, the way an ESP32 proxy does: an integration that controls a device (a
   humidifier, a lock, a light) can reach it, not only read what it advertises. It works only while the
@@ -767,6 +768,9 @@ HTTP.
   Scanning pauses for the second or two a connection takes. Pairing is offered, as above;
   clearing the cache from Home Assistant is not. Devices that authenticate in their own protocol work. Tried on
   a Spot with a Boneco H400 through the Boneco integration; the Show has not made an LE connection yet.
+  Tried on an Echo Dot 5th gen with a Xiaomi Flower Care plant sensor, whose battery Home Assistant
+  reads over a connection; the scan goes on during and after it, and Wi-Fi was unaffected. The older
+  Dots scan only, with no switch. Pairing through the Dot 5th gen is offered but has not been tried.
 - **Bluetooth, the rest of it.** A phone playing to the device has one volume, the device's: its
   volume slider moves the device's volume, and the device's buttons and Home Assistant move the
   slider (night volume still caps a raise from the phone), unless **Bluetooth sets the volume** is
@@ -1022,6 +1026,15 @@ other Shows don't have the switches.
   across the clock for the next style or the one before; its name shows for a moment, and a swipe
   the other way puts the last style back. The night clock keeps its own look. Also in Home Assistant
   and on the setup page's Screen tab.
+- **Sunrise entity** and **Sunset entity** (setup page, Screen tab, under Clock style; empty by
+  default): Home Assistant timestamp sensors with the times the sun really comes up and goes down at
+  home, for a house where hills or buildings hide the horizon. The *Sun* style's arc, the night sky
+  (when the weather takes its night icons) and weather art follow them; otherwise the times are worked
+  out from where home is. A sensor's time is used when it is today, or tomorrow, which a "next
+  sunrise" sensor shows once today's is past: tomorrow's less a day stands for today's. A sensor that
+  is unavailable, is not a time, holds a time on another day, or leaves sunrise after sunset falls back
+  to the worked-out time, each sensor on its own. A state with no offset is read in the device's time
+  zone. Settings files carry both.
 - **Brightness** (Settings > Display): on the screen it moves in steps of 5 from 5 to 30, then in
   steps of 10 up to 100. With auto-brightness on, it is the most the screen goes to. In Home
   Assistant it is the brightness of the **Screen** light.
@@ -1191,6 +1204,8 @@ other Shows don't have the switches.
   first): while the microphones are muted, a red **Microphone off** pill sits at the top of the screen.
   Turn the switch off to leave that to the red light on the mute button, which says it already; a lost
   Wi-Fi or Home Assistant is still shown at the top. The night clock never shows the pill either way.
+  On the 2nd gen Show 8 on TECHO5's kernel, a mute from Home Assistant or the screen doesn't light the
+  red light, so the pill always shows for it ([The microphone mute](install-athena.md#the-microphone-mute)).
   The Panel app has no mute light, so it always shows it and doesn't have the switch.
 - **Camera dot** (Spot, in Home Assistant): **Whenever the camera runs** (the default) lights the green
   dot at the top of the rim for presence and person detection too, which stay on the device. **Only when
@@ -1549,6 +1564,42 @@ To retry manually, change **Microphone ASP selected** to Built-in, then back to 
 
 See [External microphone ASP](external-asp.md) for the helper interface, requirements and limitations.
 
+### The Echo Dot 5th gen's microphones
+
+The Echo Dot 5th gen has three microphones in an L, 22.5 mm a side, under the top. Their places were
+measured on a unit, so it can tell which way a voice comes from, which no other device here does. Three
+things use that.
+
+**Superdirective beam** is a choice of **Microphone mixing** (the device's microphone settings in Home
+Assistant), and the Dot 5's default. The others are **Center mic** and **All microphones**. It
+listens toward whoever spoke last and turns down sound from everywhere else, the room's reflections
+included. While the device plays music or speaks, the beam stops turning and puts a null on the Dot's
+own speaker, which it learns from what is being played. That is where it helps most, and the
+further away you are, the more: replayed over 114 wake words said about 6 m away with the device's
+own music at 0 to 65% volume, it caught 79, against 60 for Center mic. A meter away the two catch
+about the same, with or without music. It costs about a fifth of one core more than Center mic. If
+the wake word is harder to catch with it in your room, choose **Center mic**.
+
+**Toward Talker** is a ring effect: a blue ring with a cyan arc pointing at whoever is talking, which
+eases round as they move. Choose it as a **Wake word effect** (or Thinking or Replying effect) in Home
+Assistant, as with any other effect. It points over music too, since the direction is found with the
+device's own speaker taken out. Where the device cannot tell, it glows evenly. On a ring set to another
+color, the ring and the arc follow that color.
+
+**Send wake word direction** (a switch under the device's microphone settings in Home Assistant, off
+by default) fills **Wake word direction**: where the wake word that opened the last request came from,
+in degrees clockwise from the back of the device (the power socket) seen from above. It is set as the
+word is heard, before the request starts, so an automation on the request can read it, for example to
+turn on the lamp on the side the person is standing. It holds until the next wake word. With the switch
+off, the sensor reads unknown and the direction stays on the device. It is off by default because it
+says where somebody is in the room, like **Presence detection**. A settings file never turns it on,
+and neither does the remote API.
+
+The direction is found all the time while the beam is chosen, since it steers by it. With **Center
+mic** or **All microphones**, it is found only while something needs it: Send wake word direction is
+on, a wake word plays Toward Talker, or a ring effect such as Room Compass is showing. Otherwise
+nothing is spent on it.
+
 ### Two wake words, two assistants
 
 The device listens for two wake words at once, and each one starts its own voice assistant. Use one
@@ -1602,8 +1653,8 @@ listening, even after a question. Said with more, like "thanks, and what time is
 ordinary turn.
 
 **The stop word.** Say "stop", with no wake word, while the device is making a sound: it stops a
-ringing alarm or timer, an answer, an announcement or the music. After an alarm it also lets go of a
-wake light held on. With nothing playing it does nothing, so "stop the timer" said to Home Assistant
+ringing alarm or timer, an answer, an announcement or the music, and it ends a video playing on the
+screen (music is paused, a video stopped). After an alarm it also lets go of a wake light held on. With nothing playing it does nothing, so "stop the timer" said to Home Assistant
 isn't cut off. **Stop word threshold** (on the device's microphone in Home Assistant, 0.70 to start
 with) sets how sure it has to be. At the top of its range, the stop word is off. A "stop" that came
 close and wasn't heard leaves a `wake near miss` line with `slot=101` in the device's log, and shows in
@@ -1630,7 +1681,11 @@ else: "stop", "turn off the timer", "stop the alarm, please", or the same in the
 and in Portuguese, Russian and Hebrew ("Stopp", "Wecker aus", "apaga la alarma", "arrête l'alarme",
 "выключи будильник"). The ring ending is the answer: the request ends there, quietly, and Home
 Assistant's reply to it isn't played, even when the stop word heard the "stop" and ended the ring
-first. A sentence with anything more in it ("stop the music") goes to Home Assistant as any other.
+first. A video playing on the screen stops the same way: "stop", "stop playing" or "stop the video"
+(and the same in those languages: "Stopp das Video", "arrête la vidéo") after the wake word ends the
+video and the request with it, quietly, instead of going to Home Assistant, which has no video of the
+device's to stop. With a ring over the video, the ring is what stops. A sentence with anything more in
+it ("stop the music") goes to Home Assistant as any other.
 
 **What was said, in Home Assistant.** The **Last wake word**, **Last heard** and **Last reply**
 sensors say which wake word started the last request, what the device heard and what it answered,
@@ -2263,14 +2318,28 @@ What to know before turning them on:
 by default, and it does nothing until the devices share a house word). With two devices in earshot, Home Assistant answers whichever reaches it first,
 which is the faster one and not always the one you spoke to. With this on, a device that hears its
 wake word tells the others how clearly it heard it and waits a moment to hear from them, and only
-the one that heard it best answers. The others go back to listening without a sound. It is on on
-every device unless you turn it off; they need the same house word, set on each device's setup page,
+the one that heard it best answers. The others go back to listening. It is on on
+every device unless you turn it off; they need the same house word, set on each device's setup page
+or handed from one device to another ([Adding a device to the house](#adding-a-device-to-the-house)),
 which signs what they tell each other so nothing else on the network can silence them. Make it a long
 phrase, 16 characters or more: anything on the network that hears the devices can try words until one
 fits. The house word is case-sensitive: it has to match exactly, capitals included. When another device refuses this one's
 announcements for having a different word, the setup page names it next to the house word for an
 hour, and the log says so.
-With the switch on and no house word, the setup page and the device's log say it is doing nothing.
+With the switch on and no house word, the setup page and the device's log say it is doing nothing, and the **House word** diagnostic in Home Assistant reads `Not set`.
+
+The wake sound doesn't wait for that. A device that heard its wake word for sure and clearly chimes the
+moment it hears it, as a device on its own does, and the devices decide while you go on talking. The
+one that answers opens its turn without a second sound; the others go quiet: nothing on their screen
+or ring, no ducked music, and nothing sent to Home Assistant. That is why the listening screen, and on
+a Dot the ring light, comes up one window after the chime: only on the device that answers. So two devices that both heard you both
+chime, and the chime of one that didn't answer may be heard faintly at the start of what the other
+sends. A wake that may not open anything still chimes only once it does, as before: one the device
+wasn't sure of, one heard faintly (Confirm below nearest-device score), one said over the device's own
+reply, and one held for a moment to see if a command word such as "next song" was meant. So does a
+wake word over a ringing alarm or timer, which silences the ring and then chimes, and a device on a
+release before this one. An alarm or timer that starts ringing during the window drowns the chime, so
+the device that answers silences it and chimes again.
 
 How clearly is how far the wake word stood out from that device's own room, so a device with hotter
 microphones or in a louder room does not win for that alone. Nothing you say during the wait is
@@ -2291,13 +2360,64 @@ waiting on a device asking home assistant". A device on a release before this on
 answers as it did before.
 
 **Nearest device window** (100 to 500 ms, 300 to start with) is how long a device waits to hear from
-the others. Every wake word waits this long. Raise it if two devices sometimes both answer, or a
-nearer one loses; lower it if the wait is noticeable. **Nearest device offset** (-30 to 30 dB, 0 to
+the others. Every wake word waits this long before its turn opens. A wake heard for sure and clearly
+chimes at once anyway; the ones listed above (not sure, faint, over the device's own reply, held for a
+command word, over a ring) chime only when the turn opens, after the wait. Raise it if two devices
+sometimes both answer, or a nearer one loses; lower it if the wait is noticeable on those. **Nearest device offset** (-30 to 30 dB, 0 to
 start with) is added to how clearly this device heard you: raise it on a device that loses when you
 speak right beside it, lower it on one that answers from across the room. The log shows each
 device's score on every wake word. If the device that heard you best loses Home Assistant during the
 wait, the others have already stood down: you hear that one's error, as you would with only one
 device, and say it again.
+
+### Adding a device to the house
+
+Instead of typing the house word on every device, type it on one and hand it to the others from there.
+A device that was reset or replaced is added again the same way.
+
+1. On the new device's setup page, in the Announcements card (Voice tab, or Sound on a device without
+   microphones), press **Join a house**. This works the same on every device, with or without a screen
+   (on a Dot, hold the action button to open the setup page). For three minutes the device says on the
+   network that it has no house word and takes an offer of one; **Stop** ends that sooner.
+2. On the setup page of a device that has the word, the new one is listed as **New device nearby**:
+   press **Add to this house** next to it.
+3. Both show the same six-digit code: that setup page, and the new device's screen. A device without a
+   screen shows it on its own setup page (hold the action button to open it).
+4. On the new device, tap **Allow** if the codes match. On a device without a screen the light ring
+   pulses green while the offer waits, and a press of the action button then allows it; at any other
+   time the button does what it always does. A screen locked with a PIN asks for the PIN first.
+5. Back on the first setup page, press **The codes match: send the word**.
+
+The new device keeps the word as if it had been typed. If the codes differ, press **Cancel** on the
+setup page or **Not now** on the new device: something else on the network is in between.
+
+How it stays safe:
+
+- Nothing joins by itself. Join a house needs a browser let into the new device's setup page, Add one
+  let into the setup page of a device in the house, and Allow somebody at the new device. A device
+  nobody opened to join takes no offer, doesn't say it has no word, and answers nothing more on its
+  web port than before.
+- The two devices make fresh keys for this one handover (X25519), and the code comes from both keys and
+  both names. The device offering the word commits to its key before it sees the other's, so a device in
+  between can't pick keys that give both sides the same code: it gets two different codes, which is
+  what comparing them catches.
+- The word is sent only once the new device has allowed it, with its answer signed by a key from the
+  exchange. The word travels encrypted (AES-256-GCM) with a key from the exchange and bound to it. A
+  changed, replayed or late message is refused and ends the offer.
+- An offer lasts three minutes and carries one handover. A new device takes one offer at a time. If a
+  second device offers while one offer stands, neither is taken and the device stops taking offers:
+  its setup page says two devices offered at once, and **Join a house** opens it again. Whatever
+  offered last is never taken for the device you pressed Add on. A device takes at most three offers
+  in ten minutes from any one place on the network (an IPv6 sender counts by its /64) and twelve from
+  all of them; a device in the house makes at most five Adds in ten
+  minutes. Only the device that made an offer can cancel it or send anything more for it.
+- A device that already has a house word takes none this way, so a word that is set can't be changed
+  from the network. To change it, type it on the setup page.
+- The word, the keys and the code are never written to the log.
+
+On a device without a screen the code is only on its setup page. Compare it there before pressing the
+action button: a press without comparing still works, but then nothing checks that the word went to
+that device and not to something in between.
 
 ### Sounds of your own
 
@@ -2538,6 +2658,18 @@ whether it is on; turning it off removes the PIN. The setup page turns it off to
 ticked to say the settings are then open to anyone at the screen.
 
 While the lock is on, the PIN is also asked for when **Allow** is pressed on the setup page.
+
+For a device a child uses, **Ask for the PIN to open Settings** (off by default; under the Settings
+lock row in Settings → Privacy & Security, and on the setup page under Privacy) puts the PIN pad up
+before the settings screen opens at all: from the swipe down from the top edge, from the Spot's
+menu, and when Home Assistant opens the settings. Cancel, or a wrong PIN, leaves them shut, and the
+same five tries apply. Once the PIN is in, the settings open with nothing behind the lock asking
+again until they close. It only does anything while a PIN is set, and turning it off is behind the
+PIN like the lock's other settings. A saved settings file neither carries it nor changes it.
+
+Whether the lock is on or not, the settings screen closes by itself after a minute with nobody
+touching it, and the lock is back on as it closes. It stays up while something is being done in it:
+the PIN pad, an alarm open in its editor, the custom colors, or the Wi-Fi and network address pages.
 
 ## 9. A fixed address
 
@@ -2786,12 +2918,70 @@ What it answers:
 | `GET /api/v1/entities` | Every setting and reading the device has, as Home Assistant sees them: `id`, `name`, `kind` (switch, number, select, text, button, sensor, binary_sensor, text_sensor), `state`, whether it is `writable` here, and a number's `min`, `max` and `unit` or a select's `options`. |
 | `POST /api/v1/entities/<id>` | Changes one: `{"state": true}` for a switch, a number for a number, one of the options for a select, a string for a text, and nothing for a button, which presses it. A setting that is not writable here answers 403. |
 | `GET /api/v1/logs` | The log as server-sent events: the last 200 lines, then each line as it is written, for up to 30 minutes; two at a time at most. |
+| `GET /api/v1/deck` | The [Deck](deck.md) (Show only): its grid, pages and buttons, the paired computers and the apps each one's agent lists, and the actions, colors and limits a button can have. |
+| `PUT /api/v1/deck/pages/<n>` | Replaces page `<n>`'s buttons (counted from 0) with a JSON array of buttons; `<n>` one past the last page adds a page, up to 10. Answers the deck as `GET` does. |
+| `DELETE /api/v1/deck/pages/<n>` | Removes page `<n>`; the pages after it move up. Answers the deck as `GET` does. |
 
 The log has the device's name, serial number, Wi-Fi networks, Bluetooth devices, passwords and keys
 taken out, as the diagnostics download does, along with addresses and logins, and what was said and
 answered replaced by how long it was; it still names rooms and other devices, so treat it as private. Turning the API off or making a new key ends a log being followed. An address that
 sends requests that do not check out is turned away for a minute after ten of them; nobody else is,
 except that a public IPv6 address is counted with the rest of its /64.
+
+### The Deck over the API
+
+For an app that edits the [Deck](deck.md) away from the setup page. `GET /api/v1/deck` answers:
+
+```json
+{
+  "cols": 4, "rows": 3,
+  "pages": [
+    {"buttons": [
+      {"label": "Live", "action": "obs_scene", "scene": "Live"},
+      {"label": "Mic", "icon": "microphone-off", "color": "red", "action": "obs_mute", "input": "Mic"},
+      {"label": "Backup", "action": "pc_run", "computer": "Studio"},
+      {"action": "pc_open", "computer": "Studio", "value": "Safari"},
+      {}
+    ]}
+  ],
+  "computers": [{"name": "Studio", "connected": true, "apps": ["OBS", "Safari"]}],
+  "obs": {"addr": "192.168.x.y", "password_set": true},
+  "actions": [{"id": "", "label": "Empty", "api": true}, {"id": "obs_scene", "label": "Switch scene", "api": true},
+              {"id": "pc_keys", "label": "Press keys", "api": false}],
+  "colors": ["", "blue", "green", "red", "orange", "purple", "gray"],
+  "limits": {"cols_min": 2, "cols_max": 6, "rows_min": 1, "rows_max": 4, "pages_max": 10,
+             "text_max": 256, "value_max": 4096}
+}
+```
+
+(`actions` lists all ten; two are shown here.) A page's buttons are its squares row by row, `{}` an
+empty one; a button has `label`, `icon` (a Material Design icon name), `color` (empty is the action's
+own), `action`, and what the action needs: `scene` (`obs_scene`, and `obs_source` with `source`),
+`input` (`obs_mute`), `computer` and `value` (the `pc_` actions). A computer is named only, with whether
+its agent answered the last time it was asked and the apps it lists; never its address or pairing key,
+and OBS's password is never shown, only whether one is set. A **Press keys**, **Type text** or **Run
+script** button is shown without its `value` (the keys, the text or the script), which may be a
+password typed into your session; it is still kept as it is when sent back that way.
+
+`PUT /api/v1/deck/pages/<n>` takes the page's buttons as the same JSON array, at most the grid's
+`cols` × `rows`; squares not sent are empty. A button is checked as the setup page checks it (a scene
+button needs its scene, and so on), and a field the device does not know is refused, not left out.
+The API may make fewer kinds of button than the setup page, because a key in a script is not a person
+at the setup page:
+
+- It may make and change OBS buttons, and **Open app** (`pc_open`) buttons for a computer that is
+  paired, opening one of the apps that computer's agent lists (`apps` above); not a website.
+- It may not make **Press keys**, **Type text** or **Run script** buttons (`pc_keys`, `pc_type`,
+  `pc_run`), since those act in your signed-in session. Nor may it change, move or remove one made on
+  the setup page: send it back unchanged in its place. A page that has one cannot be removed here.
+- Any button sent back exactly as `GET` showed it, in its place, is kept as it is, so an app need not
+  understand every button to change one.
+
+A request that breaks a rule is answered 400 with the reason, such as `row 1, button 3 presses keys,
+types or runs a script on a computer: it is changed or removed on the setup page; send it back
+unchanged`, and nothing is saved. A page that is saved is written to the device's settings once. The
+settings lock (the screen's PIN) guards the settings on the screen, not the API: the API is guarded by
+its key.
 
 ## 12. Reaching the device from away
 
@@ -2880,8 +3070,9 @@ on the setup page's **Add-ons** card (**System** tab). The card has three parts:
   another kind of device or another model, one that needs a newer TECHO5, one whose release can't be
   installed from the card yet, and one that needs more memory than the device can spare are listed
   too, grayed out with the reason.
-- **Installed:** whether each one is running, **Start** and **Stop**, the last lines of its log, **Update**
-  when the catalog has a newer version, **Remove**, and a link to its own page if it has one.
+- **Installed:** whether each one is running, how much it writes to the device's storage a day,
+  **Start** and **Stop**, the last lines of its log, **Update** when the catalog has a newer version,
+  **Remove**, and a link to its own page if it has one.
 - **Found on this device, not from the catalog:** programs started by hand from `rc.local` (below).
 
 Every install shows this warning first, and you have to tick the box under it to go on:
@@ -2930,6 +3121,15 @@ How the device runs them:
 - **A bounded log**, at most about 512 KB on the device's storage, shown on its card. What it keeps in
   its `state` folder is held to four times the storage its listing gives (at least 64 MB); one that
   grows past that is stopped, and the card says so.
+- **Its writes measured.** Every ten minutes the device reads how much each running add-on has
+  written to its storage (the kernel's `write_bytes` in `/proc/<pid>/io`, for its program, everything
+  under it and anything else its user runs), and the card says "Writes about N MB a day to storage",
+  over the last day, or from what it has seen once the add-on has run for an hour. Writes to `/tmp`,
+  `/run` and `/dev/shm` are memory and don't count. TECHO5 itself writes about 35 MB a day; an add-on
+  that writes more than 50 MB a day is said in the log and on the card, as it wears the device's
+  storage (the eMMC) faster, but it isn't stopped for it. The figures are kept in memory only, so they
+  start again when TECHO5 restarts, and a process that leaves the add-on's tree and exits between two
+  looks takes its last ten minutes' writes with it.
 - **Memory checked first.** An add-on that would leave less than 100 MB of memory for TECHO5 is not
   installed or started, and the card says why; one that can't start for memory is tried again, like a
   crash. An Echo Dot 2nd gen has about 445 MB free.
@@ -2940,6 +3140,14 @@ How the device runs them:
 - **Remove** stops it, closes its ports and deletes its folder, `/data/techo5-addons/<id>`. What
   it keeps (its settings, an account it was linked to) is kept for installing it again unless you tick
   the box to delete it too.
+
+An add-on can also use TECHO5's **add-on API** ([addon-api.md](addon-api.md)) to answer commands from
+Home Assistant and voice, say words, set timers that ring on the device, keep the screen on, add
+entities to Home Assistant, or play a video. Each thing it uses is a line on its card above the
+warning, it gets only those, and an update that uses something new asks for the box again. An add-on
+with settings of its own has them on its card, under **Its settings**, with **Save** and sometimes
+**Test**; they are kept beside the add-on, not in the device's settings or a backup, and a secret
+(a token, a password) is never shown again once saved.
 
 An add-on is a program on the device, so TECHO5 trusts it as it trusts itself: a video it sends to the
 device's own DLNA renderer plays without the question on the screen, for example. That is what "access
@@ -3018,6 +3226,11 @@ full what an add-on needs and how it is reviewed. In short, it needs:
   as needing a newer TECHO5. Everything else stays strict: a key the format doesn't know is refused
   anywhere but in a version skipped this way, so a version that uses a new field has to require the
   feature that brings it, and one that requires a feature has to use it.
+
+  A version with the add-on API's screen (`"requires": ["api1", "screen1"]`) may also carry an
+  `icon` the reviewer chooses, `mdi:` and a Material Design Icons name (`"icon": "mdi:chef-hat"`): the
+  add-on's mark on the device's screen in place of its initials
+  ([addon-api.md](addon-api.md#stage-2-the-screen)). The add-on cannot set it.
 
   Devices up to v1.6.53 read only format 1, and refuse the whole catalog for one field they don't
   know. So the catalog is published as two files from the one source: `catalog-v2.json`, everything in

@@ -35,7 +35,8 @@ func newWakeCmd() *cobra.Command {
 		Long: "Runs microWakeWord over the microphone array and prints every detection with the\n" +
 			"sliding-window score, plus how long inference takes per frame.\n\n" +
 			"The model is a .tflite file on the device. Nothing is sent anywhere. The feature front end is\n" +
-			"the daemon's: the exact one when TECHO5_WAKE_FRONTEND=exact is set.",
+			"the daemon's: the exact one on the Echo Dot 5th gen or when TECHO5_WAKE_FRONTEND=exact is set,\n" +
+			"the approximate one elsewhere or when it is set to approx.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			models, err := wake.Installed(dir)
@@ -185,6 +186,9 @@ func wakeFromWAV(out io.Writer, det *detect.Detector, front, path string) error 
 		start := time.Now()
 		hit := det.ProcessAudio(samples[off : off+mic.FrameSamples])
 		spent += time.Since(start)
+		if err := det.Err(); err != nil {
+			return fmt.Errorf("%s: the model did not run at %.2fs: %w", path, float64(off)/mic.Rate, err)
+		}
 
 		if hit {
 			hits++

@@ -166,6 +166,9 @@ type Player struct {
 	// first is the volume curve to apply in front of the tuning, where this tuning has one
 	// (firstCurves); nil turns down what the tuning produced instead.
 	first *[VolumeSteps + 1]float64
+	// level is each step's level as a fraction of full volume, for the tuning to choose its filter by,
+	// where the unit's own curves say (vendor_volume.go); nil takes the step's share of the dial.
+	level *[VolumeSteps + 1]float64
 	// lifted is first with Louder top volume's lift (louder_top.go), where this tuning has one, and
 	// louderTop whether the switch is on.
 	lifted    *[VolumeSteps + 1]float64
@@ -1123,6 +1126,9 @@ func (p *Player) fill(buf []byte) {
 	// dial is picks the one it meant.
 	if tuned {
 		share := float64(step) / VolumeSteps
+		if p.level != nil {
+			share = p.level[max(0, min(step, VolumeSteps))]
+		}
 		heat := int(p.heat.Load())
 		for _, chain := range p.chains {
 			chain.Volume(share)

@@ -32,8 +32,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/lib/mdi"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safename"
 	"github.com/HuskerMinion/techo5/echod/internal/update"
+	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 )
 
 // Format is the newest catalog format this build reads, and FormatV1 the first, which devices before
@@ -47,9 +49,11 @@ const (
 )
 
 // Features are what a format 2 version can require that this build knows: "files", the extra files a
-// version brings (Version.Files). A version that requires anything else is for a newer TECHO5, and is
-// skipped. Each feature here is a field a version may use only when it requires the feature.
-var Features = []string{"files"}
+// version brings (Version.Files), "api1", the add-on API's first level (Version.API, pkg/addonapi), and
+// "screen1", its screen (the screen capability). A version that requires anything else is for a newer
+// TECHO5, and is skipped. Each feature here is a field a version may use only when it requires the
+// feature: a device before stage 2 does not know the screen capability, and would refuse the catalog.
+var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1}
 
 // Catalog is the whole file.
 type Catalog struct {
@@ -136,6 +140,26 @@ type Version struct {
 	Root     bool   `json:"root"`
 	MemoryMB int    `json:"memory_mb"`
 	DiskMB   int    `json:"disk_mb"`
+
+	// API is the add-on API level the version speaks, as its addon.json says (requires "api1"), and
+	// Capabilities what it uses of it, each a line on the consent screen. Commands are the names of the
+	// commands it declares and Entities its entities as domain.id ("sensor.step"), which the consent
+	// screen lists and which ask again when an update adds one.
+	API          int      `json:"api,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	Commands     []string `json:"commands,omitempty"`
+	Entities     []string `json:"entities,omitempty"`
+
+	// Icon is the add-on's mark on the device's screen (its tile under the Add-ons tab, its item on the
+	// Spot's dial, its page's name bar and its card's label), a Material Design Icons name as Home
+	// Assistant gives one ("mdi:chef-hat"), chosen by whoever reviews the listing, never by the add-on:
+	// neither its manifest nor anything it sends can set or change it, as an icon it picked could pass
+	// for one of the device's own. Without one the mark is the add-on's initials. It marks a page, so
+	// only a version with the screen capability has one, and it is a field of the version, not of the
+	// add-on, so that it rides on "screen1": a device that does not know the screen skips the version
+	// whole, where an unknown key beside the add-on's name would have every device before it refuse
+	// the catalog (decodeStrict).
+	Icon string `json:"icon,omitempty"`
 
 	// Withdrawn, when not empty, is why this version is no longer listed (a later one may be).
 	Withdrawn string `json:"withdrawn,omitempty"`
@@ -551,6 +575,17 @@ func (v Version) valid(id string, format int) error {
 	if err := ValidPorts(v.Ports, v.Root); err != nil {
 		return fmt.Errorf("catalog: %s: %w", what, err)
 	}
+	if err := v.validAPI(); err != nil {
+		return fmt.Errorf("catalog: %s: %w", what, err)
+	}
+	if err := v.validIcon(); err != nil {
+		return fmt.Errorf("catalog: %s: %w", what, err)
+	}
+	// A Dot has no screen to draw a page or a card on: a version that uses one is not for it, and its
+	// owner would be asked to agree to a line that means nothing there.
+	if _, dot := v.MinTECHO5["dot"]; dot && slices.Contains(v.Capabilities, addonapi.CapScreen) {
+		return fmt.Errorf("catalog: %s uses the screen capability, and names the dot, which has no screen", what)
+	}
 	switch {
 	case v.MemoryMB <= 0:
 		return fmt.Errorf("catalog: %s gives no memory use", what)
@@ -566,7 +601,117 @@ func (v Version) uses() []string {
 	if len(v.Files) > 0 {
 		f = append(f, "files")
 	}
+	if v.API > 0 || len(v.Capabilities) > 0 || len(v.Commands) > 0 || len(v.Entities) > 0 {
+		f = append(f, addonapi.LevelAPI1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapScreen) || v.Icon != "" {
+		f = append(f, addonapi.LevelScreen1)
+	}
 	return f
+}
+
+// ValidIcon reports whether name is an icon this build can draw as an add-on's mark: spelled as the
+// catalog spells one (IconSpelled), and the name of an icon in the Material Design Icons this build draws
+// (lib/mdi). mkcatalog holds every icon to it (Publishable), so a catalog is never signed with a mark a
+// device would draw empty; a device reading a catalog only spells it (IconSpelled), and draws the add-on's
+// initials for an icon its font does not have, so a catalog signed against a newer font than an older
+// device's is not refused there whole.
+func ValidIcon(name string) bool {
+	if !IconSpelled(name) {
+		return false
+	}
+	_, known := mdi.Rune(strings.TrimPrefix(name, "mdi:"))
+	return known
+}
+
+// IconSpelled reports whether name is spelled as an icon the catalog may give an add-on: "mdi:" and an
+// icon's name as Material Design Icons names one. Not "hass:", Home Assistant's old name for the same set,
+// nor a bare name: one spelling, as the reviewer reads it.
+func IconSpelled(name string) bool {
+	bare, ok := strings.CutPrefix(name, "mdi:")
+	return ok && iconBare.MatchString(bare)
+}
+
+// iconBare is an icon's name after "mdi:", as the set names its icons.
+var iconBare = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+
+// validIcon checks a version's icon: a known one, and only on a version with a page to mark.
+func (v Version) validIcon() error {
+	switch {
+	case v.Icon == "":
+		return nil
+	case !IconSpelled(v.Icon):
+		return fmt.Errorf("its icon %q is not mdi: and the name of a Material Design Icons icon", v.Icon)
+	case !slices.Contains(v.Capabilities, addonapi.CapScreen):
+		return errors.New("it has an icon without the screen capability, and so no tile or page for it to mark")
+	}
+	return nil
+}
+
+// Publishable holds a catalog to what is checked before it is signed, beyond what every device checks
+// as it reads one (Parse): each version's icon is one this build's icon font has (ValidIcon), so no
+// device of this build draws an empty mark; and each add-on's name has no control character, nor one
+// that is not seen or reorders the words around it (addonapi.HasHidden), as it is drawn on the screen
+// beside the add-on's page and card. A device does not refuse a catalog for either, which would leave
+// it with no catalog at all over one entry: it draws the initials for an icon it lacks, and the name
+// without what it should not hold.
+func (c Catalog) Publishable() error {
+	for _, a := range c.Addons {
+		if addonapi.HasHidden(a.Name) {
+			return fmt.Errorf("catalog: %s's name %q holds a control character, or one that is not seen or reorders the words around it", a.ID, a.Name)
+		}
+		for _, v := range a.Versions {
+			if v.Icon != "" && !ValidIcon(v.Icon) {
+				return fmt.Errorf("catalog: %s %s's icon %q is not one this build's icon font has", a.ID, v.Version, v.Icon)
+			}
+		}
+	}
+	return nil
+}
+
+// refPattern is an entity as the catalog lists it, domain and id.
+var refPattern = regexp.MustCompile(`^[a-z_]+\.[a-z][a-z0-9_]{0,31}$`)
+
+// validAPI checks what a version lists of the add-on API, as its manifest's validAPI does: the level,
+// the capabilities, and the commands and entities there exactly when their capabilities are.
+func (v Version) validAPI() error {
+	declares := len(v.Capabilities) > 0 || len(v.Commands) > 0 || len(v.Entities) > 0
+	switch {
+	case v.API == 0 && declares:
+		return errors.New("it lists capabilities, commands or entities without an api level")
+	case v.API == 0:
+		return nil
+	case v.API != addonapi.Version:
+		return fmt.Errorf("API level %d is not one this build speaks (%d)", v.API, addonapi.Version)
+	case v.Root:
+		return errors.New("an add-on that runs as root cannot use the API")
+	}
+	if err := ValidCapabilities(v.Capabilities); err != nil {
+		return err
+	}
+	has := func(c string) bool { return slices.Contains(v.Capabilities, c) }
+	switch {
+	case has(addonapi.CapCommands) != (len(v.Commands) > 0):
+		return errors.New("commands are listed with the commands capability, and only with it")
+	case has(addonapi.CapEntities) != (len(v.Entities) > 0):
+		return errors.New("entities are listed with the entities capability, and only with it")
+	case len(v.Commands) > addonapi.MaxCommands:
+		return fmt.Errorf("it lists %d commands, more than %d", len(v.Commands), addonapi.MaxCommands)
+	case len(v.Entities) > addonapi.MaxEntities:
+		return fmt.Errorf("it lists %d entities, more than %d", len(v.Entities), addonapi.MaxEntities)
+	}
+	for i, c := range v.Commands {
+		if !addonapi.ValidName(c) || slices.Contains(v.Commands[:i], c) {
+			return fmt.Errorf("the command %q is not a name, or is listed twice", c)
+		}
+	}
+	for i, e := range v.Entities {
+		domain, _, _ := strings.Cut(e, ".")
+		if !refPattern.MatchString(e) || !slices.Contains(addonapi.EntityDomains, domain) || slices.Contains(v.Entities[:i], e) {
+			return fmt.Errorf("the entity %q is not domain.id of a domain an add-on may have, or is listed twice", e)
+		}
+	}
+	return nil
 }
 
 // validRequires checks what a version requires against what it uses. Format 1 has no requires, nor any
@@ -801,10 +946,16 @@ func (a Addon) Latest() (Version, bool) {
 // Asks is what an add-on asks of the device beyond being run: what the owner agrees to with the box.
 // Files are the extra files its build for this device brings, by name and hash: what is put on the
 // device beside the program is agreed to as the program is, so a new or changed one asks again.
+//
+// Capabilities, Commands and Entities are what it uses of the add-on API: a new capability, command or
+// entity asks again, as a new port does.
 type Asks struct {
-	Ports []Port    `json:"ports"`
-	Root  bool      `json:"root"`
-	Files []FilePin `json:"files,omitempty"`
+	Ports        []Port    `json:"ports"`
+	Root         bool      `json:"root"`
+	Files        []FilePin `json:"files,omitempty"`
+	Capabilities []string  `json:"capabilities,omitempty"`
+	Commands     []string  `json:"commands,omitempty"`
+	Entities     []string  `json:"entities,omitempty"`
 }
 
 // FilePin is an extra file as it was agreed to.
@@ -815,7 +966,8 @@ type FilePin struct {
 
 // Asks is what this version asks of a device of the architecture arch.
 func (v Version) Asks(arch string) Asks {
-	a := Asks{Ports: slices.Clone(v.Ports), Root: v.Root}
+	a := Asks{Ports: slices.Clone(v.Ports), Root: v.Root, Capabilities: slices.Clone(v.Capabilities),
+		Commands: slices.Clone(v.Commands), Entities: slices.Clone(v.Entities)}
 	for _, f := range v.FilesFor(arch) {
 		a.Files = append(a.Files, FilePin{Name: f.Name, SHA256: f.SHA256})
 	}
@@ -849,6 +1001,21 @@ func (a Asks) More(before Asks) []string {
 			more = append(more, "the extra file "+f.Name)
 		case before.Files[i].SHA256 != f.SHA256:
 			more = append(more, "a changed "+f.Name)
+		}
+	}
+	for _, c := range a.Capabilities {
+		if !slices.Contains(before.Capabilities, c) {
+			more = append(more, "the "+c+" capability")
+		}
+	}
+	for _, c := range a.Commands {
+		if !slices.Contains(before.Commands, c) {
+			more = append(more, "the command "+c)
+		}
+	}
+	for _, e := range a.Entities {
+		if !slices.Contains(before.Entities, e) {
+			more = append(more, "the entity "+e)
 		}
 	}
 	return more

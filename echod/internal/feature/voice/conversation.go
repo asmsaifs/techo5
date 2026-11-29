@@ -138,6 +138,16 @@ type event struct {
 	// peak is an evCandidate's or an evScored's score.
 	peak float64
 
+	// clarity is how clearly Nearest device heard an evStart's or an evFaint's wake, when it measured.
+	clarity wakeClarity
+
+	// chimed is when an evStart's wake sound was played, as the word was heard and ahead of the turn
+	// (Voice.ChimeNow, #727); zero for a turn that chimes as it opens, as every other does.
+	chimed time.Time
+
+	// claimed is an evContested whose answer came of a claim, the wake's clarity weighed by the devices.
+	claimed bool
+
 	// gen and answer are an evContested's: which decision (deciding.gen), and whether this device answers.
 	gen    uint64
 	answer bool
@@ -202,6 +212,12 @@ type conversation struct {
 	effect       atomic.Pointer[string]
 	effectPosted atomic.Bool
 
+	// words is what the satellite advertises as listening, by slot, kept here as it is set
+	// (Voice.setActiveWakeWords): read from any goroutine (ChimeNow runs on the wake engine's), where the
+	// satellite's own field is written on the connection's. Nil where nothing set it (a test's bare
+	// satellite), which then reads the field.
+	words atomic.Pointer[[]string]
+
 	// now is the clock, for tests.
 	now func() time.Time
 
@@ -250,6 +266,12 @@ type conversation struct {
 	// before the transcript comes (the stop word heard in the same "stop", #754), and a stop said to a
 	// ring is answered by the ring ending, whenever that was.
 	overRing bool
+
+	// overVideo says a video was playing when this turn opened, which the turn's screen paused under
+	// it (video.Covered). A stop said in the turn is meant for it: Home Assistant has nothing of the
+	// device's playing to stop, and its "OK, stopped." would leave the video going on once the turn
+	// was over.
+	overVideo bool
 
 	// closing says what was heard was only a way of ending the conversation ("thank you", "that's
 	// all"), so the reply to it is the last thing said: no follow-up listens after it (#510).
@@ -329,6 +351,14 @@ type conversation struct {
 	// starts, a RUN_END or an error is the old run's.
 	staleRun bool
 
+	// runTail is a turn that ended thinking or replying, whose run can still be sending: a reply
+	// interrupted by the wake word goes on streaming for a moment, past its RUN_END. lateRun is a turn
+	// opened after one, on Home Assistant, whose own RUN_START has not come yet: until it does, what
+	// arrives is the run before's. Taken for the new turn's, a chunk of the old reply had it replying
+	// before anything was said, which ended its audio, so Home Assistant heard nothing and the turn
+	// closed, the ring dark, within 30 ms of opening.
+	runTail, lateRun bool
+
 	// nextConfirm is the soonest another wake may be asked about, and confirmGap the wait after this
 	// one: it grows with every wake Home Assistant did not hear, so a steady sound near the word is
 	// not asked about every couple of seconds, and starts again from a wake that was real.
@@ -385,6 +415,14 @@ type nextTurn struct {
 	// confirmed is a wake the device was not sure of that Home Assistant confirmed (hawake.go): at is
 	// then when the device's own engine scored it, and the turn reaches back to there (historyFor).
 	confirmed bool
+
+	// clarity is how clearly Nearest device heard the wake that opened it, for the turn's event (#727).
+	clarity wakeClarity
+
+	// chimed is when its wake sound played, at the word and before the devices decided which answers
+	// (#727): the turn opens without a second one, and what it sends is timed from that one. Zero for
+	// a turn that chimes as it opens.
+	chimed time.Time
 
 	// rtResume is a realtime follow-up that keeps the session the last turn opened, rather than opening
 	// one of its own, so the provider still has the conversation (#487). idle keeps the session for it
@@ -599,6 +637,18 @@ func (c *conversation) handle(e event) {
 	c.consider()
 }
 
+// ofRun is whether an event is one Home Assistant sends for a run: one that arrives for a turn before its
+// own run has started (lateRun) is the run before's. Not an error, which the new run may send before it
+// starts at all (another device answered first).
+func ofRun(k eventKind) bool {
+	switch k {
+	case evHeard, evSpeaking, evReplyText, evReplyURL, evEarlyReply, evContinue,
+		evStreamStart, evStreamAudio, evStreamEnd, evRunEnd:
+		return true
+	}
+	return false
+}
+
 // dropQuestion takes an announced question off the screen when no turn is there to answer it.
 func (c *conversation) dropQuestion() {
 	if c.phase == phaseIdle && c.shown.Phase == phaseReplying.String() {
@@ -608,6 +658,10 @@ func (c *conversation) dropQuestion() {
 }
 
 func (c *conversation) turnEvent(e event) {
+	if c.lateRun && c.phase != phaseIdle && ofRun(e.kind) {
+		slog.Debug("an event of the run before this turn's, dropped", "kind", e.kind, "phase", c.phase)
+		return
+	}
 	switch e.kind {
 	case evScored:
 		c.scored(e.slot, e.peak, e.at)
@@ -616,7 +670,7 @@ func (c *conversation) turnEvent(e event) {
 		// A turn that could not open (no pipeline, the microphones on a camera call) leaves no answer
 		// to follow an announced question, so the question goes as a cut-off one does. One only put off
 		// (a wake word run or a mistaken turn still closing) opens in a moment: the question stays.
-		if !c.start(nextTurn{slot: e.slot, woke: e.woke, asked: e.asked, at: e.at, waited: e.waited}) && c.pending == nil {
+		if !c.start(nextTurn{slot: e.slot, woke: e.woke, asked: e.asked, at: e.at, waited: e.waited, clarity: e.clarity, chimed: e.chimed}) && c.pending == nil {
 			c.dropQuestion()
 		}
 
@@ -704,6 +758,22 @@ func (c *conversation) turnEvent(e event) {
 			slog.Info("heard a stop in a turn opened over a ring, answered by the ring ending", "slot", c.slot+1)
 			c.clearPending()
 			c.idle("stopped the ring", activity.Answered)
+			if !c.stopsAtOnce() {
+				c.draining = true
+				c.grace = time.NewTimer(drainFor)
+			}
+			return
+		}
+
+		// The same for a video the turn was opened over: "stop", "stop playing", "stop the video" end it
+		// here, and the turn ends quietly with it, the picture going being the answer. A ring over the
+		// video is what a stop is for first, so not while one sounds or the turn was opened over one.
+		if c.overVideo && !c.overRing && !ring.IsSounding() && c.phase != phaseIdle && stopsVideo(e.text) {
+			slog.Info("heard a stop in a turn opened over a video, stopping it", "slot", c.slot+1)
+			// Before the turn ends, so the screen it leaves has no video to uncover and carry on.
+			stopVideo()
+			c.clearPending()
+			c.idle("stopped the video", activity.Answered)
 			if !c.stopsAtOnce() {
 				c.draining = true
 				c.grace = time.NewTimer(drainFor)
@@ -1066,10 +1136,17 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	if c.phase != phaseIdle {
 		slog.Info("conversation interrupted", "was", c.phase, "from", c.slot+1, "slot", slot+1)
 		c.sound.Silence()
+		// A wake sound played at the word (#727) and still sounding has just been cut with the rest: the
+		// turn chimes again as it opens, or it would open with no sound at all.
+		chimed := n.chimed
+		if !chimed.IsZero() && c.now().Sub(chimed) < toneEnds(slot, n.followUp) {
+			slog.Info("the early wake sound was cut by the interrupt; the turn chimes as it opens", "slot", slot+1)
+			chimed = time.Time{}
+		}
 
 		// Held back before the turn ends, so that ending it does not hand the speaker back to a track
 		// for the moment it takes the next turn to open.
-		c.pending = &nextTurn{slot: slot, woke: n.woke, asked: n.asked, at: n.at}
+		c.pending = &nextTurn{slot: slot, woke: n.woke, asked: n.asked, at: n.at, clarity: n.clarity, chimed: chimed}
 		c.turn.Cancels(activity.Interrupted)
 		c.idle("interrupted", activity.Canceled)
 
@@ -1102,7 +1179,9 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	}
 	if !c.be.Ready() {
 		slog.Warn("no voice pipeline ready, ignoring wake", "slot", slot+1, "backend", c.be.Name())
-		wakeword.Chime(slot, n.followUp)
+		if n.chimed.IsZero() {
+			wakeChime(slot, n.followUp)
+		}
 		why := FailedNoAssistant
 		if _, home := c.be.(ha); home {
 			why = FailedNotReady
@@ -1135,6 +1214,9 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	c.lookHere = false
 	// A silenced ring still counts as sounding (ring.Silence), so a wake word said at one is seen here.
 	c.overRing = ring.IsSounding()
+	// Asked before the turn's screen comes up and pauses the video, and after it too (a follow-up)
+	// that pause still counts as playing (video.Running).
+	c.overVideo = videoRunning()
 	c.closing, c.closingExact = false, false
 	// Counted from the wake word: a turn it opens starts again, a follow-up is one more in a row.
 	if n.followUp {
@@ -1147,14 +1229,20 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	// first, and it has a second of queued music to get through, so every step it waits behind is a
 	// step of full-volume music over somebody who has already started talking.
 	//
-	// It also keeps the chime out of the duck: the chime is mixed into the queue after this, so it
-	// sounds at its own level rather than being faded along with the track underneath it.
+	// The chime is never ducked, whether it plays after this or played at the word (#727): it is mixed
+	// into the speaker's own queue, and ducking rewrites only the track's (speaker.Bed), so it sounds at
+	// its own level rather than being faded along with the track underneath it.
 	c.hold(true)
 
 	// A follow-up chimes like the wake word that started the conversation, unless the slot has been
 	// told a follow-up should be silent: the microphone is open again with nothing said to say so. It
 	// is not a wake, though, so it does not report a phrase nobody spoke.
-	wakeword.Chime(slot, n.followUp)
+	//
+	// A wake word that chimed as it was heard, while the devices decided which of them answers, has
+	// had its sound (#727): a second would be heard as a second turn, and would land on the request.
+	if n.chimed.IsZero() {
+		wakeChime(slot, n.followUp)
+	}
 	if !n.followUp {
 		c.log.Woke(phrase)
 	}
@@ -1162,8 +1250,18 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	if n.woke && !n.continued {
 		c.wakeOpened(slot, n.at)
 	}
+	// Only a wake's: a follow-up or a button never had one measured, and one it carried over would be
+	// another turn's.
+	if n.woke && !n.followUp && n.clarity.measured {
+		c.turn.Clarified(n.clarity.dB)
+	}
 	recording.Get().Opens(c.turn.ID(), slot)
 	be := c.be
+	// Set for every turn, not only one that waits: a turn on another backend, or one continued on Home
+	// Assistant's own run, has no RUN_START coming to clear it, and a lateRun left over from a turn that
+	// never got its own (refused as a duplicate, canceled first) would drop everything it is sent.
+	_, onHA := be.(ha)
+	c.lateRun = onHA && !n.continued && c.runTail
 	if !n.continued {
 		asked := phrase
 		if n.afterWatch && slot == 0 {
@@ -1206,10 +1304,15 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	if n.woke && !n.at.IsZero() {
 		heard = time.Since(n.at)
 	}
-	c.startAudio(slot, n.followUp, hadAudio(n), historyFor(slot, n.followUp, n.confirmed, n.waited, heard))
+	history := historyFor(slot, n.followUp, n.confirmed, n.waited, heard)
+	if !n.chimed.IsZero() {
+		history = sinceChime(history, time.Since(n.chimed))
+	}
+	c.startAudio(slot, n.followUp, hadAudio(n), history, n.chimed)
 	// The phrase is logged for a follow-up too, because it is what chose the pipeline — not because
 	// anyone said it.
-	slog.Info("turn started", "slot", slot+1, "phrase", phrase, "follow_up", n.followUp, "on_ha", n.continued)
+	slog.Info("turn started", "slot", slot+1, "phrase", phrase, "follow_up", n.followUp, "on_ha", n.continued,
+		"chimed_early", !n.chimed.IsZero())
 	return true
 }
 
@@ -1388,6 +1491,8 @@ func (c *conversation) idle(why string, how activity.Ending) {
 	c.stopStreaming()
 	c.disarm()
 	c.closing, c.closingExact = false, false
+	// What comes now is past any turn: nothing is waiting on its own run's start.
+	c.lateRun = false
 
 	if was != phaseIdle {
 		if rt, ok := c.be.(*rtBackend); ok {
@@ -1412,6 +1517,9 @@ func (c *conversation) idle(why string, how activity.Ending) {
 	c.turn.Ends(how)
 	c.turn = nil
 
+	if was == phaseThinking || was == phaseReplying {
+		c.runTail = true
+	}
 	c.enter(phaseIdle)
 	c.claim.Clear()
 	c.player.Sounding(false)
@@ -1587,17 +1695,27 @@ func (c *conversation) trouble() {
 	feedback.Failure()
 }
 
+// activeWords is the wake words advertised as listening, by slot: the snapshot set with them, safe to
+// read off the conversation's goroutine.
+func (c *conversation) activeWords() []string {
+	if p := c.words.Load(); p != nil {
+		return *p
+	}
+	return c.vs.ActiveWakeWords
+}
+
 // phraseFor is what Home Assistant expects a turn to report for one of its wake word slots: the
 // spoken phrase, not the model's id. Which pipeline runs is resolved by comparing that phrase against
 // each slot's select, so a turn from slot n has to report slot n's own phrase.
 func (c *conversation) phraseFor(slot int) (string, bool) {
-	if slot < 0 || slot >= len(c.vs.ActiveWakeWords) {
+	words := c.activeWords()
+	if slot < 0 || slot >= len(words) {
 		return "", false
 	}
 
 	// From what is on disk, because a slot is only active once its model loaded, and the advertised list
 	// is not kept anywhere to be read.
-	id := c.vs.ActiveWakeWords[slot]
+	id := words[slot]
 	if m, ok := wake.Find(wake.Lib().Ours(), id); ok {
 		return m.Phrase, true
 	}
@@ -1673,8 +1791,24 @@ func (c *conversation) Woke(slot int) {
 }
 
 // WokeAt is Woke for a wake word heard at at and acted on now.
-func (c *conversation) WokeAt(slot int, at time.Time) {
-	c.post(event{kind: evStart, slot: slot, woke: true, at: at, waited: max(time.Since(at), 0)})
+func (c *conversation) WokeAt(slot int, at time.Time) { c.wokeAt(slot, at, wakeClarity{}, time.Time{}) }
+
+// wokeAt is WokeAt with how clearly Nearest device heard the word, if it measured, and when its wake
+// sound played if that was as it was heard (chimed, #727), zero if the turn is to play it.
+func (c *conversation) wokeAt(slot int, at time.Time, heard wakeClarity, chimed time.Time) {
+	c.post(event{kind: evStart, slot: slot, woke: true, at: at, waited: max(time.Since(at), 0), clarity: heard,
+		chimed: chimed})
+}
+
+// wakeChime plays a turn's wake sound; a test stands in to count them.
+var wakeChime = wakeword.Chime
+
+// wakeClarity is how far a wake word stood out from the room here, in dB, as Nearest device measured it to
+// weigh the wake against the other devices (#727). measured is false for a wake it did not weigh, Nearest
+// device off among them: nothing measures then, and a zero would read as a quiet room.
+type wakeClarity struct {
+	dB       float64
+	measured bool
 }
 
 // Cancel gives up on whatever is happening.
@@ -1700,7 +1834,7 @@ func audioSettings() *api.VoiceAssistantAudioSettings {
 
 // startAudio begins sending microphone frames. The streamer only reads, so it needs no coordination
 // beyond being told to stop. continued is a run that has had the audio up to now already.
-func (c *conversation) startAudio(slot int, followUp, continued bool, history time.Duration) {
+func (c *conversation) startAudio(slot int, followUp, continued bool, history time.Duration, chimed time.Time) {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.stopAudio = cancel
 
@@ -1716,7 +1850,7 @@ func (c *conversation) startAudio(slot int, followUp, continued bool, history ti
 	safe.Go("turn audio", func() {
 		defer streams.Done()
 		defer listened()
-		c.stream(ctx, be, slot, followUp, continued, id, history)
+		c.stream(ctx, be, slot, followUp, continued, id, history, chimed)
 	})
 }
 
@@ -1739,14 +1873,39 @@ func (c *conversation) stopStreaming() {
 // it was asked went to its wake word stage, not to speech-to-text, so the history is sent after all.
 func hadAudio(n nextTurn) bool { return n.continued && !n.confirmed }
 
-// stream sends microphone frames until it is told to stop.
-func (c *conversation) stream(ctx context.Context, be backend, slot int, followUp, continued bool, id string, history time.Duration) {
+// stream sends microphone frames until it is told to stop. chimed is when the wake sound played, for a
+// turn whose wake word chimed as it was heard (#727), zero for one that chimed as it opened.
+func (c *conversation) stream(ctx context.Context, be backend, slot int, followUp, continued bool, id string, history time.Duration, chimed time.Time) {
 	frames, pre, unlisten := c.source.ListenHistory("turn", history)
 	defer unlisten()
+	// How long before the end of the history the sound began places it in what is sent.
+	ago := time.Duration(-1)
+	if !chimed.IsZero() {
+		ago = chimedAgo(time.Since(chimed), speaker.Get().Latency())
+		slog.Debug("turn: wake sound played at the word", "chimed_ms_ago", ago.Milliseconds(),
+			"queued_ms_ago", time.Since(chimed).Milliseconds(), "output_ms", speaker.Get().Latency().Milliseconds())
+	}
 	hold := holdsForTone(slot, followUp)
 	slog.Info("turn: wake sound", "tone", wakeword.Tones(slot, followUp), "held", hold, "history_ms", len(pre)*1000/mic.Rate)
-	c.pump(ctx, be, slot, followUp, continued, hold, id, pre, frames)
+	c.pump(ctx, be, slot, followUp, continued, hold, id, ago, pre, frames)
 }
+
+// captureLag is how far behind the room the newest frame of the history is when it is handed out: up to
+// a frame (mic.FrameSamples), the capture's own buffering and the beamformer's few samples aside.
+const captureLag = time.Second * mic.FrameSamples / mic.Rate
+
+// chimedAgo is how long before the end of the history a sound queued queued ago began to be heard,
+// output being the speaker's latency then (speaker.Player.Latency): it sounded that much after it was
+// queued, and the history ends captureLag before now. Both put the sound later in the history than
+// the wall clock does, and an error the other way would send its start as the request, so both come
+// off; never below zero.
+func chimedAgo(queued, output time.Duration) time.Duration {
+	return max(queued-output-captureLag, 0)
+}
+
+// samplesIn is how many microphone samples d holds, and durationOf the other way.
+func samplesIn(d time.Duration) int        { return int(d * mic.Rate / time.Second) }
+func durationOf(samples int) time.Duration { return time.Duration(samples) * time.Second / mic.Rate }
 
 // historyFor is how far back a turn's history reaches. Without a wake sound people run straight on
 // into the request, so it takes mic.History from before the word was heard, the compromise that
@@ -1771,6 +1930,14 @@ func historyFor(slot int, followUp, confirmed bool, waited, heard time.Duration)
 		return min(max(waited, heard), mic.History+waited)
 	}
 	return mic.History + waited
+}
+
+// sinceChime is a turn's history, history, for a wake word whose sound played chimed ago, at the word
+// (#727): it reaches back at least to the sound, as far as the microphones' history goes (mic.Held). A
+// turn held back on its way to opening (a run still closing) opens later than the window it waited,
+// and with the reach historyFor gives it the first words said after the sound would fall out.
+func sinceChime(history, chimed time.Duration) time.Duration {
+	return min(max(history, chimed), mic.Held)
 }
 
 // prerollWithSound is whether a turn with a wake sound keeps the 250 ms before the word anyway
@@ -1848,9 +2015,28 @@ func toneEnds(slot int, followUp bool) time.Duration {
 }
 
 // pump sends the history and then the frames to the backend until it is told to stop. hold is
-// holdsForTone.
-func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp, continued, hold bool, id string, pre []int16, frames <-chan []int16) {
+// holdsForTone. chimed is how long before the end of the history the wake sound began, for a turn whose
+// wake word chimed as it was heard (#727), and negative for one whose sound plays as it opens.
+//
+// Everything timed from the wake sound is timed from where it is in what is sent. A sound that plays as
+// the turn opens comes after all of the history; one played at the word, while the devices decided
+// which of them answers, is inside it, and what was said after it is history the turn would otherwise
+// drop (without the canceller) or hear while it was still deaf to the sound (with it).
+func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp, continued, hold bool, id string, chimed time.Duration, pre []int16, frames <-chan []int16) {
 	buf := make([]byte, 0, mic.FrameSamples*2)
+
+	// early is a sound already played, and over where it stops mattering to the microphones, in
+	// samples from the start of the history: past its end while it still sounds, before its start
+	// once it had ended before the history began.
+	early := chimed >= 0 && wakeword.Tones(slot, followUp)
+	var over int
+	if early {
+		over = len(pre) - samplesIn(chimed) + samplesIn(toneEnds(slot, followUp))
+	}
+	// in is how much of the history the sound covers, and rest how much of it is still to come after
+	// the history.
+	in := min(max(over, 0), len(pre))
+	rest := over - len(pre)
 
 	// Send what was already said before this turn began. The wake word can only be recognized after
 	// it has been spoken, and people run straight on into the request, so the opening words exist only
@@ -1860,8 +2046,15 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 	// history holds the wake word rather than the request, and the tone itself is louder at the array
 	// than they are (holdsForTone). With the canceller the tone is taken out of what is sent, and the
 	// history reaches back to where the wake word was heard (historyFor).
+	//
+	// A sound played at the word was waited for there: what was said after it is the request, and is
+	// sent; the history up to the end of the sound is not, as before.
 	if hold {
-		pre = nil
+		if early {
+			pre = pre[in:]
+		} else {
+			pre = nil
+		}
 	}
 
 	// End of speech as the device hears it, which ends the turn when the pipeline has not already.
@@ -1891,24 +2084,40 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 	// end the turn in the pause of someone waiting for the sound. If the watching one heard speech, the
 	// turn also ends once nothing near it has been heard for saidQuiet: a request said inside the
 	// sound, or running just past it, that the fresh detector heard too little of to decide on.
+	//
+	// A sound played at the word (early) is over where it is in the history, not a sound's length after
+	// the turn opens: the history is split there, and only what is left of the sound after the history,
+	// if anything, is waited out on the clock.
 	var deafUntil time.Time
+	watching := false
 	if tone := wakeword.Tones(slot, followUp); tone && !hold {
-		deafUntil = clock().Add(toneEnds(slot, followUp))
+		watching = true
+		if early {
+			deafUntil = clock().Add(durationOf(rest))
+		} else {
+			deafUntil = clock().Add(toneEnds(slot, followUp))
+		}
 		ep.Hold(true)
 	}
-	watching := !deafUntil.IsZero()
 	var said saidCheck
-	see := func(frame []int16) {
-		sent += len(frame)
-		if watching && !clock().Before(deafUntil) {
-			watching = false
-			// After a wake word only: a follow-up opens on the reply's own tail and its sound, which are
-			// not a request.
-			if peak, _, speech := ep.Heard(); speech >= ep.Settings().Speech && !followUp {
-				said = saidCheck{off: saidOff * peak, peak: peak}
-			}
-			ep = endpoint.New(endpointSettings())
+	heardOut := func() {
+		watching = false
+		// After a wake word only: a follow-up opens on the reply's own tail and its sound, which are
+		// not a request.
+		if peak, _, speech := ep.Heard(); speech >= ep.Settings().Speech && !followUp {
+			said = saidCheck{off: saidOff * peak, peak: peak}
 		}
+		ep = endpoint.New(endpointSettings())
+	}
+	var feed func(frame []int16)
+	see := func(frame []int16) {
+		if watching && !clock().Before(deafUntil) {
+			heardOut()
+		}
+		feed(frame)
+	}
+	feed = func(frame []int16) {
+		sent += len(frame)
 		ended := ep.Feed(frame)
 		if !watching && said.watch(frame) {
 			ended = true
@@ -1932,7 +2141,15 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 			}
 		}
 	}
-	see(pre)
+	if early && watching {
+		feed(pre[:in])
+		if in < len(pre) {
+			heardOut()
+		}
+		feed(pre[in:])
+	} else {
+		see(pre)
+	}
 
 	// A run Home Assistant's engine heard the word in has had all of it, and is already listening to
 	// what follows: without a tone the history is only the end-of-speech detector's, which measures the
@@ -1961,9 +2178,13 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 	// Without the canceller the tone plays as the turn opens and is louder at the array than a talker
 	// across the room, so nothing is sent while it is sounding. What the speaker still has queued says
 	// when that is, and hardwareTail is what the driver holds after the queue runs out.
+	// A sound played at the word is waited out for only what is left of it.
 	var sounding time.Time
-	if hold {
+	switch {
+	case hold && !early:
 		sounding = time.Now().Add(toneEnds(slot, followUp))
+	case hold && rest > 0:
+		sounding = time.Now().Add(durationOf(rest))
 	}
 	var held int
 

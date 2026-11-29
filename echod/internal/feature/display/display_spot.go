@@ -40,6 +40,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/addonhost"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/alarm"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/assistant"
@@ -50,6 +51,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/firstrun"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/hastate"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/houseword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/mute"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
@@ -69,6 +71,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/touch"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/bootreason"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/fonts"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/keepawake"
 	"github.com/HuskerMinion/techo5/echod/internal/service"
 )
 
@@ -135,6 +138,9 @@ type Display struct {
 
 	// firstRun is what the first-run faces keep between frames (firstrun.go, firstrun_spot.go).
 	firstRun firstRunState
+
+	// addon is the add-on screen between frames, under mu (addon_screen_spot.go).
+	addon addonUI
 
 	light *esphome.Light
 	auto  *esphome.Switch
@@ -487,6 +493,7 @@ func build() *Display {
 		d.wake()
 	})
 	btaudio.Get().Changed.Listen(func(btaudio.State) { d.wake() })
+	houseword.Get().Changed.Listen(func(struct{}) { d.wake() })
 	d.listenDashboard()
 	assistant.SetScreen(d.showPageSpot)
 	phone.Get().Changed.Listen(d.callLights)
@@ -836,7 +843,7 @@ func (d *Display) gesture(g touch.Gesture) {
 	// a word to start, and Stop, where Start was, while they record. Its face takes every tap, and only
 	// the answers on the face that was drawn decide, once it has been up long enough to have been read
 	// (pageAsk), since the yes is in the same place on each of them.
-	if asking, c := setup.Get().Asking(), takes.Get().Card(); asking != "" || c.Up() {
+	if asking, j, c := setup.Get().Asking(), houseword.Get().Asking(), takes.Get().Card(); asking != "" || j.Up() || c.Up() {
 		if g.Kind == touch.Tap {
 			drawn, settled := d.pask.answerable(time.Now())
 			yes, answered := askTapSpot(g.Y)
@@ -845,6 +852,10 @@ func (d *Display) gesture(g touch.Gesture) {
 			case asking != "":
 				if drawn == letInKey(asking) {
 					answerSetup(yes, asking)
+				}
+			case j.Up():
+				if drawn == joinKey(j) {
+					answerJoin(yes, j.ID)
 				}
 			case drawn != takesKey(c):
 			case c.Phase == takes.Armed:
@@ -957,6 +968,13 @@ func (d *Display) gesture(g touch.Gesture) {
 	if d.captionsTap(g) {
 		return
 	}
+	// An add-on's page takes every finger but a hold, which is the ring menu's as everywhere
+	// (addon_screen_spot.go).
+	if g.Kind != touch.Hold && d.addonPageShowing() {
+		d.addonGesture(g)
+		d.wake()
+		return
+	}
 	d.mu.Lock()
 	dashUp := d.dashShowing
 	d.mu.Unlock()
@@ -1008,6 +1026,10 @@ func (d *Display) gesture(g touch.Gesture) {
 			d.wake()
 			return
 		}
+	}
+	// An add-on's card on the clock: its chips, the way to its page, and a swipe to put it away.
+	if d.addonCardGesture(g) {
+		return
 	}
 	if d.musicFaceUp() {
 		switch g.Kind {
@@ -1333,6 +1355,9 @@ func (d *Display) act(id itemID) {
 		go pickCamera(i)
 		return
 	}
+	if d.actAddons(id) {
+		return
+	}
 	switch id {
 	case itemTalk:
 		d.locked(d.closeMenu)
@@ -1386,7 +1411,7 @@ func (d *Display) act(id itemID) {
 			d.locked(d.closeMenu)
 		}
 	case itemSettings:
-		d.locked(d.openSettings)
+		d.askFirst(func() { d.locked(d.openSettings) })
 	case itemSleep:
 		d.locked(d.closeMenu)
 		d.mu.Lock()
@@ -1471,6 +1496,8 @@ func (d *Display) Start(context.Context) error {
 	d.r = newRoundRenderer(dev.Canvas())
 	fw, fh := dev.FrameSize()
 	w, h := dev.Size()
+	addonhost.SetScreenSize(w, h) // what hello tells an add-on
+	d.addonStart()
 	video.Get().UseScreen(video.Screen{W: w, H: h, Rotated: dev.Rotated(), PixFmt: dev.PixFmt()}, fw, fh)
 	d.settleScreen(dev)
 	slog.Info("screen open", "fb", dev.String())
@@ -1509,6 +1536,9 @@ func (d *Display) Run(ctx context.Context) error {
 }
 
 func (d *Display) frame() (next time.Duration) {
+	// What of the add-ons is in view is settled as the frame ends, whichever way it ends.
+	d.addonFrameBegin()
+	defer d.addonSettle()
 	d.videoPainting, d.vp.dark = false, false
 	now := time.Now()
 	if d.dev != nil {
@@ -1592,7 +1622,7 @@ func (d *Display) frame() (next time.Duration) {
 	_, reminding := remind.Get().Showing()
 	vs := video.Get().State()
 	busy := view.Phase != "idle" || sheetOpen || ringingNow(now).any() || phone.Get().Busy() || pinIsOpen() ||
-		sunriseProgress(now) > 0 || asksAtDevice() || reminding || vs.Active()
+		sunriseProgress(now) > 0 || asksAtDevice() || reminding || vs.Active() || keepawake.Held()
 	if d.awayTick(now, on, busy, view.Phase != "idle", nightNow(now)) {
 		d.mu.Lock()
 		on = d.on
@@ -1787,8 +1817,12 @@ func (d *Display) frame() (next time.Duration) {
 	// still standing in it. It was set only on the idle page once, and the press could not be given
 	// without leaving settings first.
 	s.setupAsking = setup.Get().Waiting()
-	// Takes of a word asked for there are the same kind of face, and wait their turn behind a browser
-	// asking to be let in.
+	// An offer of the house word is the same kind of face, behind a browser asking to be let in, and
+	// takes of a word asked for there behind both.
+	if !s.setupAsking {
+		s.join = houseword.Get().Asking()
+		s.setupAsking = s.join.Up()
+	}
 	if !s.setupAsking {
 		s.takes = takes.Get().Card()
 		s.setupAsking = s.takes.Up()
@@ -1815,6 +1849,10 @@ func (d *Display) frame() (next time.Duration) {
 	s.reminderScroll = d.reminderScroll
 	d.mu.Unlock()
 	d.alertSceneSpot(&s, now)
+	d.addonSceneSpot(&s)
+	if s.addonPage != nil {
+		boring = false // the page, not the clock: no screensaver and no light before an alarm over it
+	}
 	s.missed = missedNote(now, true)
 
 	if boring {
@@ -1877,6 +1915,13 @@ func (d *Display) frame() (next time.Duration) {
 	d.dashSceneSpot(&s)
 	s.callButton = callButton.Load()
 	d.videoSceneSpot(&s, now)
+	if s.showVideo && s.addonPage != nil {
+		s.addonPage = nil
+		d.mu.Lock()
+		d.addon.framePage = addonShown{}
+		d.mu.Unlock()
+	}
+	d.addonCardSceneSpot(&s)
 	d.mu.Lock()
 	if s.showDash && d.dashHeld {
 		// A dashboard Home Assistant put up is shown over the night, as on the Show: somebody set it up

@@ -26,7 +26,8 @@ import (
 // sectionFor is the section a form is drawn in, where that is not one of the form's own name: the
 // forms that share a card with others.
 var sectionFor = map[string]string{
-	"forget":       "wifi",
+	"forget":    "wifi",
+	"house-add": "house", "house-send": "house", "house-cancel": "house", "house-decline": "house", "house-join": "house", "house-join-stop": "house",
 	"timer_cancel": "alarm_edit", "snoozes_cancel": "alarm_edit",
 	"doorbell-chime":  "doorbell",
 	"calendar-remove": "calendar",
@@ -39,7 +40,7 @@ var sectionFor = map[string]string{
 	"screenkey":      "screenpage",
 	"update-install": "updates", "update-check": "updates", "update-auto": "updates",
 	"addon-install": "addons", "addon-update": "addons", "addon-start": "addons", "addon-stop": "addons",
-	"addon-remove": "addons", "addon-check": "addons",
+	"addon-remove": "addons", "addon-check": "addons", "addon-settings": "addons",
 	"sound-play": "sounds", "sound-remove": "sounds",
 	"wakeword-remove": "wakewords",
 	"wakeclips-test":  "wakeclips", "wakeclips-trust": "wakeclips", "wakeclips-keep": "wakeclips",

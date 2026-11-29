@@ -113,7 +113,7 @@ type Feature struct {
 	weatherOpts *component.Options // weatherSel's options
 	radarSel    *esphome.Select    // where the rain map's radar comes from (radar_setting.go)
 
-	// alerts are the NWS's weather alerts at home and nearby (alerts.go); alertsSw turns them on and off.
+	// alerts are the weather alerts at home and nearby (alerts.go); alertsSw turns them on and off.
 	alerts     alertState
 	alertsSw   *esphome.Switch
 	weathers   []hass.Entity
@@ -549,6 +549,15 @@ func (f *Feature) want(h config.Home) {
 			keys = append(keys, hastate.Key{Entity: l})
 		}
 	}
+	// The sunrise and sunset sensors, whose times the Sun clock, the night sky and the weather art take
+	// (sun.go): a screen redraws when they change.
+	if hasScreen {
+		for _, e := range []string{h.SunriseEntity, h.SunsetEntity} {
+			if e != "" {
+				keys = append(keys, hastate.Key{Entity: e})
+			}
+		}
+	}
 	others := make(map[string]bool, len(keys))
 	for _, k := range keys {
 		others[k.Entity] = true
@@ -807,8 +816,8 @@ func carriedFrom(r Radio, s playingSnapshot) Radio {
 		// A phone playing over Bluetooth is a stream of this player's own, but not the radio's: the page
 		// names the phone, not the station last chosen here or Home Assistant's "last station" text,
 		// which went on naming a station while a phone played (and after the strip was closed and the
-		// phone played again). The song only if the device was told one; nothing reads one from a phone
-		// yet.
+		// phone played again). The song where the phone names one over AVRCP (feature/btaudio); no cover:
+		// a phone sends that only over OBEX, which the device does not run.
 		r.Chosen = ""
 		r.Playing, r.Paused = s.ownPlaying, s.ownPaused
 		r.Now, r.Title, r.Artist, r.Album = s.recvFrom, s.recvTitle, s.recvArtist, s.recvAlbum

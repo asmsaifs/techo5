@@ -102,6 +102,39 @@ echod: the Echo Dot 5th gen's lux from its TSL2540 (echod/internal/hardware/metr
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
 
+echod: the frequency-domain echo canceller (echod/internal/lib/aec/freq.go)
+  Ported to Go from SpeexDSP's MDF echo canceller (libspeexdsp/mdf.c), https://github.com/xiph/speexdsp,
+  BSD 3-Clause License. Changes: rewritten in Go in floating point for one microphone and one
+  reference, with a bin-power floor of its own and a pause in learning (SetAdapting).
+
+  Copyright (C) 2003-2008 Jean-Marc Valin
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions
+  are met:
+
+  1. Redistributions of source code must retain the above copyright
+  notice, this list of conditions and the following disclaimer.
+
+  2. Redistributions in binary form must reproduce the above copyright
+  notice, this list of conditions and the following disclaimer in the
+  documentation and/or other materials provided with the distribution.
+
+  3. The name of the author may not be used to endorse or promote products
+  derived from this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+  IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+  WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+  DISCLAIMED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT,
+  INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+  (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+  STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+  ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+  POSSIBILITY OF SUCH DAMAGE.
+
 echod (dependency, vendored and changed)
   github.com/zserge/microwakeword — MIT License, Copyright (c) 2025 Serge Zaitsev
   The wake word engine, kept in echod/third_party/microwakeword: the upstream module at commit
@@ -308,6 +341,14 @@ Town names, echod/internal/feature/home/places.tsv.gz
   each kept as its name (in Latin letters where the screen's font has no others), latitude,
   longitude and population. The rain map credits GeoNames on screen. tools/places/make_places.py
   makes the file from GeoNames' download.
+
+MeteoAlarm's warning regions, echod/internal/feature/home/testdata/meteoalarm-* (not shipped in
+any release)
+  From MeteoAlarm (https://meteoalarm.org, EUMETNET), the geocode and alias files published at
+  https://gitlab.com/meteoalarm-pm-group/documents, licensed under terms equivalent to the Creative
+  Commons Attribution 4.0 License (https://creativecommons.org/licenses/by/4.0/). Changes: eight
+  regions kept, their outlines thinned to about 100 m, for the tests. On a device the regions near
+  home are read from MeteoAlarm's own files when they are needed; nothing of them is in the image.
 
 Radar color tables, echod/internal/feature/home/radar_palettes.go
   The colors RainViewer's API documentation publishes for each radar reflectivity
@@ -584,6 +625,12 @@ echod (dependency)
   Copyright the go-text authors.
   Shaping Khmer, Thai, Lao, Myanmar and the Indic scripts in a font of one's own (lib/fonts). Used
   here under the BSD 3-Clause License, whose text is as above, under github.com/miekg/dns.
+
+echod (dependency)
+  golang.org/x/net — BSD 3-Clause License
+  Copyright 2009 The Go Authors.
+  Joining the SSDP group on each network (ipv4, feature/dlna) and reading web pages' HTML (html).
+  The BSD 3-Clause License's text is as above, under github.com/miekg/dns.
 
 echod (spoken prompts)
   The prompts a device with no screen says while it is set up (feature/improv/say) were spoken by
