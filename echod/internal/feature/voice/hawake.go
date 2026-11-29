@@ -555,6 +555,15 @@ func (c *conversation) answerHeard(w *watching) {
 	if ring.IsSounding() && ring.Silence() {
 		slog.Info("wake word over a ring, silencing it")
 	}
+	// And as a wake on a Home Assistant slot does there: one microphone, and a word just heard over a
+	// xiaozhi turn is the later request for it. The stream is Home Assistant's, so the slot named it —
+	// the guard only keeps a slot that was moved to xiaozhi mid-run from cutting a turn it owns.
+	if !OnXiaozhi(w.slot) {
+		endXiaozhiTurn("a wake word heard on Home Assistant")
+	}
+	if w.mode == watchConfirm {
+		c.confirmGap, c.unheard = 0, 0
+	}
 	n := nextTurn{slot: w.slot, woke: true, at: c.now(), continued: true}
 	if w.mode == watchConfirm {
 		// The request went on from the word while Home Assistant was asked: the turn reaches back to
