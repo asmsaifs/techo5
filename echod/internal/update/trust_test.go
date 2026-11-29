@@ -110,9 +110,9 @@ func TestFetchSignedCatalogNeedsItsOwnSignatureAndTheClock(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	restoreKey, restoreClock := releaseKey, clockSet
-	t.Cleanup(func() { releaseKey, clockSet = restoreKey, restoreClock })
-	releaseKey = pub
+	restoreKey, restoreClock := catalogKey, clockSet
+	t.Cleanup(func() { catalogKey, clockSet = restoreKey, restoreClock })
+	catalogKey = pub
 	clockSet = func() bool { return true }
 
 	got, gotSig, err := FetchSignedCatalog(context.Background(), srv.URL+"/catalog.json", 1<<10)
@@ -156,9 +156,9 @@ func TestFetchSignedCatalogNeedsItsOwnSignatureAndTheClock(t *testing.T) {
 // one file can then never be handed the other's bytes, signed as they are, as it.
 func TestTheCatalogFormatsAreSignedApart(t *testing.T) {
 	seed, pub := testKey(t)
-	restoreKey, restoreClock := releaseKey, clockSet
-	t.Cleanup(func() { releaseKey, clockSet = restoreKey, restoreClock })
-	releaseKey = pub
+	restoreKey, restoreClock := catalogKey, clockSet
+	t.Cleanup(func() { catalogKey, clockSet = restoreKey, restoreClock })
+	catalogKey = pub
 	clockSet = func() bool { return true }
 
 	body := []byte(`{"format":2,"serial":1}`)
@@ -202,5 +202,28 @@ func TestTheCatalogFormatsAreSignedApart(t *testing.T) {
 	}
 	if _, _, err := FetchSignedCatalogV2(context.Background(), srv.URL+"/nothing.json", 1<<10); !errors.Is(err, ErrNotFound) {
 		t.Errorf("a missing format 2 catalog: %v, want ErrNotFound", err)
+	}
+}
+
+// The catalog's key and the firmware's are apart: whoever signs the catalog cannot sign an update.
+func TestTheCatalogKeyDoesNotSignFirmware(t *testing.T) {
+	seed, pub := testKey(t)
+	_, otherPub := testKey(t)
+	restoreRelease, restoreCatalog := releaseKey, catalogKey
+	t.Cleanup(func() { releaseKey, catalogKey = restoreRelease, restoreCatalog })
+	releaseKey, catalogKey = otherPub, pub
+
+	body := []byte(`{"format":2,"serial":1}`)
+	sig, _ := SignCatalogV2(body, seed)
+	if err := VerifyCatalogV2(body, []byte(sig)); err != nil {
+		t.Errorf("a catalog signed with the catalog key: %v", err)
+	}
+	manifest, _ := Sign(body, seed)
+	if err := verify(body, []byte(manifest), releaseKey); err == nil {
+		t.Error("a manifest signed with the catalog key was taken")
+	}
+	releaseKey, catalogKey = pub, otherPub
+	if err := VerifyCatalogV2(body, []byte(sig)); err == nil {
+		t.Error("a catalog signed with the release key was taken")
 	}
 }
