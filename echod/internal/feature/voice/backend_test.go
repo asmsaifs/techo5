@@ -71,7 +71,7 @@ func TestWritingTheSwitchMovesTheBackend(t *testing.T) {
 	if got := config.Get().Voice.Backend; got != config.BackendXiaozhi {
 		t.Errorf("the config says %q after writing %q, want xiaozhi", got, config.BackendXiaozhi.Label())
 	}
-	if !OnXiaozhi() {
+	if !OnXiaozhi(0) {
 		t.Error("OnXiaozhi is false with xiaozhi chosen")
 	}
 	if got := v.backend.Get(); got != config.BackendXiaozhi.Label() {
@@ -109,7 +109,7 @@ func TestTheSheetMovesTheSameBackend(t *testing.T) {
 	if got := v.backend.Get(); got != config.BackendXiaozhi.Label() {
 		t.Errorf("the entity shows %q after the sheet chose xiaozhi, want it to follow", got)
 	}
-	if !OnXiaozhi() {
+	if !OnXiaozhi(0) {
 		t.Error("OnXiaozhi is false after the sheet chose xiaozhi")
 	}
 }

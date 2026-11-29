@@ -253,6 +253,19 @@ type WakeWord struct {
 
 	// Realtime is this slot answered by realtime voice (config.Realtime) in place of its assistant.
 	Realtime bool `json:"realtime,omitempty"`
+
+	// Backend is the assistant this slot's wake word opens a turn on, when it should not be the
+	// device's own (Voice.Backend). Empty, the default, follows the switch: the slot is what every
+	// slot was before this existed, so an existing configuration behaves as it did and moving the
+	// switch still moves it. A slot that names one keeps it whichever way the switch is set, which is
+	// what lets one word reach Home Assistant and the next reach xiaozhi, and it names the assistant
+	// rather than a slot: on xiaozhi there is one pipeline behind the protocol, so every slot set to
+	// it reaches the same assistant there.
+	//
+	// Like Realtime and CallContact it is the device's own choice — never in a settings file — and a
+	// slot is never both realtime voice and a backend of its own: both answer the word in place of the
+	// slot's usual assistant, so only one of them can.
+	Backend VoiceBackend `json:"backend,omitempty"`
 }
 
 const (
@@ -420,7 +433,8 @@ type WakeWriter struct {
 }
 
 // CallContact chooses the contact a wake of the slot calls, or none with "". Refused for a slot set for
-// realtime voice, checked in the same update as it is written.
+// realtime voice or for an assistant of its own, checked in the same update as it is written: all three
+// take the word for themselves, so a slot has one of them.
 func (w WakeWriter) CallContact(v string) error {
 	if w.slot < 0 {
 		return errSlot(w.slot)
@@ -431,11 +445,44 @@ func (w WakeWriter) CallContact(v string) error {
 			c.Wake.Words = append(c.Wake.Words, DefaultWakeWord())
 		}
 		word := &c.Wake.Words[w.slot]
-		if v != "" && word.Realtime {
+		if v != "" && (word.Realtime || word.Backend != "") {
 			conflict = true
 			return
 		}
 		word.CallContact = v
+	})
+	if err == nil && conflict {
+		return errWakeMode
+	}
+	return err
+}
+
+// Backend chooses the assistant a wake of the slot opens a turn on, or the device's own with "". Refused
+// for a slot set for realtime voice or to call a contact, checked in the same update as it is written, as
+// CallContact is.
+//
+// Writing Home Assistant here is not the same as writing nothing: nothing follows the switch, and
+// Home Assistant stays on the slot whichever way the switch is moved. A value this build does not know
+// settles rather than being stored, so a slot cannot be pointed at an assistant that is not here.
+func (w WakeWriter) Backend(v VoiceBackend) error {
+	if w.slot < 0 {
+		return errSlot(w.slot)
+	}
+	conflict := false
+	err := w.st.Update(func(c *Config) {
+		for len(c.Wake.Words) <= w.slot {
+			c.Wake.Words = append(c.Wake.Words, DefaultWakeWord())
+		}
+		word := &c.Wake.Words[w.slot]
+		if v != "" && (word.Realtime || word.CallContact != "") {
+			conflict = true
+			return
+		}
+		if v == "" {
+			word.Backend = ""
+			return
+		}
+		word.Backend = v.Settle()
 	})
 	if err == nil && conflict {
 		return errWakeMode

@@ -1088,10 +1088,12 @@ func (d *Display) changedXiaozhi(s xiaozhi.State) {
 
 	slog.Info("display: xiaozhi changed", "phase", s.Phase, "heard", s.Heard, "reply", s.Reply, "backend", voice.Backend())
 
-	// If we're already showing something from voice, don't override it with xiaozhi
-	// unless xiaozhi is the active backend.
-	if !voice.OnXiaozhi() {
-		slog.Info("display: xiaozhi changed ignored - backend is not xiaozhi")
+	// If we're already showing something from voice, don't override it with xiaozhi unless xiaozhi is
+	// answering somewhere: the switch, or a wake word slot of its own. A device set to Home Assistant
+	// with one slot on xiaozhi has turns on that slot, and a screen that dropped their words and answers
+	// would be a screen blank during a conversation the room is having.
+	if !voice.XiaozhiAnywhere() {
+		slog.Info("display: xiaozhi changed ignored - no wake word is answered by xiaozhi")
 		return
 	}
 
