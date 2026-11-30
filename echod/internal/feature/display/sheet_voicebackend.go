@@ -23,9 +23,10 @@ import (
 // can be off, connecting, or waiting for a code while the switch says xiaozhi is in force. A row
 // that said only "Xiaozhi" in that state would be a switch that reads as working and is not.
 func voiceSub() string {
-	if !voice.OnXiaozhi() {
+	if voice.Backend() != config.BackendXiaozhi {
 		// Not a reassurance. The distinction that matters to somebody choosing between these is where
-		// the audio goes, and for Home Assistant that is the connection this device already holds.
+		// the audio goes, and for Home Assistant that is the connection this device already holds. A
+		// slot given an assistant of its own is that slot's row, not this one's.
 		return "Answers over this device's own connection"
 	}
 	switch st := xiaozhi.Get().Status().State; st {

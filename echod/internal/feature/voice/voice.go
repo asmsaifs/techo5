@@ -94,7 +94,16 @@ type Voice struct {
 	// backend is which assistant a wake word or the action button opens a turn on (backend.go).
 	backend *esphome.Select
 
+	// xiaozhiSlot is the slot whose wake word opened the xiaozhi turn that is running, zero before any
+	// has. xiaozhi keeps no slot of its own — on that backend every word reaches the same assistant —
+	// but the follow-up after a reply is a setting of a slot (FollowUp), so which slot opened the turn
+	// is what says how long to listen again after it. Zero is where it stood before this existed, and
+	// is the slot a device with one wake word has.
+	xiaozhiSlot atomic.Int32
+
 	wakeCalls wakeCallSelects // Call on wake word (wakecall_select.go)
+
+	backendSlots backendSlotSelects // Assistant on wake word (backendslot_select.go)
 }
 
 var (
@@ -175,13 +184,12 @@ func build() *Voice {
 	// driving the other backend over ssh has to be arbitrated against as much as a wake word is.
 	xiaozhi.YieldMic(v.takeMicrophone)
 	xiaozhi.OnAnswered(func() {
-		// Continual conversation, the same setting the other backend listens again on.
-		d := wakeword.FollowUp(0)
-		if !OnXiaozhi() || d <= 0 {
+		d := v.xiaozhiFollowUp()
+		if d <= 0 {
 			return
 		}
 		if err := xiaozhi.Get().FollowUp(d); err != nil {
-			slog.Debug("xiaozhi: no follow-up", "err", err)
+			slog.Debug("xiaozhi: no follow-up", "slot", int(v.xiaozhiSlot.Load())+1, "err", err)
 		}
 	})
 
@@ -215,22 +223,26 @@ func build() *Voice {
 
 func (v *Voice) Name() string { return "conversation" }
 
-// Entities is the switch, and Call on wake word for each wake word. The satellite itself is not
-// here: it is the connection's own, and a pipeline has no entity to be.
+// Entities is the switch, and Call on wake word and Assistant on wake word for each wake word. The
+// satellite itself is not here: it is the connection's own, and a pipeline has no entity to be.
 func (v *Voice) Entities() []esphome.Entity {
 	out := []esphome.Entity{v.backend}
 	for _, sel := range v.wakeCallSelects() {
 		out = append(out, sel)
 	}
+	for _, sel := range v.backendSlotSelects() {
+		out = append(out, sel)
+	}
 	return out
 }
 
-// Restore puts the switch back the way the device was left, and shows each slot's saved call choice,
-// before Home Assistant connects.
+// Restore puts the switch back the way the device was left, and shows each slot's saved call choice and
+// assistant, before Home Assistant connects.
 func (v *Voice) Restore(c config.Config) {
 	v.restore(c)
 	v.wakeCallSelects()
 	v.showWakeCalls()
+	v.backendSlotSelects()
 }
 
 // Actions is voice_effect (ShowEffect).
@@ -383,13 +395,14 @@ func (v *Voice) ChimeNow(slot int) time.Time {
 }
 
 // CanAnswer is whether a wake word in slot would open a turn here now: an assistant is there to take it
-// (Home Assistant, or the device's own direct pipeline), the microphones are not taken by something
-// else (a talk through a camera, takes being recorded), and the slot has a wake word Home Assistant
-// knows it by. A slot chosen for realtime voice is
+// (Home Assistant, the device's own direct pipeline, or xiaozhi for a slot that names it), the
+// microphones are not taken by something else (a talk through a camera, takes being recorded), and the
+// slot has a wake word Home Assistant knows it by. A slot chosen for realtime voice is
 // answered by it alone (backendFor): set up and with minutes left today, whatever Home Assistant is
 // doing. A slot chosen to call a contact, with the phone idle, can when the call can be placed
-// (wakecall.go). A device that could not answer must not claim a wake word over the others
-// (feature/nearest).
+// (wakecall.go). A slot set to xiaozhi is not Home Assistant's at all, so what has to be there for it is
+// the client with a session, not the satellite this device dials into. A device that could not answer
+// must not claim a wake word over the others (feature/nearest).
 func (v *Voice) CanAnswer(slot int) bool {
 	if micTaken() {
 		return false
@@ -400,13 +413,39 @@ func (v *Voice) CanAnswer(slot int) bool {
 	if w := config.Get().Wake.Words; slot >= 0 && slot < len(w) && w[slot].Realtime {
 		return v.turn != nil && v.turn.realtime.Ready()
 	}
+	// Asked before Home Assistant's own readiness, because a slot of its own is answered whether or not
+	// the satellite is subscribed: on a device whose switch says xiaozhi, the words of a slot set to
+	// Home Assistant are still Home Assistant's, and the other way round.
+	if OnXiaozhi(slot) {
+		ready, why := xiaozhi.Get().BackendReady()
+		if !ready {
+			slog.Debug("a slot on xiaozhi cannot answer now", "slot", slot+1, "why", why)
+		}
+		return ready
+	}
 	if !v.Ready() {
 		return false
 	}
-	if config.Get().Brain.Direct() {
+	if config.Get().Brain.Direct() && !namesHomeAssistant(slot) {
 		return true
 	}
+	// A slot somebody named for Home Assistant is Home Assistant's to answer, whatever the direct
+	// brain can do: with Home Assistant away that slot is refused here rather than won from the other
+	// devices and then dropped.
+	if namesHomeAssistant(slot) && !v.HomeAssistant() {
+		slog.Debug("a slot named for Home Assistant cannot answer now: Home Assistant is not connected", "slot", slot+1)
+		return false
+	}
 	return slot >= 0 && slot < len(v.ActiveWakeWords())
+}
+
+// namesHomeAssistant is whether a slot names Home Assistant for itself rather than following the switch:
+// a slot somebody chose for it, on a device whose switch is on xiaozhi. It is read in the places that
+// would otherwise report on the device's own assistant — the direct brain's readiness here, the words
+// Home Assistant is sent in haAnswers — because a slot that named one is not the switch's to answer for.
+func namesHomeAssistant(slot int) bool {
+	w := config.Get().Wake.Words
+	return slot >= 0 && slot < len(w) && w[slot].Backend != "" && w[slot].Backend.Settle() == config.BackendHomeAssistant
 }
 
 func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chimed time.Time) {
@@ -428,10 +467,14 @@ func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chime
 		}
 		return
 	}
-	if OnXiaozhi() {
+	if OnXiaozhi(slot) {
 		v.startXiaozhi(slot)
 		return
 	}
+	// The other way round, now that a slot can name Home Assistant while the switch is on xiaozhi: a
+	// wake word on Home Assistant's slot ends a xiaozhi turn that is running, which until now only the
+	// switch moving did. One microphone, and the word just heard is the later request for it.
+	endXiaozhiTurn("a wake word on a Home Assistant slot")
 	if woke {
 		if at.IsZero() {
 			v.turn.Woke(slot)
@@ -443,6 +486,21 @@ func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chime
 	v.turn.Start(slot)
 }
 
+// xiaozhiFollowUp is how long to listen again after a xiaozhi turn's reply, zero for not at all.
+//
+// The setting is a slot's (FollowUp), and on that backend every slot reaches the same assistant, so the
+// slot that opened the turn is remembered when it starts (xiaozhiSlot) and asked here. Asking the first
+// slot instead would give the second word a device that listens again for a time nobody set for it, and
+// would go on doing it after the slot that did open the turn was moved off xiaozhi — the slot's own
+// backend is checked as well as the device's, because a slot can be on xiaozhi while the switch is not.
+func (v *Voice) xiaozhiFollowUp() time.Duration {
+	slot := int(v.xiaozhiSlot.Load())
+	if !OnXiaozhi(slot) {
+		return 0
+	}
+	return wakeword.FollowUp(slot)
+}
+
 // startXiaozhi opens a turn on the other backend, and says so when it cannot.
 //
 // The failure is worth a sentence to the room rather than a line in a log, because the alternative
@@ -450,10 +508,13 @@ func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chime
 // answer, and nothing on the screen or in the room says why. A chime and a note that the client is
 // off is a device telling the truth about itself.
 //
-// The slot is not passed on. On this backend the slots are which Home Assistant pipeline answers, and
-// there is only one pipeline behind this protocol, so every wake word reaches the same assistant —
-// which is what a switch between two assistants means: the same words, a different one listening.
+// The slot is not passed on to xiaozhi: on this backend the slots are which Home Assistant pipeline
+// answers, and there is only one pipeline behind this protocol, so every wake word reaches the same
+// assistant — which is what a switch between two assistants means: the same words, a different one
+// listening. It is kept here instead, because the follow-up after the reply is a setting of a slot
+// and this is the only place that knows which slot asked.
 func (v *Voice) startXiaozhi(slot int) {
+	v.xiaozhiSlot.Store(int32(max(slot, 0)))
 	if err := xiaozhi.Get().Wake(); err != nil {
 		slog.Warn("xiaozhi took no turn", "slot", slot+1, "err", err)
 		feedback.Failure()
@@ -649,13 +710,23 @@ func (v *Voice) ActionHold() {
 		return
 	}
 
-	// The second assistant here is the other pipeline, and this backend has no second pipeline: the
-	// switch chose one assistant, and a hold is a request for the other one. Opening the same turn
-	// a press would have opened would be a hold that did the press's job.
-	if OnXiaozhi() {
-		slog.Debug("action held with xiaozhi as the backend, which has only one assistant")
+	// The second assistant here is the other pipeline, and it is the one the second slot (index 1) is
+	// set to — its own choice, or the switch when it names none. A hold for a slot that reaches
+	// xiaozhi has nowhere to go: that backend has one assistant, so a hold would open the same turn a
+	// press would, which is a hold that did the press's job. That holds while the press reaches
+	// xiaozhi too; with the first slot on Home Assistant instead, the hold is the only way to the
+	// second assistant and a hold that returned here would leave xiaozhi unreachable on this device.
+	//
+	// This used to be the switch alone, which was the same thing while every slot followed it.
+	if OnXiaozhi(1) {
+		if !OnXiaozhi(0) {
+			v.startXiaozhi(1)
+			return
+		}
+		slog.Debug("action held for a slot answered by xiaozhi, which has only one assistant", "slot", 2)
 		return
 	}
+	endXiaozhiTurn("a hold on the action button")
 	v.turn.Start(1)
 }
 

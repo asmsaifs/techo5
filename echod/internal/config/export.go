@@ -443,6 +443,13 @@ func KeepOwn(c *Config, from Config) {
 		if i < len(from.Wake.Words) {
 			c.Wake.Words[i].CallContact = from.Wake.Words[i].CallContact
 		}
+		// And which assistant the slot opens a turn on: chosen on this device, never by a file, so a
+		// settings file cannot point a wake word at an assistant this device has not been set up for
+		// or has not chosen.
+		c.Wake.Words[i].Backend = ""
+		if i < len(from.Wake.Words) {
+			c.Wake.Words[i].Backend = from.Wake.Words[i].Backend
+		}
 	}
 	// Hours off the network take the device out of reach: chosen on the device, never by a file.
 	c.WifiQuiet = from.WifiQuiet

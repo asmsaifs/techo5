@@ -64,6 +64,12 @@ func (c *conversation) backendFor(slot int) backend {
 	if w := config.Get().Wake.Words; slot >= 0 && slot < len(w) && w[slot].Realtime {
 		return c.realtime
 	}
+	// A slot that names Home Assistant for itself is answered by it, even where the device's brain is
+	// the direct pipeline: the slot's choice is the more particular one, which is what having it is for.
+	// A slot naming xiaozhi never reaches this — voice.open sends its words to that backend directly.
+	if namesHomeAssistant(slot) {
+		return c.ha
+	}
 	if config.Get().Brain.Direct() {
 		return c.direct
 	}

@@ -555,6 +555,12 @@ func (c *conversation) answerHeard(w *watching) {
 	if ring.IsSounding() && ring.Silence() {
 		slog.Info("wake word over a ring, silencing it")
 	}
+	// And as a wake on a Home Assistant slot does there: one microphone, and a word just heard over a
+	// xiaozhi turn is the later request for it. The stream is Home Assistant's, so the slot named it —
+	// the guard only keeps a slot that was moved to xiaozhi mid-run from cutting a turn it owns.
+	if !OnXiaozhi(w.slot) {
+		endXiaozhiTurn("a wake word heard on Home Assistant")
+	}
 	n := nextTurn{slot: w.slot, woke: true, at: c.now(), continued: true}
 	if w.mode == watchConfirm {
 		// The request went on from the word while Home Assistant was asked: the turn reaches back to
@@ -749,11 +755,16 @@ func (c *conversation) mayStream() bool {
 }
 
 // haAnswers is whether a slot's wake word is answered by Home Assistant's pipeline: not when the direct
-// brain answers, nor for a word chosen for realtime voice (backendFor) or to call a contact
-// (wakecall.go). Home Assistant hearing a word is a turn on its pipeline, so it is never asked to listen
-// for one of those.
+// brain answers, nor for a word chosen for realtime voice (backendFor), for xiaozhi as the slot's own
+// backend (switch.go), or to call a contact (wakecall.go). Home Assistant hearing a word is a turn on
+// its pipeline, so it is never asked to listen for one of those — and a slot that named Home Assistant
+// for itself is asked about even when the device's own switch is on xiaozhi, since that slot's words are
+// still its pipeline's.
 func haAnswers(slot int) bool {
-	if config.Get().Brain.Direct() {
+	if OnXiaozhi(slot) {
+		return false
+	}
+	if config.Get().Brain.Direct() && !namesHomeAssistant(slot) {
 		return false
 	}
 	w := config.Get().Wake.Words

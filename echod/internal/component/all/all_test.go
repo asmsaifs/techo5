@@ -309,6 +309,8 @@ var registered = []string{
 	"volume_up_word_threshold",
 	"wake_assistant_1",
 	"wake_assistant_2",
+	"wake_backend_1",
+	"wake_backend_2",
 	"wake_call_1",
 	"wake_call_2",
 	"wake_clips",

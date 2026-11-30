@@ -38,15 +38,46 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/xiaozhi"
 )
 
-// Backend is which assistant a wake word or the action button opens a turn on.
+// Backend is which assistant the device is set to, what a wake word or the action button opens a turn
+// on unless its slot names one of its own.
 //
 // A function rather than a field because the answer is in the config, and a copy of it in this
 // package would be a second thing to keep in step with the first. The config read is a mutex and a
 // struct copy, on a path that is a wake word or a button press.
 func Backend() config.VoiceBackend { return config.Get().Voice.Backend }
 
-// OnXiaozhi reports whether xiaozhi is the live backend.
-func OnXiaozhi() bool { return Backend() == config.BackendXiaozhi }
+// BackendAt is which assistant a wake word in slot opens a turn on: the slot's own choice when it
+// names one (WakeWord.Backend), the device's otherwise.
+//
+// Empty on the slot is what every slot was before a slot could name one, so an existing configuration
+// behaves as it did: the switch still moves it, and turning the switch still takes the device from one
+// assistant to the other. A slot that names one is the exception to that, and deliberately — it is how
+// the first word reaches Home Assistant and the second reaches xiaozhi.
+func BackendAt(slot int) config.VoiceBackend {
+	if w := config.Get().Wake.Words; slot >= 0 && slot < len(w) && w[slot].Backend != "" {
+		return w[slot].Backend.Settle()
+	}
+	return Backend()
+}
+
+// OnXiaozhi reports whether xiaozhi is the assistant a wake word in slot opens a turn on.
+func OnXiaozhi(slot int) bool { return BackendAt(slot) == config.BackendXiaozhi }
+
+// XiaozhiAnywhere is whether any wake word opens a turn on xiaozhi: the device's own switch, or a slot
+// of its own. It is what the display asks, because a xiaozhi turn can be a slot's while the switch says
+// Home Assistant, and a screen that dropped that turn's words and answers would be a screen lying about
+// a turn the room is in the middle of.
+func XiaozhiAnywhere() bool {
+	if Backend() == config.BackendXiaozhi {
+		return true
+	}
+	for _, w := range config.Get().Wake.Words {
+		if w.Backend != "" && w.Backend.Settle() == config.BackendXiaozhi {
+			return true
+		}
+	}
+	return false
+}
 
 // ChooseBackend puts a backend in force from the settings sheet, which is the same three steps
 // Home Assistant's select takes: move, save, publish.
@@ -141,6 +172,19 @@ func (v *Voice) standDown(was config.VoiceBackend) {
 			slog.Info("the Home Assistant turn was ended by the switch")
 			v.turn.Cancel()
 		}
+	}
+}
+
+// endXiaozhiTurn ends a xiaozhi turn that is running, for a gesture that wants the microphone back on
+// the other assistant.
+//
+// The switch is no longer the only thing that ends one: a slot can name Home Assistant while the
+// switch is on xiaozhi, so a wake word or a hold can arrive at a device whose other assistant is
+// mid-turn. Ending it here is the same call the switch makes (xiaozhi.StandDown), because the case is
+// the same one — one microphone, two backends — and only the door it came through is new.
+func endXiaozhiTurn(by string) {
+	if xiaozhi.Get().StandDown() {
+		slog.Info("the xiaozhi turn was ended", "by", by)
 	}
 }
 
