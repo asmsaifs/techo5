@@ -2,7 +2,7 @@ package config
 
 import "errors"
 
-var errWakeMode = errors.New("wake word: choose either a wake call or realtime voice")
+var errWakeMode = errors.New("wake word: a slot takes one of a wake call, realtime voice and an assistant")
 
 // Wake is the wake word configuration, indexed by Home Assistant's wake word slot.
 type Wake struct {

@@ -429,6 +429,13 @@ func (v *Voice) CanAnswer(slot int) bool {
 	if config.Get().Brain.Direct() && !namesHomeAssistant(slot) {
 		return true
 	}
+	// A slot somebody named for Home Assistant is Home Assistant's to answer, whatever the direct
+	// brain can do: with Home Assistant away that slot is refused here rather than won from the other
+	// devices and then dropped.
+	if namesHomeAssistant(slot) && !v.HomeAssistant() {
+		slog.Debug("a slot named for Home Assistant cannot answer now: Home Assistant is not connected", "slot", slot+1)
+		return false
+	}
 	return slot >= 0 && slot < len(v.ActiveWakeWords())
 }
 
@@ -703,16 +710,19 @@ func (v *Voice) ActionHold() {
 		return
 	}
 
-	// The second assistant here is the other pipeline, and it is the one slot 1 is set to — its own
-	// choice, or the switch when it names none. A hold for a slot that reaches xiaozhi has nowhere to
-	// go: that backend has one assistant, so a hold would open the same turn a press would, which is a
-	// hold that did the press's job.
+	// The second assistant here is the other pipeline, and it is the one the second slot (index 1) is
+	// set to — its own choice, or the switch when it names none. A hold for a slot that reaches
+	// xiaozhi has nowhere to go: that backend has one assistant, so a hold would open the same turn a
+	// press would, which is a hold that did the press's job. That holds while the press reaches
+	// xiaozhi too; with the first slot on Home Assistant instead, the hold is the only way to the
+	// second assistant and a hold that returned here would leave xiaozhi unreachable on this device.
 	//
-	// This used to be the switch alone, which was the same thing while every slot followed it. It is not
-	// now: with the switch on xiaozhi and slot 1 on Home Assistant, the hold is the way to that second
-	// assistant, and with the switch on Home Assistant and slot 1 on xiaozhi there is nothing beyond the
-	// press for it to reach.
+	// This used to be the switch alone, which was the same thing while every slot followed it.
 	if OnXiaozhi(1) {
+		if !OnXiaozhi(0) {
+			v.startXiaozhi(1)
+			return
+		}
 		slog.Debug("action held for a slot answered by xiaozhi, which has only one assistant", "slot", 2)
 		return
 	}

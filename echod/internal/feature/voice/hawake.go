@@ -561,9 +561,6 @@ func (c *conversation) answerHeard(w *watching) {
 	if !OnXiaozhi(w.slot) {
 		endXiaozhiTurn("a wake word heard on Home Assistant")
 	}
-	if w.mode == watchConfirm {
-		c.confirmGap, c.unheard = 0, 0
-	}
 	n := nextTurn{slot: w.slot, woke: true, at: c.now(), continued: true}
 	if w.mode == watchConfirm {
 		// The request went on from the word while Home Assistant was asked: the turn reaches back to

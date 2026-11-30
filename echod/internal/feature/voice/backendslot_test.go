@@ -268,3 +268,35 @@ func TestTheScreenKeepsAXiaozhiTurnOnASlot(t *testing.T) {
 		t.Error("the screen would drop a xiaozhi turn on the second slot with the switch on Home Assistant")
 	}
 }
+
+// A slot somebody named for Home Assistant is Home Assistant's to answer, whatever the direct brain
+// can do: with Home Assistant away, a device that claimed the word anyway would win it from the others
+// and then have to drop the turn.
+func TestASlotForHomeAssistantIsRefusedWhileHomeAssistantIsAway(t *testing.T) {
+	backendSlotOn(t)
+	standIn(t)
+	v := wakeCallVoice()
+	if err := config.Set().Brain().Set(config.Brain{
+		Mode: config.BrainDirect, STT: "stt", TTS: "tts", LLM: "llm",
+	}); err != nil {
+		t.Fatalf("turning the direct brain on: %v", err)
+	}
+	if !v.Ready() {
+		t.Fatal("the direct brain is on and the device still says it cannot answer")
+	}
+
+	if err := config.Set().Wake(0).Backend(config.BackendHomeAssistant); err != nil {
+		t.Fatal(err)
+	}
+	if v.CanAnswer(0) {
+		t.Error("a slot named for Home Assistant claims its word with Home Assistant away")
+	}
+
+	// The same device still answers for a slot that follows it rather than naming Home Assistant.
+	if err := config.Set().Wake(0).Backend(""); err != nil {
+		t.Fatal(err)
+	}
+	if !v.CanAnswer(0) {
+		t.Error("a slot that follows the direct brain is refused")
+	}
+}
