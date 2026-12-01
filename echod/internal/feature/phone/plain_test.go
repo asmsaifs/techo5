@@ -56,3 +56,17 @@ func TestPlainLineAddresses(t *testing.T) {
 		}
 	}
 }
+
+func TestCallTargetKeepsThePortOutOfTheAddress(t *testing.T) {
+	l := &line{host: "sip.linphone.org", port: 443, tran: "tls"}
+	u, dest, err := l.target("asmsaifs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Port != 0 || u.Host != "sip.linphone.org" || u.User != "asmsaifs" {
+		t.Errorf("address = %s, want no port", u.String())
+	}
+	if dest != "sip.linphone.org:443" {
+		t.Errorf("sent to %s, want sip.linphone.org:443", dest)
+	}
+}

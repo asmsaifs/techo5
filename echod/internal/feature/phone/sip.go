@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -138,6 +139,20 @@ func (l *line) uri(user string) (sip.Uri, error) {
 	return u, err
 }
 
+// target is who a call is placed to, and where its INVITE is sent. The port stays out of the address:
+// a provider takes a user at its domain for one of its own, but one with a port on it for somewhere to
+// pass the call on to, and Linphone's server then never rings anybody and never says why. The port is
+// still where the INVITE goes.
+func (l *line) target(number string) (sip.Uri, string, error) {
+	u, err := l.uri(number)
+	if err != nil {
+		return u, "", err
+	}
+	dest := net.JoinHostPort(u.Host, strconv.Itoa(u.Port))
+	u.Port = 0
+	return u, dest, nil
+}
+
 // register keeps the account signed in until ctx ends, and signs it out then. registered is called
 // each time the provider accepts it.
 func (l *line) register(ctx context.Context, registered func()) error {
@@ -163,7 +178,7 @@ func (l *line) register(ctx context.Context, registered func()) error {
 // with the media to play it from. Either may be called more than once, and neither once the call is
 // answered.
 func (l *line) dial(ctx context.Context, number string, ringing func(), early func(*diago.DialogMedia)) (*diago.DialogClientSession, error) {
-	u, err := l.uri(number)
+	u, dest, err := l.target(number)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +186,10 @@ func (l *line) dial(ctx context.Context, number string, ringing func(), early fu
 	if err != nil {
 		return nil, err
 	}
+	// A retry with the login is a copy of this request, and keeps where it is sent.
+	d.InviteRequest.SetDestination(dest)
 	onResponse := func(res *sip.Response) error {
+		slog.Info("phone: call progress", "status", res.StatusCode, "reason", res.Reason)
 		if res.StatusCode == sip.StatusRinging || (res.StatusCode == sip.StatusSessionInProgress && len(res.Body()) == 0) {
 			ringing()
 		}
