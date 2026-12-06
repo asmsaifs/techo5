@@ -1,6 +1,6 @@
 name: Build release binaries
 
-# Builds echod-arm, echod-arm-dot, echod-arm-donut and echod-arm-spot, the TECHO5 Deck agent for Windows, macOS
+# Builds echod-arm, echod-arm-dot, echod-arm-donut, echod-arm-cannoli and echod-arm-spot, the TECHO5 Deck agent for Windows, macOS
 # and Linux, and the Echo Show 8 2nd gen's U-Boot (the boot layer, job uboot), on GitHub's runners from a tagged
 # commit, and attests that the published binaries were
 # built from that exact source — so anyone can verify a
@@ -78,9 +78,12 @@ jobs:
           # The Echo Dot 3rd gen (donut): the Dot's build with its own capture and speaker files.
           go test -tags dot,donut ./...
           GOOS=linux GOARCH=arm GOARM=7 go vet -tags dot,donut ./...
-          # The Echo Dot 5th gen (cannoli): its own capture, speaker and ring files; not released yet.
+          # The Echo Dot 5th gen (cannoli): its own capture, speaker and ring files.
           go test -tags dot,cannoli ./...
           GOOS=linux GOARCH=arm GOARM=7 go vet -tags dot,cannoli ./...
+          # The Echo Dot 4th gen (brownie): the Dot 5th gen's build with its own board files.
+          go test -tags dot,cannoli,brownie ./...
+          GOOS=linux GOARCH=arm GOARM=7 go vet -tags dot,cannoli,brownie ./...
           go test -tags spot ./...
           # The panel is built on the Show's code, so a change on main that breaks it shows here, not
           # only when a panel tag is pushed.
@@ -93,7 +96,7 @@ jobs:
       # install's paths are the ones least often run on a real unit (#257).
       - name: Installer rehearsals
         working-directory: tools
-        run: python3 -m unittest test_install_show test_install_athena test_install_skylight
+        run: python3 -m unittest test_install_show test_install_athena test_install_skylight test_install_thinksmart test_thinksmart_firmware test_lk2nd_ab
 
       - name: Build
         working-directory: echod
@@ -108,6 +111,7 @@ jobs:
           go build -trimpath -ldflags "$ldflags" -o ../bin/echod-arm ./cmd/echod
           go build -tags dot -trimpath -ldflags "$ldflags" -o ../bin/echod-arm-dot ./cmd/echod
           go build -tags dot,donut -trimpath -ldflags "$ldflags" -o ../bin/echod-arm-donut ./cmd/echod
+          go build -tags dot,cannoli -trimpath -ldflags "$ldflags" -o ../bin/echod-arm-cannoli ./cmd/echod
           go build -tags spot -trimpath -ldflags "$ldflags" -o ../bin/echod-arm-spot ./cmd/echod
 
       # The TECHO5 Deck agent, for the computers a Show's deck presses keys on. Named without the
@@ -127,7 +131,7 @@ jobs:
 
       - name: Checksums
         working-directory: bin
-        run: sha256sum echod-arm echod-arm-dot echod-arm-donut echod-arm-spot techo5-deck-* > SHA256SUMS
+        run: sha256sum echod-arm echod-arm-dot echod-arm-donut echod-arm-cannoli echod-arm-spot techo5-deck-* > SHA256SUMS
 
       # Cryptographically ties these files to this exact workflow run, source commit and tag (Sigstore,
       # keyless). Check by hand with:
@@ -139,6 +143,7 @@ jobs:
             bin/echod-arm
             bin/echod-arm-dot
             bin/echod-arm-donut
+            bin/echod-arm-cannoli
             bin/echod-arm-spot
             bin/techo5-deck-*
 
@@ -149,6 +154,7 @@ jobs:
             bin/echod-arm
             bin/echod-arm-dot
             bin/echod-arm-donut
+            bin/echod-arm-cannoli
             bin/echod-arm-spot
             bin/techo5-deck-*
             bin/SHA256SUMS
@@ -221,7 +227,7 @@ jobs:
             bin/techo5-uboot-athena-source.tar.gz
 
   # The panel app's echod: GOOS=android with the NDK's clang, for both of the app's ABIs, exactly as the
-  # app's tools/build-apk.sh builds it for development (tags, -trimpath, -s -w, API 26, the version
+  # app's tools/build-apk.sh builds it for development (tags, -trimpath, -s -w, API 25, the version
   # stamp); a release of the app packs these. A plain linux build is not the same thing: Android's app
   # seccomp filter kills it the first time it starts a process. Go and the NDK are pinned to the
   # versions build-apk.sh pins, so a development build is as near these as another machine's gets
@@ -232,7 +238,8 @@ jobs:
     env:
       # The NDK the app's docs/building.md names. The runner's SDK installs it; nothing else is fetched.
       NDK_VERSION: 28.2.13676358
-      API: 26
+      # The app's minSdkVersion: Android 7.1 (Fire OS 6 on the Echo Show 5) and later.
+      API: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 

@@ -90,16 +90,20 @@ ssh root@$DEVICE 'mount --bind /run/echod-test /usr/local/bin/techo5 && killall 
 It goes in `/run`, which is memory, root's alone and not capped, rather than `/tmp`: `/tmp` is bounded
 at 32 MB, which is less than a daemon, and anyone on the device can write to it.
 
-The Echo Dot 5th gen (2022, `cannoli`) is in bring-up and has a build of its own, `-tags dot,cannoli`
-(the MT8519's capture off UL9 on card 0, the TLV320ADC5140's stream with the playback looped back beside
-it, the MAX98396 speaker and the IS31FL3246 ring; the buttons and the mute latch are the Dot 3's). It is
-not released yet:
+The Echo Dot 5th gen (2022, `cannoli`) has a build of its own, `-tags dot,cannoli` (the MT8519's capture
+off UL9 on card 0, the TLV320ADC5140 or AK5704 microphone converter with playback looped back beside it,
+the MAX98396 or TAS2764 speaker amplifier, and the IS31FL3246 or LP5036 ring; the buttons and the mute
+latch are the Dot 3's), published alongside the Dot 2 and Dot 3 on `techo5-dot`:
 
 ```
 cd echod
 go test -tags dot,cannoli ./...
 GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -tags dot,cannoli -o ../bin/echod-cannoli ./cmd/echod
 ```
+
+The Echo Dot 4th gen (2020, `brownie`) is the Dot 5th gen's build with its own board files,
+`-tags dot,cannoli,brownie` (the MT8512's four microphones behind the HiFi DSP, the TAS5805M
+amplifier and the LP5036 ring). techo5-dot's installer builds its image; no release carries it yet.
 
 What is read off the hardware and what is still open (which of the converter's channels is which
 microphone on the top, which of eTDM2's two slots the mono amplifier plays) is said at the top of
@@ -362,7 +366,7 @@ publishing its own releases needs its own key, a daemon built with its public ke
 `TECHO5_SIGN_KEY` never leaves the maintainer's machine — it is not a GitHub Actions secret, and the
 build itself does not need to happen locally to keep that true. Pushing a release tag runs
 [.github/workflows/build.yml](../.github/workflows/build.yml), which tests every device's build and
-builds `echod-arm`, `echod-arm-dot`, `echod-arm-donut` and `echod-arm-spot`, and the TECHO5 Deck agents, on GitHub's own runners, attesting (via
+builds `echod-arm`, `echod-arm-dot`, `echod-arm-donut`, `echod-arm-cannoli` and `echod-arm-spot`, and the TECHO5 Deck agents, on GitHub's own runners, attesting (via
 Sigstore, keyless) that they came from that exact commit and tag — so anyone, not just the maintainer,
 can check a release actually matches this repo's source instead of trusting that it does.
 

@@ -2,11 +2,15 @@ package remote
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 
 	esphome "github.com/ygelfand/go-esphome-device"
+
+	"github.com/HuskerMinion/techo5/echod/internal/component"
 )
 
 // What the API may change. Home Assistant may change everything, over a link it encrypts and a device it
@@ -61,7 +65,7 @@ var readOnly = []string{
 // Writable is whether the API may change e. Exported for the test that walks every entity the device has.
 func Writable(e esphome.Entity) bool {
 	b := base(e)
-	if b == nil || b.Category == esphome.CategoryDiagnostic || slices.Contains(readOnly, b.ObjectID) {
+	if b == nil || b.Category == esphome.CategoryDiagnostic || strings.HasPrefix(b.ObjectID, "addon_") || slices.Contains(readOnly, b.ObjectID) {
 		return false
 	}
 	switch e.(type) {
@@ -112,6 +116,14 @@ type entity struct {
 // answer to it. They are words people spoke, and the API travels the network unencrypted.
 var unlisted = []string{"last_heard", "last_reply"}
 
+// numericState represents unavailable numeric readings as JSON null.
+func numericState(v float32) any {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+		return json.RawMessage("null")
+	}
+	return v
+}
+
 // list is every entity the API knows the kind of.
 func (f *Remote) list() []entity {
 	var out []entity
@@ -125,16 +137,16 @@ func (f *Remote) list() []entity {
 		case *esphome.Switch:
 			x.Kind, x.State = "switch", v.Get()
 		case *esphome.Number:
-			x.Kind, x.State, x.Unit = "number", v.Get(), v.Unit
+			x.Kind, x.State, x.Unit = "number", numericState(v.Get()), v.Unit
 			x.Min, x.Max, x.Step = &v.Min, &v.Max, &v.Step
 		case *esphome.Select:
-			x.Kind, x.State, x.Options = "select", v.Get(), v.Options
+			x.Kind, x.State, x.Options = "select", v.Get(), component.OptionsOf(v)
 		case *esphome.Text:
 			x.Kind, x.State = "text", v.Get()
 		case *esphome.Button:
 			x.Kind = "button"
 		case *esphome.Sensor:
-			x.Kind, x.State, x.Unit = "sensor", v.Get(), v.Unit
+			x.Kind, x.State, x.Unit = "sensor", numericState(v.Get()), v.Unit
 		case *esphome.BinarySensor:
 			x.Kind, x.State = "binary_sensor", v.Get()
 		case *esphome.TextSensor:
@@ -217,7 +229,7 @@ func (f *Remote) set(w http.ResponseWriter, id string, body []byte) {
 		}
 	case *esphome.Select:
 		var s string
-		if json.Unmarshal(req.State, &s) != nil || !slices.Contains(v.Options, s) {
+		if json.Unmarshal(req.State, &s) != nil || !slices.Contains(component.OptionsOf(v), s) {
 			bad("one of its options")
 			return
 		}

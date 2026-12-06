@@ -412,3 +412,69 @@ func TestRefreshDoesNotWaitForALoad(t *testing.T) {
 	loading.Unlock()
 	<-done
 }
+
+// Uploaded fonts of the owner's own are offered in Families with unique Names, draw as Layer 0 with Go
+// and remaining own fonts as fallbacks, and exclude auto-fetched helper files (#839).
+func TestOwnFontOfferedAsPrimaryWithFallback(t *testing.T) {
+	dir := ownDir(t)
+	comic, err := files.ReadFile("files/comicneue/Regular.ttf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "a-comic.ttf", comic)
+	write(t, dir, "b-comic-copy.ttf", comic)
+	write(t, dir, "zz-noto-emoji.ttf", comic)
+	Rescan()
+
+	val1 := OwnValue("a-comic.ttf")
+	val2 := OwnValue("b-comic-copy.ttf")
+	if !Known(val1) || !Known(val2) {
+		t.Fatalf("uploaded fonts not Known: %v %v", Known(val1), Known(val2))
+	}
+	if Known(OwnValue("zz-noto-emoji.ttf")) {
+		t.Fatal("auto-fetched helper font offered as primary")
+	}
+	// Duplicate sfnt names are disambiguated so Home Assistant's select options remain unique.
+	names := Names()
+	seen := map[string]bool{}
+	for _, n := range names {
+		if seen[n] {
+			t.Fatalf("duplicate option name %q in %v", n, names)
+		}
+		seen[n] = true
+	}
+
+	face, err := Face(val1, true, 36)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Missing glyph in Comic Neue ('♪') falls back cleanly to Go, while 'W' draws in Comic Neue.
+	if _, ok := face.GlyphAdvance('♪'); !ok {
+		t.Fatal("missing glyph did not fall back to Go")
+	}
+}
+
+// OwnByName finds an owner-installed font by display name, file stem or file name, ignores
+// auto-fetched helpers, and reports false for fonts not installed.
+func TestOwnByName(t *testing.T) {
+	dir := ownDir(t)
+	comic, err := files.ReadFile("files/comicneue/Regular.ttf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "MyDisplay.ttf", comic)
+	write(t, dir, "zz-noto-emoji.ttf", comic)
+	Rescan()
+
+	want := OwnValue("MyDisplay.ttf")
+	for _, query := range []string{"Comic Neue", "comic neue", "Comic Neue Regular", "MyDisplay", "mydisplay.ttf"} {
+		if got, ok := OwnByName(query); !ok || got != want {
+			t.Errorf("OwnByName(%q) = %q, %v; want %q, true", query, got, ok, want)
+		}
+	}
+	for _, miss := range []string{"", "   ", "NotInstalled", "zz-noto-emoji", "zz-noto-emoji.ttf"} {
+		if got, ok := OwnByName(miss); ok {
+			t.Errorf("OwnByName(%q) = %q, true; want false", miss, got)
+		}
+	}
+}

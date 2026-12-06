@@ -61,6 +61,9 @@ type Source struct {
 	aspSelected      config.ASPMode
 	aspActive        config.ASPMode
 	aspLaunchWanted  bool
+	aspRetries       int
+	aspRetryAfter    time.Time
+	aspNow           func() time.Time
 	aspStopped       bool
 	aspJobs          sync.WaitGroup
 	aspOpen          func(context.Context, asp.Descriptor) (aspProcess, error)
@@ -398,7 +401,7 @@ func (s *Source) Run(ctx context.Context) error {
 		// Startup itself is asynchronous: stock frames continue while READY waits.
 		s.mu.Lock()
 		wantNative := !s.aspStopped && s.aspSelected == config.ASPExternal &&
-			(s.aspLaunchWanted || s.aspCurrent != nil)
+			(s.aspCurrent != nil || (s.aspLaunchWanted && !s.aspClock().Before(s.aspRetryAfter)))
 		s.mu.Unlock()
 		var external *aspResponse
 		var visit func(NativeBlock)
@@ -586,6 +589,23 @@ func (s *Source) Dropped() uint64 {
 		return 0
 	}
 	return s.dropped.Load()
+}
+
+// DroppedBy is how many frames the listeners of that name have missed, while they listen: another
+// listener falling behind (a baby monitor on a slow link) is no hole in this one's frames.
+func (s *Source) DroppedBy(name string) uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n uint64
+	for _, l := range s.listeners {
+		if l.name == name {
+			n += l.dropped
+		}
+	}
+	return n
 }
 
 // Close lets the device go. The Source stays usable and its listeners stay subscribed: Start can take

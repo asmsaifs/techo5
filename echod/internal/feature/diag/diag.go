@@ -58,6 +58,8 @@ type Diag struct {
 	purge  *esphome.Button
 	// flash is the eMMC's own report of its wear and what has been written to it since boot.
 	flash *flash
+	// fs is userdata's ext4 error count and next-boot check button, where /data is ext4.
+	fs *fsHealth
 	// house is whether a house word is set, and nothing more about it.
 	house *houseWord
 
@@ -82,6 +84,7 @@ type Diag struct {
 	booted            *esphome.TextSensor
 	lux               *esphome.Sensor
 	lensCover         *esphome.BinarySensor
+	bootImage         *esphome.BinarySensor // nil where there is nothing to report (bootimage_dot.go)
 	roomLevel         *esphome.Sensor
 	roomFloor         *esphome.Sensor
 
@@ -159,7 +162,11 @@ func (d *Diag) Entities() []esphome.Entity {
 	if _, ok := bootreason.Last(); ok {
 		out = append(out, d.bootReason)
 	}
+	if d.bootImage != nil {
+		out = append(out, d.bootImage)
+	}
 	out = append(out, d.flash.entities()...)
+	out = append(out, d.fs.entities()...)
 	out = append(out, d.house.sensor)
 	// An app on a tablet may not read /proc/stat; a sensor that could never have a value is left out.
 	if _, _, ok := (metrics.Reader{}).CPUTime(); ok {
@@ -534,6 +541,7 @@ func (d *Diag) storage() {
 	}
 
 	d.flash = newFlash(metrics.Reader{})
+	d.fs = newFSHealth()
 }
 
 // radio builds what the wireless side reports: the link, what it carries, and what the Bluetooth
@@ -672,6 +680,23 @@ func (d *Diag) hardware() {
 		DeviceClass: "timestamp",
 	}
 
+	// A Dot whose boot image leaves a window where a boot cut short ends in Fire OS: Home Assistant
+	// shows it as an update to install, which tools/update-boot.py does (bootimage_dot.go). Only where
+	// the boot image's first breadcrumb could be read, and read once: it is this boot's.
+	if known, old := bootImageOld(); known {
+		d.bootImage = &esphome.BinarySensor{
+			Base: esphome.Base{
+				ObjectID: "boot_image_update", Name: "Boot image update", Icon: "mdi:chip",
+				Category: esphome.CategoryDiagnostic,
+			},
+			DeviceClass: "update",
+		}
+		d.bootImage.Set(old)
+		if old {
+			slog.Warn("boot image: out of date; a boot cut short can leave the next power-on in Fire OS. tools/update-boot.py updates it")
+		}
+	}
+
 	// Where the room's brightness is read from. A file under iio or an als_lux is preferred when the
 	// board has one; the Shows and the Spot do not, and report through the input device the screen's
 	// auto-brightness already reads, which roomLux takes instead. So an empty path here is the normal
@@ -803,6 +828,7 @@ func (d *Diag) Sample() {
 	d.wireless()
 	d.room()
 	d.flash.sample(time.Now())
+	d.fs.sample()
 	d.house.follow(config.Get().Home.HouseWord, false)
 }
 

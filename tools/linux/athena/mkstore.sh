@@ -98,6 +98,7 @@ install -d "$R/usr/local/sbin" "$R/usr/local/bin" "$R/etc/profile.d"
 lf "$LINUX/slotctl" "$R/usr/local/sbin/slotctl" 755
 lf "$LINUX/bootctl" "$R/usr/local/sbin/bootctl" 755
 lf "$LINUX/techo5-lib.sh" "$R/lib/techo5-lib.sh" 644
+lf "$LINUX/rootfs/etc/mdev.conf" "$R/etc/mdev.conf" 644
 lf "$HERE/rescue-profile.sh" "$R/etc/profile.d/techo5-rescue.sh" 644
 [ -n "$FBPROBE" ] && install -m 755 "$FBPROBE" "$R/usr/local/bin/fbprobe"
 echo techo5-rescue > "$R/etc/hostname"
@@ -127,6 +128,10 @@ grep -qx 'T5_BOARD=athena' "$R/slots/a/etc/techo5/device.conf" 2>/dev/null ||
 printf '%s\n' "$STATE" > "$R/slots/a.state"
 echo a > "$R/active"
 echo "athena store built $(date -u '+%Y-%m-%dT%H:%MZ'); slot a: $(cat "$R/slots/a/etc/techo5-release")" > "$R/etc/techo5-store-release"
+
+# A package trigger that apk ran in $R without /dev mounted leaves a regular file at $R/dev/null;
+# clear /dev before mke2fs copies it and debugfs adds the device nodes.
+rm -rf "$R/dev" && install -d "$R/dev"
 
 # Size: the contents plus room for logs of slotctl's own writes and a margin; inodes likewise.
 used=$(du -s --block-size=1M "$R" | cut -f1)

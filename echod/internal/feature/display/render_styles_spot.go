@@ -88,6 +88,8 @@ func (r *roundRenderer) styledClockFace(s roundScene, style string) {
 		r.stackFace(s)
 	case styleOverlap:
 		r.overlapFace(s)
+	case styleWeather:
+		r.weatherStyleFace(s)
 	}
 }
 
@@ -113,6 +115,8 @@ func linkWord(down string) string {
 		return tr("no_wifi")
 	case linkNoHome:
 		return tr("no_home_assistant")
+	case linkPortal:
+		return tr("portal_sign_in_needed")
 	}
 	return ""
 }
@@ -130,7 +134,7 @@ func (r *roundRenderer) statusWord(s roundScene, baseline int) {
 	switch {
 	case s.setupAsking:
 		r.centered(r.label, tr("a_browser_is_asking"), baseline, colMuted)
-	case s.muted:
+	case s.muted && micOffPillShown():
 		r.centered(r.label, tr("microphone_off"), baseline, colMuted)
 		if lost != "" {
 			r.centered(r.label, lost, baseline-statusLineH, colTimer)
@@ -608,4 +612,32 @@ func spotClip(r *roundRenderer, f font.Face, s string, w int) string {
 		return s
 	}
 	return clipRunes(s, 0, func(line string) bool { return r.width(f, line) <= w })
+}
+
+// weatherStyleFace is the Weather style on the circle (#813): the time large, the date under it, and the
+// weather as large as the rest under that, the icon beside the reading and the sky's words below.
+func (r *roundRenderer) weatherStyleFace(s roundScene) {
+	r.statusWord(s, 118)
+	hm := clockHM(s.now)
+	r.centered(r.fitted(true, 150, hm, 340), hm, 228, colText)
+	date := locale.LongDate(s.now, screenLang())
+	r.centered(r.fitted(false, 32, date, 360), date, 274, colDim)
+	w := s.weather
+	if w.Temp == "" && conditionWords(w.Condition) == "" {
+		r.footLine(s, 420, "")
+		return
+	}
+	tf := r.styleFace(true, 64)
+	const u = 26.0
+	tw := r.width(tf, w.Temp)
+	left := center - (tw+int(2*u)+16)/2
+	if w.Condition != "" {
+		r.weatherIcon(w.Condition, float64(left)+u, 330, u)
+		r.over.note(image.Rect(left, 330-int(u), left+int(2*u), 330+int(u)))
+	}
+	r.text(tf, w.Temp, left+int(2*u)+16, 352, colText)
+	if sky := conditionWords(w.Condition); sky != "" {
+		r.centered(r.fitted(false, 28, sky, 280), sky, 392, colDim)
+	}
+	r.footLine(s, 432, "")
 }

@@ -2,6 +2,7 @@ package addonapi
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -306,7 +307,13 @@ func TestNothingImitatesTheSystem(t *testing.T) {
 		// A stepper's: numbers and words, drawn as the device's own − and +, with no color or place.
 		"min", "max", "step", "unit",
 		// A toggle's: on or off, drawn as the device's own switch.
-		"on"}
+		"on",
+		// Page dots': how many, drawn as the device's own page dots, in its places and its colors.
+		"count",
+		// A page's chips for its name bar: chips as any are, in the theme's chip colors, which the daemon
+		// places after the name and before the way out (or the device's pill), never over either, so the
+		// name still says whose page it is and the way out still leaves.
+		"bar"}
 	var got []string
 	bt := reflect.TypeOf(Block{})
 	for i := range bt.NumField() {
@@ -568,6 +575,18 @@ func TestStepper(t *testing.T) {
 	if err := ValidScene(OnPage, Column(many...), nil); err != nil {
 		t.Errorf("ten steppers: %v", err)
 	}
+	// A stepper is the default size or small, a chip's height; no other size, and no size of its own.
+	for _, size := range StepperSizes {
+		if err := ValidScene(OnPage, with(func(b *Block) { b.Size = size }), nil); err != nil {
+			t.Errorf("a %s stepper: %v", size, err)
+		}
+		if err := ValidScene(OnCard, with(func(b *Block) { b.Size = size }), nil); err != nil {
+			t.Errorf("a %s stepper on a card: %v", size, err)
+		}
+	}
+	for _, size := range []string{SizeTitle, SizeHuge, "large", "compact", "61"} {
+		refuses(t, "a stepper of size "+size, OnPage, with(func(b *Block) { b.Size = size }), CodeBadRequest)
+	}
 	// A touch is not a stepper's: it sends change.
 	if col := Column(ok); col.TapTarget("servings") {
 		t.Error("a stepper is a touch target")
@@ -596,6 +615,81 @@ func TestStepped(t *testing.T) {
 }
 
 func ptr(x float64) *float64 { return &x }
+
+// Page dots are from MinDots to MaxDots of them, with an id, and a value that is one of them, counted from
+// 0. They turn an add-on's pages, which a card has none of, so a card holds none; and they are no digit
+// keys and no touch target, as a tap on one sends change.
+func TestDots(t *testing.T) {
+	ok := Dots("step", 6, 2)
+	if err := ValidScene(OnPage, Row(Button("back", "Back", ""), ok, Button("next", "Next", "")), nil); err != nil {
+		t.Fatalf("page dots: %v", err)
+	}
+	for _, n := range []int{MinDots, MaxDots} {
+		if err := ValidScene(OnPage, Dots("d", n, n-1), nil); err != nil {
+			t.Errorf("%d dots, the last lit: %v", n, err)
+		}
+	}
+	with := func(f func(*Block)) Block { b := Dots("d", 6, 2); f(&b); return b }
+	for what, b := range map[string]Block{
+		"no id":              with(func(b *Block) { b.ID = "" }),
+		"no count":           with(func(b *Block) { b.Count = 0 }),
+		"one dot":            with(func(b *Block) { b.Count, b.Value = 1, ptr(0) }),
+		"a count below 0":    with(func(b *Block) { b.Count = -3 }),
+		"no value":           with(func(b *Block) { b.Value = nil }),
+		"a value below 0":    with(func(b *Block) { b.Value = ptr(-1) }),
+		"a value past them":  with(func(b *Block) { b.Value = ptr(6) }),
+		"half a dot":         with(func(b *Block) { b.Value = ptr(1.5) }),
+		"NaN":                with(func(b *Block) { b.Value = ptr(math.NaN()) }),
+		"infinity":           with(func(b *Block) { b.Value = ptr(math.Inf(1)) }),
+		"a label":            with(func(b *Block) { b.Label = "Steps" }),
+		"a min":              with(func(b *Block) { b.Min = ptr(0) }),
+		"a color, say":       with(func(b *Block) { b.Accent = "accent" }),
+		"a weight in a list": List(Section{Items: []Block{with(func(b *Block) { b.Weight = 1 })}}),
+	} {
+		refuses(t, "page dots with "+what, OnPage, b, CodeBadRequest)
+	}
+	refuses(t, "too many page dots", OnPage, with(func(b *Block) { b.Count = MaxDots + 1 }), CodeTooLarge)
+	refuses(t, "page dots on a card", OnCard, Row(Text("Step 3"), ok), CodeBadRequest)
+	refuses(t, "a count on a chip", OnPage, Block{Type: BlockChip, ID: "c", Label: "Plan", Count: 3}, CodeBadRequest)
+	if col := Row(ok); col.TapTarget("step") {
+		t.Error("page dots are a touch target; they send change")
+	}
+	if !Pressable(BlockDots) || !Changes(BlockDots) {
+		t.Error("page dots are pressed and changed by a tap")
+	}
+	// Ten rows of dots are no PIN pad.
+	var many []Block
+	for i := range 10 {
+		many = append(many, Dots(fmt.Sprintf("d%d", i), 10, i))
+	}
+	if err := ValidScene(OnPage, Column(many...), nil); err != nil {
+		t.Errorf("ten rows of dots: %v", err)
+	}
+	// A dot is a whole number from 0 to count - 1.
+	for x, want := range map[float64]bool{0: true, 5: true, 6: false, -1: false, 2.5: false, math.NaN(): false} {
+		if _, got := ok.Dot(x); got != want {
+			t.Errorf("Dot(%v) is %v", x, got)
+		}
+	}
+	text := Text("x")
+	if _, got := text.Dot(0); got {
+		t.Error("a text has a dot")
+	}
+	// A patch sets the dot lit, as for any block, and the patched scene is checked as any scene is.
+	page := Row(Button("back", "Back", ""), ok)
+	out, found, err := page.Patched("step", Dots("step", 6, 4))
+	if err != nil || !found {
+		t.Fatalf("a patch of page dots: %v %v", found, err)
+	}
+	if b, _ := out.Find("step"); *b.Value != 4 || b.Count != 6 {
+		t.Errorf("patched to %+v", b)
+	}
+	if b, _ := page.Find("step"); *b.Value != 2 {
+		t.Error("the scene patched changed under the display")
+	}
+	bad, _, _ := page.Patched("step", Dots("step", 6, 9))
+	refuses(t, "page dots patched past their count", OnPage, bad, CodeBadRequest)
+}
 
 // A toggle has an id and a label, and is on or off; it is no digit key. A chip may be selected, which is
 // the add-on's to set: it is drawn as the theme's picked chip, and a tap on it is still a touch.
@@ -712,5 +806,190 @@ func TestPatched(t *testing.T) {
 	}
 	if got := page.Timers(); !slices.Equal(got, []string{"local:abc"}) {
 		t.Errorf("timers %v", got)
+	}
+}
+
+// webpVP8L is a valid lossless WebP header (and 1-symbol Huffman trees) of w by h pixels.
+func webpVP8L(w, h int) []byte {
+	var vp8l bytes.Buffer
+	vp8l.WriteByte(0x2f)
+	_ = binary.Write(&vp8l, binary.LittleEndian, uint32(w-1)|uint32(h-1)<<14)
+	// 3 zero bits (transforms, color cache, meta codes), then five 1-symbol trees (0b101 + 8 bits each).
+	var bits uint64
+	var n uint
+	put := func(v uint64, k uint) {
+		bits |= v << n
+		n += k
+		for n >= 8 {
+			vp8l.WriteByte(byte(bits))
+			bits >>= 8
+			n -= 8
+		}
+	}
+	put(0, 3)
+	for _, sym := range []uint64{0, 0, 0, 255, 0} {
+		put(0b101, 3)
+		put(sym, 8)
+	}
+	if n > 0 {
+		vp8l.WriteByte(byte(bits))
+	}
+	return riffWebP("VP8L", vp8l.Bytes())
+}
+
+func riffWebP(fourCC string, payload []byte) []byte {
+	pad := len(payload) & 1
+	var b bytes.Buffer
+	b.WriteString("RIFF")
+	_ = binary.Write(&b, binary.LittleEndian, uint32(4+8+len(payload)+pad))
+	b.WriteString("WEBP")
+	b.WriteString(fourCC)
+	_ = binary.Write(&b, binary.LittleEndian, uint32(len(payload)))
+	b.Write(payload)
+	if pad == 1 {
+		b.WriteByte(0)
+	}
+	return b.Bytes()
+}
+
+func TestWebPImages(t *testing.T) {
+	vp8 := riffWebP("VP8 ", []byte{0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 64, 0, 48, 0})
+	if w, h, err := ImageDimensions(vp8); err != nil || w != 64 || h != 48 {
+		t.Fatalf("lossy WebP: %dx%d %v", w, h, err)
+	}
+	lossless := webpVP8L(120, 90)
+	if w, h, err := ImageDimensions(lossless); err != nil || w != 120 || h != 90 {
+		t.Fatalf("lossless WebP: %dx%d %v", w, h, err)
+	}
+	if err := ValidScene(OnPage, ImageData(lossless), nil); err != nil {
+		t.Errorf("WebP in a scene: %v", err)
+	}
+	// Extended WebP (VP8X + VP8L) with matching canvas dimensions.
+	vp8x := []byte{'V', 'P', '8', 'X', 10, 0, 0, 0, 0, 0, 0, 0, 119, 0, 0, 89, 0, 0}
+	inner := lossless[12:]
+	var ext bytes.Buffer
+	ext.WriteString("RIFF")
+	_ = binary.Write(&ext, binary.LittleEndian, uint32(4+len(vp8x)+len(inner)))
+	ext.WriteString("WEBP")
+	ext.Write(vp8x)
+	ext.Write(inner)
+	if w, h, err := ImageDimensions(ext.Bytes()); err != nil || w != 120 || h != 90 {
+		t.Fatalf("extended WebP: %dx%d %v", w, h, err)
+	}
+
+	// Oversized WebP is too_large; animated, mismatched, or truncated WebP is bad_request.
+	refuses(t, "a WebP too wide", OnPage, ImageData(webpVP8L(MaxImageLong+1, 32)), CodeTooLarge)
+	anim := slices.Clone(ext.Bytes())
+	anim[20] = 0x02 // VP8X animation bit
+	refuses(t, "an animated WebP", OnPage, ImageData(anim), CodeBadRequest)
+	mismatch := slices.Clone(ext.Bytes())
+	mismatch[24] = 10 // VP8X width-1 = 10 != 119
+	refuses(t, "a VP8X mismatch", OnPage, ImageData(mismatch), CodeBadRequest)
+	refuses(t, "a VP8X with no frame", OnPage, ImageData(riffWebP("VP8X", []byte{0, 0, 0, 0, 9, 0, 0, 9, 0, 0})), CodeBadRequest)
+	refuses(t, "a truncated RIFF WEBP", OnPage, ImageData([]byte("RIFF\xff\x00\x00\x00WEBP")), CodeBadRequest)
+}
+
+func TestSectionColors(t *testing.T) {
+	for _, c := range append([]string{""}, SectionColors...) {
+		sc := List(Section{Heading: "Produce", Color: c, Items: []Block{Text("Spinach")}})
+		if err := ValidScene(OnPage, sc, nil); err != nil {
+			t.Errorf("section color %q: %v", c, err)
+		}
+		if cp := sc.Clone(); cp.Sections[0].Color != c {
+			t.Errorf("Clone dropped section color %q: got %q", c, cp.Sections[0].Color)
+		}
+	}
+	for _, bad := range []string{"red", "accept", "#2e7d32", "rules", "Amber"} {
+		sc := List(Section{Heading: "Produce", Color: bad, Items: []Block{Text("Spinach")}})
+		refuses(t, "section color "+bad, OnPage, sc, CodeBadRequest)
+	}
+}
+
+// A page's root may hand the daemon a few chips for its name bar: chips as any, tapped and patched by
+// their ids, counted among the scene's blocks and its digit keys, and nowhere else but on a page's root.
+func TestBarChips(t *testing.T) {
+	tabs := []Block{Chip("view_shopping", "Shopping", "mdi:cart"), Chip("view_plan", "Plan", ""),
+		{Type: BlockChip, ID: "view_cooking", Label: "Cooking", Selected: true}}
+	page := Column(Text("Step 2 of 5"), Button("next", "Next", ""))
+	page.Bar = tabs
+	if err := ValidScene(OnPage, page, nil); err != nil {
+		t.Fatalf("a page's column with bar chips: %v", err)
+	}
+	list := List(Section{Items: []Block{Text("Milk")}})
+	list.Bar = tabs[:1]
+	if err := ValidScene(OnPage, list, nil); err != nil {
+		t.Fatalf("a page's list with bar chips: %v", err)
+	}
+
+	with := func(b Block, bar ...Block) Block { b.Bar = bar; return b }
+	refuses(t, "bar chips on a card", OnCard, with(Column(Text("Tonight")), tabs[0]), CodeBadRequest)
+	refuses(t, "bar chips below the root", OnPage, Column(with(Column(Text("x")), tabs[0])), CodeBadRequest)
+	refuses(t, "bar chips on a row", OnPage, with(Row(Text("x")), tabs[0]), CodeBadRequest)
+	refuses(t, "a button in the bar", OnPage, with(Column(), Button("go", "Go", "")), CodeBadRequest)
+	refuses(t, "words in the bar", OnPage, with(Column(), Text("Meals")), CodeBadRequest)
+	refuses(t, "a bar chip without an id", OnPage, with(Column(), Block{Type: BlockChip, Label: "Plan"}), CodeBadRequest)
+	refuses(t, "a bar chip with neither label nor icon", OnPage, with(Column(), Block{Type: BlockChip, ID: "x"}), CodeBadRequest)
+	refuses(t, "a bar chip with a weight", OnPage, with(Column(), Block{Type: BlockChip, ID: "x", Label: "x", Weight: 1}), CodeBadRequest)
+	refuses(t, "a bar chip's id given again on the page", OnPage, with(Column(Button("view_plan", "Plan", "")), tabs[1]), CodeBadRequest)
+	refuses(t, "a bar chip with a hidden character", OnPage, with(Column(), Chip("x", "Pl\u202ean", "")), CodeBadRequest)
+	refuses(t, "a bar chip's label past 40", OnPage, with(Column(), Chip("x", strings.Repeat("a", MaxBlockLabel+1), "")), CodeTooLarge)
+	five := []Block{Chip("a", "A", ""), Chip("b", "B", ""), Chip("c", "C", ""), Chip("d", "D", ""), Chip("e", "E", "")}
+	refuses(t, "five bar chips", OnPage, with(Column(), five...), CodeTooLarge)
+	if err := ValidScene(OnPage, with(Column(), five[:MaxBarChips]...), nil); err != nil {
+		t.Errorf("%d bar chips: %v", MaxBarChips, err)
+	}
+
+	// Digits in the bar count toward the PIN pad's ten, as anywhere in the scene.
+	var keys []Block
+	for i := range 6 {
+		keys = append(keys, Button(fmt.Sprintf("k%d", i), fmt.Sprint(i), ""))
+	}
+	refuses(t, "four digit chips in the bar and six digit buttons", OnPage,
+		with(Column(keys...), Chip("d6", "6", ""), Chip("d7", "7", ""), Chip("d8", "8", ""), Chip("d9", "9", "")), CodeBadRequest)
+
+	// The bar falls back to a row at the top of the page, so it is a row of a keypad too: three digit
+	// chips in it and two rows of three digit keys under them are nine digits laid out as a PIN pad,
+	// short of the ten. In a list, the bar is over each of its sections.
+	pad := func(b Block) Block { return with(b, Chip("d7", "7", ""), Chip("d8", "8", ""), Chip("d9", "9", "")) }
+	refuses(t, "three digit chips in the bar over two rows of three digits", OnPage,
+		pad(Column(Row(keys[0:3]...), Row(keys[3:6]...))), CodeBadRequest)
+	refuses(t, "three digit chips in a list's bar over two rows of three digits", OnPage,
+		pad(List(Section{Items: []Block{Text("Milk")}}, Section{Items: []Block{Row(keys[0:3]...), Row(keys[3:6]...)}})), CodeBadRequest)
+	if err := ValidScene(OnPage, pad(Column(Row(keys[0:3]...))), nil); err != nil {
+		t.Errorf("three digit chips in the bar over one row of three digits: %v", err)
+	}
+	if err := ValidScene(OnPage, with(Column(Row(keys[0:3]...), Row(keys[3:6]...)), tabs...), nil); err != nil {
+		t.Errorf("view chips in the bar over two rows of three digits: %v", err)
+	}
+
+	// Every block counts toward the page's 500, the bar's chips with the rest.
+	var many []Block
+	for i := range MaxBlocks - 1 {
+		many = append(many, Block{Type: BlockSpacer, ID: fmt.Sprintf("s%d", i)})
+	}
+	refuses(t, "a page of 500 blocks and a bar chip", OnPage, with(Column(many...), tabs[0]), CodeTooLarge)
+
+	// Tapped and patched as any chip: picking another view is a patch of the bar's chips.
+	if !page.TapTarget("view_plan") || !page.TapTarget("view_cooking") {
+		t.Error("a bar chip is not a tap target")
+	}
+	out, ok, err := page.Patched("view_plan", Block{Type: BlockChip, Label: "Plan", Selected: true})
+	if err != nil || !ok {
+		t.Fatalf("a patch of a bar chip: %v %v", ok, err)
+	}
+	if b, _ := out.Find("view_plan"); !b.Selected || b.ID != "view_plan" {
+		t.Errorf("the patched bar chip is %+v", b)
+	}
+	if page.Bar[1].Selected {
+		t.Error("the patch changed the scene it was made from")
+	}
+	// The server checks the patched scene whole: a bar chip patched into a button is refused.
+	if bad, _, _ := page.Patched("view_plan", Button("view_plan", "Plan", "")); ValidScene(OnPage, bad, nil) == nil {
+		t.Error("a bar chip patched into a button was taken")
+	}
+	c := page.Clone()
+	c.Bar[0].Label = "changed"
+	if page.Bar[0].Label != "Shopping" {
+		t.Error("a clone shares its bar chips")
 	}
 }

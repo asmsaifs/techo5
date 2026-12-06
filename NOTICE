@@ -293,7 +293,7 @@ Wake word models (in the root filesystem, /usr/share/techo5/models)
   esphome/micro-wake-word-models, https://github.com/esphome/micro-wake-word-models, at commit
   05b65922cc433c9df13e98e32a7fe520758c837e. Fetched by tools/fetch-inputs.py.
 
-  computer, jarvis, hey_friday, glados, hal, terminator, marvin, home_assistant — MIT License
+  computer, jarvis, hey_friday, glados, hal, marvin, home_assistant — MIT License
   Copyright (c) 2023 Florian Wartner.
   fwartner/home-assistant-wakewords-collection,
   https://github.com/fwartner/home-assistant-wakewords-collection, at commit
@@ -410,6 +410,29 @@ Linux kernel for the Lenovo ThinkSmart View, tools/linux/thinksmart/kernel
   tree, is TECHO5's own, GPL-2.0-only OR BSD-3-Clause like the file it changes; patches/0006, the
   video decoder's interrupt, is TECHO5's own, GPL-2.0-only like the file it changes.
 
+Firmware in the Lenovo ThinkSmart View's image, tools/linux/thinksmart/mkstore.sh
+  The store image carries, from Alpine's packages, two pieces of firmware anyone may pass on, each with
+  its license text beside it in the image (tools/linux/thinksmart/firmware-licenses):
+  - the Adreno GPU's microcode, lib/firmware/qcom/a530_pm4.fw, a530_pfp.fw and a530v3_gpmu.fw2, from
+    linux-firmware (https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git),
+    Copyright Qualcomm Technologies, Inc., redistributable under Qualcomm's license as linux-firmware's
+    WHENCE says: lib/firmware/qcom/LICENSE.qcom and lib/firmware/qcom/NOTICE.qcom;
+  - the Wi-Fi regulatory database, lib/firmware/regulatory.db and regulatory.db.p7s, from wireless-regdb
+    (https://git.kernel.org/pub/scm/linux/kernel/git/wens/wireless-regdb.git), ISC License, Copyright
+    (c) 2008 Luis R. Rodriguez, Johannes Berg and Michael Green: lib/firmware/LICENSE.wireless-regdb.
+  No other firmware ships: the unit's own is made from its partitions at boot.
+
+lk2nd for the Lenovo ThinkSmart View, tools/linux/thinksmart/lk2nd
+  lk2nd (https://github.com/msm8916-mainline/lk2nd, tag 23.1, commit e9c8b21), built unchanged by
+  build.sh with its own options SIGN_BOOTIMG=1 and LK2ND_QCDTBS="" as its notes for this board say;
+  little kernel's MIT License and lk2nd's BSD-3-Clause, as its source files say, and GPL-2.0-only
+  for this board's device tree and the panel drivers that go into the image. The signature is
+  made with the AOSP test key in lk2nd's own tree (lk2nd/certs), which the board's stock bootloader
+  accepts; it vouches for nothing. A release that publishes the image
+  (techo5-lk2nd-thinksmart-<version>.img) publishes the source it was built from beside it, for the
+  GPL: lk2nd-<tag>-techo5-thinksmart-<version>-source.tar.gz, the tree at that tag as build.sh
+  archives it.
+
 Light sensor, echod/internal/hardware/ambient/em3071x.go
   The Everlight EM3071X's register addresses and the value that switches it on are the ones Rockchip's
   GPL-2.0 driver uses (drivers/input/sensors/lsensor/ls_em3071x.c in Rockchip's kernel). They are
@@ -440,7 +463,7 @@ U-Boot, https://u-boot.org (GPL-2.0-or-later), with the boot layer of u-boot-ama
 BusyBox, https://busybox.net (GPL-2.0)
   The Skylight's installer and bench images carry it as bin/busybox, and the Skylight and athena
   stores as /bin/busybox.static (PID 1's interpreter): Alpine Linux's busybox-static package (armv7,
-  busybox-static-1.37.0-r31 from Alpine v3.24), unmodified. Its source is
+  busybox-static-1.37.0-r32 from Alpine v3.24), unmodified. Its source is
   https://busybox.net/downloads/busybox-1.37.0.tar.bz2 with Alpine's build files and patches,
   https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.24-stable/main/busybox. The Skylight's
   installer and bench images say so in a SOURCES file beside it.
@@ -631,6 +654,56 @@ echod (dependency)
   Copyright 2009 The Go Authors.
   Joining the SSDP group on each network (ipv4, feature/dlna) and reading web pages' HTML (html).
   The BSD 3-Clause License's text is as above, under github.com/miekg/dns.
+
+echod (dependency)
+  github.com/cloudsoda/go-smb2 — BSD 2-Clause License
+  Copyright (c) 2016 Hiroshi Ioka. All rights reserved.
+  SMB client for network libraries (feature/libraries). The BSD 2-Clause License's text is as above,
+  under github.com/emiago/sipgo and github.com/zaf/g711.
+
+echod (dependency)
+  github.com/cloudsoda/sddl — GNU Lesser General Public License v3.0
+  Windows security descriptors, used by go-smb2. Used unmodified; its source is at
+  https://github.com/cloudsoda/sddl. TECHO5's own source is public under the MIT license, so the
+  daemon can be rebuilt and relinked against a changed copy, as the license requires.
+
+echod (dependency)
+  github.com/geoffgarside/ber — BSD 3-Clause License
+  Copyright (c) 2009 The Go Authors. All rights reserved.
+  ASN.1 BER encoding, used by go-smb2's NTLM sign-in. The BSD 3-Clause License's text is as above,
+  under github.com/miekg/dns.
+
+echod (dependency)
+  github.com/hashicorp/go-uuid — Mozilla Public License 2.0
+  Copyright © 2015-2022 HashiCorp, Inc.
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers). Used unmodified; its source is at
+  https://github.com/hashicorp/go-uuid, as the license requires for the binaries that include it.
+
+echod (dependency)
+  github.com/jcmturner/aescts/v2 — Apache License 2.0
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers).
+
+echod (dependency)
+  github.com/jcmturner/dnsutils/v2 — Apache License 2.0
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers).
+
+echod (dependency)
+  github.com/jcmturner/gofork — BSD 3-Clause License
+  Copyright (c) 2009 The Go Authors. All rights reserved.
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers). The BSD 3-Clause License's text
+  is as above, under github.com/miekg/dns.
+
+echod (dependency)
+  github.com/jcmturner/goidentity/v6 — Apache License 2.0
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers).
+
+echod (dependency)
+  github.com/jcmturner/gokrb5/v8 — Apache License 2.0
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers).
+
+echod (dependency)
+  github.com/jcmturner/rpc/v2 — Apache License 2.0
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers).
 
 echod (spoken prompts)
   The prompts a device with no screen says while it is set up (feature/improv/say) were spoken by

@@ -23,6 +23,20 @@ var AddonScreens = map[string]image.Point{"show5": {960, 480}, "show8": {1280, 8
 // Spot's colors come from a build with the spot tag.
 func RenderAddonScene(screen, name, on string, root addonapi.Block, images func(*addonapi.Block) ([]byte, string, bool),
 	timers func(string) (time.Duration, time.Duration, bool)) (*image.RGBA, error) {
+	return RenderAddonSceneHeld(screen, name, on, false, root, images, timers)
+}
+
+// RenderAddonSceneHeld is RenderAddonScene with held saying whether the add-on holds the screen on its
+// page (no way out on the name bar).
+func RenderAddonSceneHeld(screen, name, on string, held bool, root addonapi.Block, images func(*addonapi.Block) ([]byte, string, bool),
+	timers func(string) (time.Duration, time.Duration, bool)) (*image.RGBA, error) {
+	return RenderAddonScenePage(screen, name, on, held, false, root, images, timers)
+}
+
+// RenderAddonScenePage is RenderAddonSceneHeld with full saying whether the page has the whole screen
+// (screen.full): no name bar, its way out a × over the scene.
+func RenderAddonScenePage(screen, name, on string, held, full bool, root addonapi.Block, images func(*addonapi.Block) ([]byte, string, bool),
+	timers func(string) (time.Duration, time.Duration, bool)) (*image.RGBA, error) {
 	size, ok := AddonScreens[screen]
 	if !ok {
 		return nil, fmt.Errorf("display: no screen %q; there are show5, show8 and spot", screen)
@@ -51,10 +65,25 @@ func RenderAddonScene(screen, name, on string, root addonapi.Block, images func(
 		var buf *image.RGBA
 		p.addonCardIn(v, box, inner, &drawn, timers, false, &buf)
 	} else {
-		bar, closeAt, content := p.addonPageRooms()
+		bar, closeAt, content := p.addonPageRoomsFor(full)
+		if held {
+			closeAt = image.Rectangle{}
+		}
+		chips, content := p.addonBarChips(&drawn.bar, "addon", name, sc, bar, closeAt, content, 0)
 		lay := p.laid(&drawn.page, "addon", sc, 0, content, false, images)
 		p.drawScene(lay, nil, image.Point{}, pal, timers, picturesNow)
-		p.addonBar(name, "", bar, closeAt, pal, 0)
+		if full {
+			// The chips' row first: the way out is drawn after everything on the page.
+			if chips != nil {
+				p.drawScene(chips, nil, image.Point{}, pal, nil, nil)
+			}
+			p.addonClose(closeAt, pal)
+		} else {
+			p.addonBar(name, "", bar, closeAt, pal, 0)
+			if chips != nil {
+				p.drawScene(chips, nil, image.Point{}, pal, nil, nil)
+			}
+		}
 	}
 	if p.round {
 		// The Spot's panel is a circle: what lies outside it is never seen.

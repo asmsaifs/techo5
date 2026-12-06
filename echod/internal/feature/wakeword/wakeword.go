@@ -12,6 +12,7 @@ package wakeword
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 
 	esphome "github.com/ygelfand/go-esphome-device"
@@ -74,8 +75,43 @@ func Get() *WakeWord {
 		for i := range Slots {
 			shared.slots = append(shared.slots, newSlot(i))
 		}
+		led.LooksChanged.Listen(func(struct{}) { shared.refreshLooks() })
 	})
 	return shared
+}
+
+// ReconnectWhenIdle has Home Assistant connect again once the device is idle, which is when it reads a
+// select's options again; set by the setup page's reconnect (feature/setup), which imports this one.
+var ReconnectWhenIdle = func() { component.Reconnect.Emit(struct{}{}) }
+
+// refreshLooks offers the installed add-ons' looks (hardware/led look.go) on each wake word's effect,
+// thinking and replying lists, after the device's own effects, shows the saved choices by their names,
+// and has Home Assistant read the lists again when they changed: the add-ons are known only once
+// loaded, after these selects are made.
+func (w *WakeWord) refreshLooks() {
+	looks := led.LookOptions()
+	own := led.EffectNames()
+	offer := func(sel *esphome.Select, head ...string) bool {
+		opts := append(append(head, own...), looks...)
+		if slices.Equal(component.OptionsOf(sel), opts) {
+			return false
+		}
+		component.SetOptionsOf(sel, opts)
+		return true
+	}
+	changed := false
+	for i, s := range w.slots {
+		changed = offer(s.effect, component.EffectNone) || changed
+		changed = offer(s.thinking, component.EffectDefault, component.EffectNone) || changed
+		changed = offer(s.replying, component.EffectDefault, component.EffectNone) || changed
+		saved := config.Get().Wake.Slot(i)
+		component.SettleEffect(s.effect, saved.Effect)
+		component.SettleOverride(s.thinking, saved.ThinkingEffect)
+		component.SettleOverride(s.replying, saved.ReplyingEffect)
+	}
+	if changed {
+		ReconnectWhenIdle()
+	}
 }
 
 // newCancel builds the Cancel request button. One for the device rather than one per assistant,
@@ -373,23 +409,6 @@ func (w *WakeWord) SetPlayingThreshold(n int, v float64) {
 }
 
 // SetTone sets slot n's wake word tone by its label as Home Assistant would, for the screen.
-// FallBackToStream puts a slot on streamed delivery, for a reply Home Assistant served at a url the
-// device could not fetch: the download is the default because it cannot gap, but a device that cannot
-// reach that url is silent every turn, and the streamed copy of the same reply always arrives over the
-// connection the device already has. The setting is saved and shown in Home Assistant, so it is clear
-// why replies sound different from then on.
-func (w *WakeWord) FallBackToStream(n int) {
-	if n < 0 || n >= len(w.slots) {
-		return
-	}
-	if Delivery(n) == config.DeliveryStream {
-		return
-	}
-	slog.Warn("the reply could not be fetched from Home Assistant; this wake word moves to streamed delivery",
-		"slot", n+1)
-	w.slots[n].delivery.OnCommand(config.DeliveryStream.Label())
-}
-
 func (w *WakeWord) SetTone(n int, label string) {
 	if n >= 0 && n < len(w.slots) {
 		w.slots[n].tone.OnCommand(label)
@@ -448,6 +467,7 @@ func (w *WakeWord) Restore(c config.Config) {
 		s.maxThink.Set(float32(saved.MaxThink))
 	}
 	followTalker(nil)
+	w.refreshLooks()
 	slog.Info("restored", "what", "wake word settings", "slots", len(w.slots))
 }
 

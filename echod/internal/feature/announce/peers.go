@@ -3,6 +3,8 @@ package announce
 import (
 	"context"
 	"log/slog"
+	"net"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -29,6 +31,18 @@ const (
 	browseFor   = 3 * time.Second
 	browseEvery = 2 * time.Minute
 
+	// lookAtMost is how soon after one look another may be asked for (LookNow).
+	lookAtMost = 10 * time.Second
+
+	// movedFor is how long a device whose address changed is said to have moved (Peer.Was).
+	movedFor = 10 * time.Minute
+
+	// mostAddresses of one record are kept, mostOthers other addresses answering to one name, and
+	// mostHeard answers of one look: a flood of records on the network grows nothing without end.
+	mostAddresses = 8
+	mostOthers    = 4
+	mostHeard     = 64
+
 	// advertiseRetry is how long to wait before trying again, while the network is still coming up.
 	advertiseRetry = 3 * time.Second
 
@@ -52,6 +66,23 @@ type Peer struct {
 	// device says of itself, and anything on the network can say it: it decides what a setup page
 	// offers, never what is trusted.
 	NoWord bool
+	// NoCalls is something that takes part in Nearest device and nothing else, and says so in its record
+	// (callsKey): a bridge to another satellite system (kilroyma's t5ks-bridge) answers only /nearest.
+	// Peers leaves it out, so no call, announcement, share or list offers it; AllPeers, which Nearest
+	// device reads, keeps it. No TECHO5 device says it of itself.
+	NoCalls bool
+
+	// Addresses is every address its record carries that can be sent to; Address is the one used.
+	Addresses []string
+	// Seen is when a look last heard it.
+	Seen time.Time
+	// Others is the addresses another record answering to the same name in the last look gave that this
+	// one is not at, sorted, at most mostOthers: two devices calling themselves one name. Was is the
+	// address it was heard at before, when that changed in the last movedFor. Either can be something on
+	// the network posing as the device, and a setup page about to hand it the house word says so
+	// (feature/houseword).
+	Others []string
+	Was    string
 }
 
 // Hears reports whether the device has microphones: whether it can be called, and can answer a wake word.
@@ -66,6 +97,10 @@ const hearsKey = "hears="
 // join says nothing, so nothing on the network learns it would take a word.
 // out, as every release before it did.
 const wordKey = "word="
+
+// callsKey is the record's word for something that takes no calls, announcements or shares, only
+// Nearest device's claims: "calls=0" (Peer.NoCalls). TECHO5's own devices never say it.
+const callsKey = "calls="
 
 // OpenToJoin is whether this device has no house word and has been opened to join a house, at the
 // device, for a few minutes: only then does its record say "word=0". feature/houseword sets it.
@@ -83,10 +118,10 @@ func recordText(name string, hears, joining bool) []string {
 	return text
 }
 
-// known is one device and when it was last heard from.
+// known is one device and when it was last heard from, and when it was last heard at another address.
 type known struct {
 	Peer
-	at time.Time
+	at, moved time.Time
 }
 
 var peers struct {
@@ -100,12 +135,31 @@ var peers struct {
 
 // Peers is the other devices in the house.
 func Peers() []Peer {
+	all := AllPeers()
+	out := all[:0]
+	for _, p := range all {
+		if !p.NoCalls {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// AllPeers is Peers with what takes part in Nearest device alone ("calls=0", Peer.NoCalls) kept in:
+// Nearest device's list, and no other's.
+func AllPeers() []Peer {
 	peers.Lock()
 	defer peers.Unlock()
 
+	now := time.Now()
 	out := make([]Peer, 0, len(peers.by))
 	for _, k := range peers.by {
-		out = append(out, k.Peer)
+		p := k.Peer
+		p.Addresses, p.Others = slices.Clone(p.Addresses), slices.Clone(p.Others)
+		if now.Sub(k.moved) >= movedFor {
+			p.Was = ""
+		}
+		out = append(out, p)
 	}
 	// A stable order, so the log and the screen do not reshuffle the house every couple of minutes.
 	slices.SortFunc(out, func(a, b Peer) int { return strings.Compare(a.Name, b.Name) })
@@ -133,7 +187,34 @@ func (f *Feature) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-time.After(browseEvery):
+		case <-lookSoon:
 		}
+	}
+}
+
+// lookSoon is a look asked for before the next one is due (LookNow), and looked when the last one
+// began.
+var (
+	lookSoon = make(chan struct{}, 1)
+	looked   struct {
+		sync.Mutex
+		at time.Time
+	}
+)
+
+// LookNow has the devices looked for now rather than at the next look, minutes away, and at most once
+// in lookAtMost however often it is asked: a setup page about to add a new device to the house wants
+// it listed within seconds of it being opened to join (feature/houseword).
+func LookNow() {
+	looked.Lock()
+	defer looked.Unlock()
+	if !looked.at.IsZero() && time.Since(looked.at) < lookAtMost {
+		return
+	}
+	looked.at = time.Now() // asked for: the others asking before it begins ask for the same one
+	select {
+	case lookSoon <- struct{}{}:
+	default:
 	}
 }
 
@@ -157,8 +238,15 @@ func (f *Feature) advertise(ctx context.Context) {
 		label := layout.CutName(name, layout.LabelMax)
 		joining := OpenToJoin()
 		text := recordText(name, layout.HasMicrophone(), joining)
+		ifaces := metrics.MulticastInterfaces()
+		if runtime.GOOS == "android" && len(ifaces) == 0 {
+			if !pause(ctx, advertiseRetry) {
+				return
+			}
+			continue
+		}
 		srv, err := zeroconf.RegisterProxy(label, service, domain, web.Port, label, addrs,
-			text, metrics.MulticastInterfaces())
+			text, ifaces)
 		if err != nil {
 			slog.Debug("announce: advertising failed", "err", err)
 			if !pause(ctx, advertiseRetry) {
@@ -182,10 +270,12 @@ func (f *Feature) advertise(ctx context.Context) {
 // browse listens for the others and replaces the list with what it heard, so a device that has gone
 // stops being one of them.
 func (f *Feature) browse(ctx context.Context) {
+	looked.Lock()
+	looked.at = time.Now()
+	looked.Unlock()
 	found := make(chan *zeroconf.ServiceEntry, 16)
 	var heard []Peer
 	done := make(chan struct{})
-	seen := map[string]bool{}
 	go func() {
 		defer close(done)
 		me := config.Get().Device.Name
@@ -194,17 +284,15 @@ func (f *Feature) browse(ctx context.Context) {
 			if name == "" || strings.EqualFold(name, me) {
 				continue // this device hears itself; it is not one of the others
 			}
-			addr := addressOf(e)
-			if addr == "" {
+			addrs := addressesOf(e)
+			if len(addrs) == 0 {
 				continue
 			}
-			// One device answers more than once - two interfaces, or a record repeated as the
-			// browse runs - and a peer listed twice is an announcement played twice in one room.
-			if seen[strings.ToLower(name)] {
-				continue
+			if len(heard) >= mostHeard {
+				continue // read on, so the look is not held up, but keep no more
 			}
-			seen[strings.ToLower(name)] = true
-			heard = append(heard, Peer{Name: name, Address: addr, Port: e.Port, NoMicrophone: !hearsOf(e), NoWord: !wordOf(e)})
+			heard = append(heard, Peer{Name: name, Address: addrs[0], Addresses: addrs, Port: e.Port,
+				NoMicrophone: !hearsOf(e), NoWord: !wordOf(e), NoCalls: !callsOf(e)})
 		}
 	}()
 
@@ -218,6 +306,10 @@ func (f *Feature) browse(ctx context.Context) {
 	var opts []zeroconf.ClientOption
 	if ifaces := metrics.MulticastInterfaces(); len(ifaces) > 0 {
 		opts = append(opts, zeroconf.SelectIfaces(ifaces))
+	} else if runtime.GOOS == "android" {
+		closeQuietly(found)
+		<-done
+		return
 	}
 	if err := zeroconf.Browse(look, service, domain, found, opts...); err != nil {
 		slog.Warn("announce: looking for the other devices failed", "err", err)
@@ -226,15 +318,73 @@ func (f *Feature) browse(ctx context.Context) {
 		return
 	}
 	<-done
+	keep(heard, time.Now())
+}
 
-	now := time.Now()
+// keep puts what a look heard in the list.
+func keep(heard []Peer, now time.Time) {
+	// One device answers more than once - two interfaces, or a record repeated as the browse runs - and
+	// a peer listed twice is an announcement played twice in one room: the first answer to a name is
+	// kept. A later one is the same record again, or another device calling itself that: the address it
+	// is reached at, if that is not the first's, is one of the first's Others, and so is any other address
+	// one of the two gives and the other does not. Sharing an address is no proof of being one device: a
+	// record that lists another device's address beside its own, heard before or after that device's,
+	// would otherwise pass for it. One
+	// honest device is one record (zeroconf hands one entry per record a look), its IPv4 and IPv6
+	// addresses in it together, so it never shows as two.
+	var order []string
+	byName := map[string]Peer{}
+	for _, p := range heard {
+		key := strings.ToLower(p.Name)
+		first, ok := byName[key]
+		if !ok {
+			order = append(order, key)
+			byName[key] = p
+			continue
+		}
+		var other []string
+		if p.Address != first.Address {
+			other = append(other, p.Address)
+		}
+		for _, a := range p.Addresses {
+			if !slices.Contains(first.Addresses, a) {
+				other = append(other, a)
+			}
+		}
+		for _, a := range first.Addresses {
+			if a != first.Address && !slices.Contains(p.Addresses, a) {
+				other = append(other, a)
+			}
+		}
+		for _, a := range other {
+			if len(first.Others) < mostOthers && !slices.Contains(first.Others, a) {
+				first.Others = append(first.Others, a)
+			}
+		}
+		byName[key] = first
+	}
+
 	peers.Lock()
 	was := len(peers.by)
 	if peers.by == nil {
 		peers.by = map[string]known{}
 	}
-	for _, p := range heard {
-		peers.by[strings.ToLower(p.Name)] = known{Peer: p, at: now}
+	for _, key := range order {
+		p, k := byName[key], known{at: now}
+		p.Seen = now
+		slices.Sort(p.Others) // in no order of answering: the setup page polls on what it shows
+		// Moved is the address it is reached at changing, not only every address: a record that lists
+		// the old one beside a new one first still sends everything to the new one. Only to another of
+		// the same kind: a device whose IPv4 address was not there yet as it started is reached over IPv6
+		// for a look, and that is no move.
+		if before, ok := peers.by[key]; ok {
+			k.moved, p.Was = before.moved, before.Was
+			if before.Address != "" && before.Address != p.Address && sameFamily(before.Address, p.Address) {
+				k.moved, p.Was = now, before.Address
+			}
+		}
+		k.Peer = p
+		peers.by[key] = k
 	}
 	if len(heard) > 0 {
 		peers.last = now
@@ -253,7 +403,7 @@ func (f *Feature) browse(ctx context.Context) {
 	peers.Unlock()
 
 	if count != was {
-		slog.Info("announce: other devices in the house", "count", count, "answered_this_look", len(heard))
+		slog.Info("announce: other devices in the house", "count", count, "answered_this_look", len(byName))
 	}
 }
 
@@ -291,6 +441,17 @@ func hearsOf(e *zeroconf.ServiceEntry) bool {
 	return true
 }
 
+// callsOf is whether the entry's device takes calls, announcements and shares: yes unless its record
+// says "calls=0".
+func callsOf(e *zeroconf.ServiceEntry) bool {
+	for _, t := range e.Text {
+		if v, ok := strings.CutPrefix(t, callsKey); ok {
+			return v != "0"
+		}
+	}
+	return true
+}
+
 // wordOf is whether the entry's device has a house word: yes unless its record says "word=0".
 func wordOf(e *zeroconf.ServiceEntry) bool {
 	for _, t := range e.Text {
@@ -304,7 +465,13 @@ func wordOf(e *zeroconf.ServiceEntry) bool {
 // HasWordNow notes that the device of that name has a house word now, the moment this one has handed it
 // one (feature/houseword), rather than at the next look around, minutes later: the setup page stops
 // offering to add it.
-func HasWordNow(name string) {
+func HasWordNow(name string) { notOpenToJoin(name) }
+
+// NotJoining notes that the device of that name turned an offer of the house word away as not open to
+// join (its window closed): the setup page stops offering to add it until a look hears it say it is.
+func NotJoining(name string) { notOpenToJoin(name) }
+
+func notOpenToJoin(name string) {
 	peers.Lock()
 	defer peers.Unlock()
 	if k, ok := peers.by[strings.ToLower(name)]; ok {
@@ -313,20 +480,32 @@ func HasWordNow(name string) {
 	}
 }
 
+// sameFamily is whether two addresses are both IPv4 or both IPv6.
+func sameFamily(a, b string) bool {
+	ia, ib := net.ParseIP(a), net.ParseIP(b)
+	return ia != nil && ib != nil && (ia.To4() == nil) == (ib.To4() == nil)
+}
+
 // addressOf is the first routable address the entry carries, IPv4 for preference: an announcement
 // goes to one address, not to whichever the resolver feels like.
 func addressOf(e *zeroconf.ServiceEntry) string {
-	for _, ip := range e.AddrIPv4 {
-		if ip.IsGlobalUnicast() {
-			return ip.String()
-		}
-	}
-	for _, ip := range e.AddrIPv6 {
-		if ip.IsGlobalUnicast() {
-			return ip.String()
-		}
+	if a := addressesOf(e); len(a) > 0 {
+		return a[0]
 	}
 	return ""
+}
+
+// addressesOf is the routable addresses the entry carries, IPv4 first, at most mostAddresses.
+func addressesOf(e *zeroconf.ServiceEntry) []string {
+	var out []string
+	for _, ips := range [][]net.IP{e.AddrIPv4, e.AddrIPv6} {
+		for _, ip := range ips {
+			if ip.IsGlobalUnicast() && len(out) < mostAddresses {
+				out = append(out, ip.String())
+			}
+		}
+	}
+	return out
 }
 
 func pause(ctx context.Context, d time.Duration) bool {

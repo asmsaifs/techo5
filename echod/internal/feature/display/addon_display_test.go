@@ -350,3 +350,62 @@ func TestAddonScrollingColumnEdges(t *testing.T) {
 		}
 	}
 }
+
+// An image block with an id goes on showing its last picture while its next one is made, so a block
+// whose picture changes faster than pictures are made never blinks empty between them (Live Weather's
+// looped sky did, several times a second). Only its own add-on's, only the same block and size, and
+// not once the add-on has gone.
+func TestAddonPictureBlockKeepsItsLastWhileTheNextIsMade(t *testing.T) {
+	a := freshPictures(t)
+	a.changed = func() {}
+	first, next := photo(t, 64, 48), photo(t, 48, 64)
+	a.picture(scenePic{data: first, key: "weather/n:0", slot: "sky"}, 32, 24)
+	waitPictures(t, a)
+	shown := a.picture(scenePic{data: first, key: "weather/n:0", slot: "sky"}, 32, 24)
+	if shown == nil {
+		t.Fatal("the first picture was not made")
+	}
+	if got := a.picture(scenePic{data: next, key: "weather/n:1", slot: "sky"}, 32, 24); got != shown {
+		t.Error("while the next picture was made, the block did not show its last one")
+	}
+	if got := a.picture(scenePic{data: next, key: "weather/n:1"}, 32, 24); got != nil {
+		t.Error("a block without an id showed another block's picture")
+	}
+	if got := a.picture(scenePic{data: next, key: "weather/n:1", slot: "sky"}, 16, 12); got != nil {
+		t.Error("a block at another size showed a picture made for this one")
+	}
+	if got := a.picture(scenePic{data: next, key: "other/n:1", slot: "sky"}, 32, 24); got != nil {
+		t.Error("another add-on's block showed this add-on's picture")
+	}
+	waitPictures(t, a)
+	if got := a.picture(scenePic{data: next, key: "weather/n:1", slot: "sky"}, 32, 24); got == nil || got == shown {
+		t.Error("once made, the next picture was not shown")
+	}
+	a.drop("weather")
+	if got := a.picture(scenePic{data: first, key: "weather/n:0", slot: "sky"}, 32, 24); got != nil {
+		t.Error("a block showed a picture kept from before its add-on went")
+	}
+}
+
+// The pictures held for blocks while their next is made stay within the bytes kept for pictures, however
+// many blocks an add-on cycles through.
+func TestAddonPictureBlocksHeldWithinTheBudget(t *testing.T) {
+	a := freshPictures(t)
+	a.changed = func() {}
+	_ = a.picture(scenePic{data: photo(t, 8, 8), key: "big/n:0", slot: "s0"}, 8, 8) // starts the worker
+	waitPictures(t, a)
+	const w, h = 800, 600 // about 1.9 MB a picture
+	for i := range addonPicsShown {
+		k := addonPicKey{fmt.Sprintf("big/n:%d", i), w, h, false}
+		a.mu.Lock()
+		a.kept[k] = &addonPic{img: image.NewRGBA(image.Rect(0, 0, w, h)), used: time.Now()}
+		a.mu.Unlock()
+		a.picture(scenePic{key: k.key, slot: fmt.Sprintf("s%d", i)}, w, h)
+		a.mu.Lock()
+		n := a.shownBytes()
+		a.mu.Unlock()
+		if n > addonPicsBytes {
+			t.Fatalf("after %d blocks, %d bytes of pictures held, more than the %d kept for pictures", i+1, n, addonPicsBytes)
+		}
+	}
+}

@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"image"
 	"log/slog"
+	"math"
 	neturl "net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +41,7 @@ func init() {
 type Weather struct {
 	Condition string // Home Assistant's state: "partlycloudy", "rain"…
 	Temp      string // "75°" already formatted, empty when unknown
+	Humidity  string // "64%" from Home Assistant's weather entity, empty when it gives none
 }
 
 // Radio is what the radio page shows.
@@ -86,6 +89,10 @@ type Feature struct {
 	Changed hook.Hook[struct{}]
 	// Hint fires with a note for the screen (hint.go); listeners must not block.
 	Hint hook.Hook[Hint]
+	// FollowVolume fires with the new volume_level (0 to 1) of the followed player on Now Playing when
+	// Home Assistant says it changed, as OnVolume does for this device's own (follow.go); listeners
+	// must not block.
+	FollowVolume hook.Hook[float64]
 
 	mu     sync.Mutex
 	chosen string
@@ -181,6 +188,7 @@ type Feature struct {
 	resumed   int
 	resumedAt time.Time
 	forecast  []hass.Day
+	hourly    []hass.Day
 	fetched   time.Time
 	// own is the weather now as the device fetched it itself (own_weather.go), for a device with no
 	// Home Assistant; ownAt is when.
@@ -314,8 +322,10 @@ func (f *Feature) refreshForecast() {
 		slog.Warn("home: forecast", "err", err)
 		return
 	}
+	// Hourly forecast is optional: integrations without hourly support fall back to daily.
+	hours, _ := hass.Get().HourlyForecast(entity)
 	f.mu.Lock()
-	f.forecast, f.fetched = days, time.Now()
+	f.forecast, f.hourly, f.fetched = days, hours, time.Now()
 	f.mu.Unlock()
 	f.Changed.Emit(struct{}{})
 }
@@ -325,6 +335,13 @@ func (f *Feature) Forecast() []hass.Day {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]hass.Day(nil), f.forecast...)
+}
+
+// HourlyForecast is the hourly forecast as last fetched, if the weather source provides one.
+func (f *Feature) HourlyForecast() []hass.Day {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]hass.Day(nil), f.hourly...)
 }
 
 var (
@@ -356,6 +373,8 @@ func Get() *Feature {
 			shared.mu.Lock()
 			shared.stopped()
 			shared.mu.Unlock()
+			shared.Changed.Emit(struct{}{})
+			shared.pokeMeta()
 		})
 		media.Get().OnEnd.Listen(shared.ended)
 		media.Get().OnUnplayable.Listen(shared.unplayable)
@@ -717,13 +736,48 @@ func (f *Feature) Weather() Weather {
 	if w.Condition == "" {
 		w = f.ownWeather()
 	} else if temp, ok := t.Value(entity, "temperature"); ok && temp != "" && temp != "None" {
-		if i := strings.IndexByte(temp, '.'); i > 0 {
-			temp = temp[:i]
+		unit, _ := t.Value(entity, "temperature_unit")
+		w.Temp = readingTemp(temp, unit == "°F")
+		if h, ok := t.Value(entity, "humidity"); ok && h != "" && h != "None" {
+			w.Humidity = whole(h) + "%"
 		}
-		w.Temp = temp + "°"
 	}
 	w.Condition = f.SkyAt(w.Condition, time.Now())
 	return w
+}
+
+// whole is a reading from Home Assistant to the nearest whole number: -1.8 is -2 and -0.4 is 0, not -1
+// and -0. A value that is not a number is kept as it is.
+func whole(v string) string {
+	f, ok := number(v)
+	if !ok {
+		return v
+	}
+	return strconv.FormatFloat(math.Round(f)+0, 'f', 0, 64)
+}
+
+// readingTemp is the temperature now as the clock shows it (#904): one decimal in Celsius, where -0.4
+// and -1.8 are different mornings, and whole degrees in Fahrenheit. A value that is not a number is
+// shown as it came.
+func readingTemp(v string, fahrenheit bool) string {
+	f, ok := number(v)
+	if !ok {
+		return v + "°"
+	}
+	return tempText(f, fahrenheit)
+}
+
+// tempText is readingTemp for a number. Adding zero turns the -0 that rounding gives into 0.
+func tempText(f float64, fahrenheit bool) string {
+	if fahrenheit {
+		return strconv.FormatFloat(math.Round(f)+0, 'f', 0, 64) + "°"
+	}
+	return strconv.FormatFloat(math.Round(f*10)/10+0, 'f', 1, 64) + "°"
+}
+
+func number(v string) (float64, bool) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
 // Radio is the page's content.
@@ -824,11 +878,12 @@ func carriedFrom(r Radio, s playingSnapshot) Radio {
 		r.Art, r.Thumb = nil, nil
 		r.Logo, r.Music = false, true
 	case playingReceived:
-		// A receiver this device runs (AirPlay, Spotify Connect: feature/streaming) is playing to it: the
-		// page names the app, and the song and its cover where it gave them.
+		// A receiver this device runs (AirPlay, Spotify Connect, DLNA) is playing to it: the page names
+		// the app (or what the sender named itself as over DLNA), and the song and its cover where it gave
+		// them.
 		r.Chosen = ""
 		r.Playing, r.Paused = s.ownPlaying, s.ownPaused
-		r.Now, r.Title, r.Artist, r.Album = s.recvFrom, s.recvTitle, s.recvArtist, s.recvAlbum
+		r.Now, r.Title, r.Artist, r.Album = receivedSourceName(s), s.recvTitle, s.recvArtist, s.recvAlbum
 		r.Art, r.Thumb = receivedArt(s.recvFrom)
 		r.Logo, r.Music = false, true
 	case playingHeld:
@@ -980,11 +1035,10 @@ func askFor(label string) string {
 // Every caller is a person asking - the Stop row on either panel, the Done button, "go home" by voice -
 // so a stream this device did not start is asked to stop, and any stream of this player's own is ended
 // rather than paused: the row means the music, so the station goes and the page goes back to the clock
-// with it. The rule is who is asking, not what the stream is. Home Assistant's own stop is a different
-// path and stays the pause (see media's command), because that arrives from an automation with nobody
-// necessarily in the room, and a track it paused is still the page's with play on it. A server that will
-// take only a pause gets a pause, because that is the strongest thing it offers, which is what the row
-// did before anything was carried and what it should go on doing.
+// with it. The rule is who is asking, not what the stream is. Home Assistant's own stop ends local
+// streams and stations the same way while leaving a Music Assistant track paused (see media's command).
+// A server that will take only a pause gets a pause, because that is the strongest thing it offers, which
+// is what the row did before anything was carried and what it should go on doing.
 func (f *Feature) Stop() {
 	if Following() {
 		// The page is another room's player: a stop here puts it away, and leaves that music alone.

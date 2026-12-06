@@ -19,9 +19,40 @@ type Options struct {
 	now []string
 }
 
+// dynamicOptions maps a Select to its Options wrapper so callers such as feature/share can read its
+// current options without racing SetOptions (#839).
+var dynamicOptions sync.Map
+
 // NewOptions keeps sel's options from now on; nothing else is to write sel.Options.
 func NewOptions(sel *esphome.Select) *Options {
-	return &Options{sel: sel, now: sel.Options}
+	o := &Options{sel: sel, now: sel.Options}
+	if sel != nil {
+		dynamicOptions.Store(sel, o)
+	}
+	return o
+}
+
+// OptionsOf returns sel's offered options safely whether sel is static or managed by Options.
+func OptionsOf(sel *esphome.Select) []string {
+	if sel == nil {
+		return nil
+	}
+	if v, ok := dynamicOptions.Load(sel); ok {
+		return v.(*Options).Get()
+	}
+	return sel.Options
+}
+
+// SetOptionsOf updates sel's offered options through its Options wrapper, registering one if needed.
+func SetOptionsOf(sel *esphome.Select, opts []string) {
+	if sel == nil {
+		return
+	}
+	v, ok := dynamicOptions.Load(sel)
+	if !ok {
+		v, _ = dynamicOptions.LoadOrStore(sel, &Options{sel: sel, now: sel.Options})
+	}
+	v.(*Options).Restore(opts)
 }
 
 // Get is the options offered now. The slice is shared: it is not to be changed.
@@ -51,3 +82,6 @@ func (o *Options) Restore(opts []string) {
 	o.now = opts
 	o.sel.SetOptions(opts)
 }
+
+// Select is the select whose options o manages.
+func (o *Options) Select() *esphome.Select { return o.sel }

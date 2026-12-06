@@ -137,6 +137,14 @@ else
 	printf '[General]\nClass = 0x000414\n' >> "$bc"
 fi
 grep -q '^Class = 0x000414$' "$bc" || { echo "mkrootfs: could not set the class in $bc" >&2; exit 1; }
+if grep -Eq '^#?[[:space:]]*PairableTimeout[[:space:]]*=' "$bc"; then
+	:
+fi
+if grep -Eq '^#?[[:space:]]*AlwaysPairable[[:space:]]*=' "$bc"; then
+	sed -i -E 's/^#?[[:space:]]*AlwaysPairable[[:space:]]*=.*/AlwaysPairable = false/' "$bc"
+else
+	sed -i 's/^Class = 0x000414$/Class = 0x000414\nAlwaysPairable = false/' "$bc"
+fi
 
 # Vendor tree: Wi-Fi/BT modules, firmware (firmware_class.path=/vendor/firmware on
 # the kernel command line), the audio tuning the daemon reads. It is Amazon's and the chip makers',
@@ -167,6 +175,21 @@ if [ -e "$IN/bin/techo5-ffmpeg" ]; then
 	grep -q '^inet:' "$R/etc/group" || echo 'inet:x:3003:' >> "$R/etc/group"
 	grep -Eq "^inet:.*[:,]techo5-video(,|\$)" "$R/etc/group" || sed -i -E "/^inet:/{s/:\$/:techo5-video/;t;s/\$/,techo5-video/}" "$R/etc/group"
 fi
+# The sign-in hotspot's DHCP and DNS (echod feature/portal): dnsmasq drops root for a user of its own once
+# its sockets are open, owning nothing but the hotspot's leases, with inet (3003) as its group for the
+# sockets it opens to the name servers after (see the receivers' user above).
+if [ -x "$R/usr/sbin/dnsmasq" ]; then
+	# Number 90 is its own: the build stops rather than give it to a user or group already there.
+	if grep -v '^techo5-dns:' "$R/etc/passwd" | cut -d: -f3 | grep -qx 90 ||
+		grep -v '^techo5-dns:' "$R/etc/group" | cut -d: -f3 | grep -qx 90; then
+		echo "mkrootfs: uid or gid 90 is taken; techo5-dns needs a number of its own" >&2
+		exit 1
+	fi
+	grep -q '^techo5-dns:' "$R/etc/group" || echo 'techo5-dns:x:90:' >> "$R/etc/group"
+	grep -q '^techo5-dns:' "$R/etc/passwd" || echo 'techo5-dns:x:90:90:techo5-dns:/var/empty:/sbin/nologin' >> "$R/etc/passwd"
+	grep -q '^inet:' "$R/etc/group" || echo 'inet:x:3003:' >> "$R/etc/group"
+	grep -Eq "^inet:.*[:,]techo5-dns(,|\$)" "$R/etc/group" || sed -i -E "/^inet:/{s/:\$/:techo5-dns/;t;s/\$/,techo5-dns/}" "$R/etc/group"
+fi
 install -m 755 "$IN/tools/slotctl" "$R/usr/local/sbin/slotctl"
 # The boot layer's A/B record tool: slotctl and boot.sh use it, and it changes nothing without one.
 install -m 755 "$IN/tools/bootctl" "$R/usr/local/sbin/bootctl"
@@ -175,7 +198,7 @@ install -m 644 "$IN/tools/techo5-lib.sh" "$R/lib/techo5-lib.sh"
 # Overlay from the repo (tools/linux/rootfs), CRLF-safe.
 say "overlay"
 (cd "$IN/overlay" && tar -cf - .) | tar -xf - -C "$R"
-find "$R/etc/techo5" "$R/etc/dbus-1/system.d/techo5-addons.conf" "$R/usr/local/sbin" "$R/lib/techo5-lib.sh" "$R/etc/inittab" "$R/etc/profile.d/techo5.sh" "$R/etc/hostname" "$R/etc/motd" \
+find "$R/etc/techo5" "$R/etc/dbus-1/system.d/techo5-addons.conf" "$R/usr/local/sbin" "$R/lib/techo5-lib.sh" "$R/etc/inittab" "$R/etc/mdev.conf" "$R/etc/profile.d/techo5.sh" "$R/etc/profile.d/techo5-banner.sh" "$R/etc/hostname" "$R/etc/motd" \
 	-type f -exec sed -i 's/\r$//' {} +
 chmod 755 "$R"/etc/techo5/*.sh "$R"/usr/local/sbin/*
 # License texts are read, never run: a checkout on Windows hands every file over as executable.
@@ -220,6 +243,9 @@ rm -f "$R/etc/localtime" "$R/etc/timezone"
 ln -s /data/misc/techo5/localtime "$R/etc/localtime"
 ln -s /data/misc/techo5/timezone "$R/etc/timezone"
 
+# A package script or trigger that apk ran in $R without /dev mounted leaves a regular file at
+# $R/dev/null; clear /dev so the archive carries an empty directory.
+rm -rf "$R/dev"
 mkdir -p "$R/store" "$R/data" "$R/run" "$R/proc" "$R/sys" "$R/dev" "$R/tmp" "$R/newroot"
 chmod 1777 "$R/tmp"
 # The daemon's own version line comes from running it, which on a host goes through QEMU.

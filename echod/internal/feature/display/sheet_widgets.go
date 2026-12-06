@@ -435,6 +435,7 @@ type zone struct {
 	opt  int
 
 	label string // a row's name, for the PIN pad when the row is behind the settings lock
+	value string // a row's value as drawn, for a held stepper to see whether its step changed it
 }
 
 // pickerView is a list of choices open over the card: one is picked, or a tap elsewhere puts it away.
@@ -829,7 +830,7 @@ func (r *paint) settingRow(card image.Rectangle, top int, row settingRow) {
 	}
 	add := func(r0 image.Rectangle, p part) {
 		if row.id != "" {
-			r.addZone(zone{r: r0, kind: zoneRow, id: row.id, part: p, label: row.label})
+			r.addZone(zone{r: r0, kind: zoneRow, id: row.id, part: p, label: row.label, value: row.value})
 		}
 	}
 	switch row.kind {

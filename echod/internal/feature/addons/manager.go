@@ -44,6 +44,10 @@ import (
 // through it to its add-on.
 var Root = "/data/techo5-addons"
 
+// RunDir is where per-add-on runtime sockets and scratch tmpfs folders (/run/techo5-addons/<id>/tmp)
+// live in RAM.
+var RunDir = "/run/techo5-addons"
+
 // Restarting: soon after an add-on that ran a while stops, then backing off to a minute for one that
 // keeps stopping at once, and giving up after giveUpAfter of those in a row; Start tries again.
 var (
@@ -86,6 +90,11 @@ var (
 	ErrChanged = errors.New("addons: the catalog changed since the page was shown; look at it again before you install")
 	// ErrExpired is an install or update from a catalog past its expiry.
 	ErrExpired = errors.New("addons: the catalog this device has is out of date, so nothing is installed from it until a fresh one is fetched")
+	// ErrCannotInstall is an update whose offer already has a device problem (such as memory or board
+	// capabilities) keeping it from installing here.
+	ErrCannotInstall = errors.New("addons: cannot install")
+	// ErrRolledBack is an update that stopped during its trial, so the version it replaced was put back.
+	ErrRolledBack = errors.New("addons: update rolled back")
 )
 
 // record is installed.json.
@@ -104,6 +113,9 @@ type record struct {
 	DiskMB int `json:"disk_mb,omitempty"`
 	// RolledBack is the version an update to it went back from, until the next update.
 	RolledBack string `json:"rolled_back,omitempty"`
+	// Requires is the installed version's catalog requires (device1 and the rest): what it was listed
+	// as using, which the add-on API holds some events to.
+	Requires []string `json:"requires,omitempty"`
 }
 
 // addon is one installed add-on as the supervisor holds it.
@@ -116,9 +128,15 @@ type addon struct {
 
 	writes writeMeter // how much it writes to storage (writes.go)
 
+	tmpMounted int // MB of scratch tmpfs currently mounted for it
+
 	cancel context.CancelFunc
 	done   chan struct{} // closed when its supervising loop has ended
 	exits  chan struct{} // a token each time it exits, for an update's trial
+
+	// stopWhy is why it is being stopped, for its shutdown event (addonapi.Shutdown*); empty is the
+	// daemon going down.
+	stopWhy string
 }
 
 // API is the add-on API's server as the supervisor uses it. Open makes an add-on's socket before its
@@ -130,14 +148,23 @@ type API interface {
 	Removed(id string)
 }
 
+// Stopper is an API that tells an add-on it is about to be stopped (stage 4's shutdown event), why
+// and in how long; it is whether a connection of the add-on's was there to be told.
+type Stopper interface {
+	Stopping(id, why string, in time.Duration) bool
+}
+
 // APIGrant is an add-on as the API serves it: who it runs as, its manifest, and what the owner agreed
 // to, of which it is granted the capabilities that are in both.
 type APIGrant struct {
 	ID     string
+	Name   string
 	UID    uint32
 	Man    catalog.Manifest
 	Agreed catalog.Asks
 	BinDir string
+	// Requires is its catalog version's requires (record.Requires).
+	Requires []string
 }
 
 // Capabilities is what the add-on is granted: what its manifest uses and the owner agreed to. The two
@@ -146,11 +173,22 @@ type APIGrant struct {
 func (g APIGrant) Capabilities() []string {
 	var out []string
 	for _, c := range g.Man.Capabilities {
+		if c == addonapi.CapScreenHold && layout.Skylight() {
+			continue
+		}
 		if slices.Contains(g.Agreed.Capabilities, c) {
 			out = append(out, c)
 		}
 	}
 	return out
+}
+
+// capProblem reports why caps cannot be granted on this device, or "" when every capability is supported.
+func (m *Manager) capProblem(caps []string) string {
+	if (layout.Skylight() || m.device().Board == "skylight") && slices.Contains(caps, addonapi.CapScreenHold) {
+		return "holds the screen, and the Skylight Calendar 15 has no volume buttons to release it"
+	}
+	return ""
 }
 
 // SetAPI gives the supervisor the add-on API's server.
@@ -168,7 +206,8 @@ func (m *Manager) APIGrantOf(id string) (APIGrant, bool) {
 	if !ok || a.man.API == 0 {
 		return APIGrant{}, false
 	}
-	return APIGrant{ID: id, UID: a.rec.UID, Man: a.man, Agreed: a.rec.Agreed, BinDir: filepath.Join(m.dir(id), "bin")}, true
+	return APIGrant{ID: id, Name: a.rec.Name, UID: a.rec.UID, Man: a.man, Agreed: a.rec.Agreed, Requires: a.rec.Requires,
+		BinDir: filepath.Join(m.dir(id), "bin")}, true
 }
 
 // APIGrants is every installed add-on's that speaks the API, by id.
@@ -413,6 +452,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	m.fw.reset()
 	if canDrop() {
 		killStrays()
+		unmountStaleTmps(RunDir)
 	}
 	m.mu.Lock()
 	m.ctx = ctx
@@ -461,9 +501,15 @@ var (
 )
 
 // storageMB is how much an add-on that says it uses diskMB may keep in its state folder before it is
-// stopped: a few times what it said, so one that grows a little is left alone, and one that fills the
-// storage the device's own settings and updates need is not.
-func storageMB(diskMB int) int64 { return int64(max(diskMB*4, 64)) }
+// stopped: a few times what it said for a small add-on, and at most storageSlackMB above what a large
+// one said, so one that grows a little is left alone and a large runtime cannot multiply across the
+// partition.
+const storageSlackMB = 256
+
+func storageMB(diskMB int) int64 {
+	d := int64(diskMB)
+	return max(min(d*4, d+storageSlackMB), 64)
+}
 
 // checkStorage stops an add-on whose state folder holds more than it may.
 func (m *Manager) checkStorage() {
@@ -490,7 +536,7 @@ func (m *Manager) checkStorage() {
 		why := fmt.Sprintf("it keeps %d MB, and its listing says it uses about %d MB, so it was stopped at %d MB; "+
 			"Start runs it again, and Remove can delete what it keeps", used, rec.DiskMB, limit)
 		slog.Warn("addons: an add-on was stopped for the storage it uses", "id", rec.ID, "mb", used, "limit", limit)
-		m.stop(a)
+		m.stopFor(a, addonapi.ShutdownStop)
 		m.set(a, StateTooBig, why)
 	}
 }
@@ -536,8 +582,42 @@ func (m *Manager) startLocked(a *addon) {
 		a.exits = make(chan struct{}, 8)
 	}
 	a.state, a.problem, a.firewall = StateStarting, "", ""
+	a.stopWhy = "" // a stop that found no program to tell (backoff) must not name the next one
 	go m.keep(ctx, a, a.done)
 }
+
+// stopFor is stop, with why for the add-on's shutdown event.
+func (m *Manager) stopFor(a *addon, why string) {
+	m.mu.Lock()
+	if a.cancel != nil {
+		a.stopWhy = why
+	}
+	m.mu.Unlock()
+	m.stop(a)
+}
+
+// tellStopping tells the add-on, through the API, that it is about to be stopped and why: the daemon
+// going down unless something else stopped it. It then has stopGrace from the SIGTERM that follows.
+func (m *Manager) tellStopping(a *addon, api API) {
+	m.mu.Lock()
+	why, id := a.stopWhy, a.rec.ID
+	a.stopWhy = ""
+	m.mu.Unlock()
+	if why == "" {
+		why = addonapi.ShutdownRestart
+	}
+	st, ok := api.(Stopper)
+	if !ok {
+		return
+	}
+	if st.Stopping(id, why, stopGrace) {
+		// A moment for the event to go out ahead of the signal.
+		time.Sleep(stopNotice)
+	}
+}
+
+// stopNotice is how long an add-on told it is being stopped has before its SIGTERM; a variable for tests.
+var stopNotice = 100 * time.Millisecond
 
 // stop ends an add-on's supervising loop and waits for its program, and everything its user runs, to
 // be gone.
@@ -623,8 +703,17 @@ func (m *Manager) keep(ctx context.Context, a *addon, done chan struct{}) {
 		Cred: c,
 		Out:  lf,
 	}
+	grant := APIGrant{ID: rec.ID, Name: rec.Name, UID: rec.UID, Man: man, Agreed: rec.Agreed, Requires: rec.Requires,
+		BinDir: filepath.Join(dir, "bin")}
 	if c != nil {
-		sp.NProc, sp.AddressMB = nprocLimit, addressMB(man.MemoryMB, rec.Arch)
+		if slices.Contains(grant.Capabilities(), addonapi.CapPanel) {
+			// A browser and its compositor run dozens of threads across several processes, and 64-bit
+			// Chromium reserves tens of gigabytes of untouched PROT_NONE cages that ulimit -v counts;
+			// fits and oom_score_adj still hold it to physical memory.
+			sp.NProc, sp.AddressMB = nprocPanelLimit, 0
+		} else {
+			sp.NProc, sp.AddressMB = nprocLimit, addressMB(man.MemoryMB, rec.Arch)
+		}
 	}
 	// Its socket is made once, before the first start, and stays through its restarts: an add-on that
 	// crashes finds it where it was. It goes when the add-on stops. An add-on running as root is never
@@ -636,8 +725,7 @@ func (m *Manager) keep(ctx context.Context, a *addon, done chan struct{}) {
 	if man.API > 0 && api != nil {
 		if c == nil {
 			lf.Note("the add-on API is not served to an add-on running as root")
-		} else if path, err := api.Open(APIGrant{ID: rec.ID, UID: rec.UID, Man: man, Agreed: rec.Agreed,
-			BinDir: filepath.Join(dir, "bin")}); err != nil {
+		} else if path, err := api.Open(grant); err != nil {
 			lf.Note("the add-on API could not be served: " + err.Error())
 			slog.Warn("addons: the add-on API could not be served", "id", rec.ID, "err", err)
 		} else {
@@ -646,16 +734,36 @@ func (m *Manager) keep(ctx context.Context, a *addon, done chan struct{}) {
 		}
 	}
 
+	if man.TmpMB > 0 && c != nil {
+		sp.Env = append(sp.Env, addonapi.EnvTmp+"="+filepath.Join(RunDir, rec.ID, "tmp"))
+	}
+
 	wait, quick := restartFirst, 0
 	for {
 		// A device short of memory now may not be in a minute: this is a failure to start like any
 		// other, tried again after the backoff and given up on with the rest.
-		if ok, why := fits(man.MemoryMB); !ok {
+		if ok, why := fits(man.MemoryMB + man.TmpMB); !ok {
 			lf.Note("not started: " + why)
 			m.set(a, StateNoMemory, why)
 			exited(a)
 			quick++
+		} else if ok, why := m.reserveTmp(a, man.TmpMB, c != nil); !ok {
+			lf.Note("not started: " + why)
+			m.set(a, StateNoMemory, why)
+			exited(a)
+			quick++
+		} else if _, err := mountTmp(RunDir, rec.ID, man.TmpMB, c); err != nil {
+			m.releaseTmp(a)
+			lf.Note("could not start: " + err.Error())
+			slog.Warn("addons: mounting scratch tmpfs", "id", rec.ID, "err", err)
+			m.set(a, StateFailed, err.Error())
+			exited(a)
+			quick++
 		} else if p, err := spawn(sp); err != nil {
+			if man.TmpMB > 0 && c != nil {
+				unmountTmp(RunDir, rec.ID)
+				m.releaseTmp(a)
+			}
 			lf.Note("could not start: " + err.Error())
 			slog.Warn("addons: an add-on could not start", "id", rec.ID, "err", err)
 			m.set(a, StateFailed, err.Error())
@@ -685,11 +793,16 @@ func (m *Manager) keep(ctx context.Context, a *addon, done chan struct{}) {
 			go func() { gone <- p.Wait() }()
 			select {
 			case <-ctx.Done():
+				m.tellStopping(a, api)
 				p.Stop()
 				<-gone
 				m.wroteLast(a, p)
 				m.fw.closeFor(rec.ID)
 				cleanUp(c, rec.ID)
+				if man.TmpMB > 0 && c != nil {
+					unmountTmp(RunDir, rec.ID)
+					m.releaseTmp(a)
+				}
 				lf.Note("stopped")
 				m.set(a, StateStopped, "")
 				return
@@ -698,6 +811,10 @@ func (m *Manager) keep(ctx context.Context, a *addon, done chan struct{}) {
 			m.wroteLast(a, p)
 			m.fw.closeFor(rec.ID)
 			cleanUp(c, rec.ID)
+			if man.TmpMB > 0 && c != nil {
+				unmountTmp(RunDir, rec.ID)
+				m.releaseTmp(a)
+			}
 			ran := m.clock.Now().Sub(start)
 			why := "exited"
 			if err != nil {
@@ -741,6 +858,33 @@ func (m *Manager) keep(ctx context.Context, a *addon, done chan struct{}) {
 			wait = min(wait*2, restartMost)
 		}
 	}
+}
+
+// reserveTmp reserves mb of simultaneous scratch tmpfs budget for a when unprivileged.
+func (m *Manager) reserveTmp(a *addon, mb int, unpriv bool) (bool, string) {
+	if mb <= 0 || !unpriv {
+		return true, ""
+	}
+	capMB := tmpCapMB()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	used := 0
+	for _, other := range m.addons {
+		if other != a {
+			used += other.tmpMounted
+		}
+	}
+	if used+mb > capMB {
+		return false, fmt.Sprintf("needs %d MB of scratch memory, and running add-ons already hold %d of %d MB", mb, used, capMB)
+	}
+	a.tmpMounted = mb
+	return true, ""
+}
+
+func (m *Manager) releaseTmp(a *addon) {
+	m.mu.Lock()
+	a.tmpMounted = 0
+	m.mu.Unlock()
 }
 
 // wroteLast counts the last of what an add-on's program wrote, once it has exited.
@@ -792,7 +936,7 @@ func (m *Manager) enable(id string, on bool) error {
 		m.startLocked(a)
 		m.mu.Unlock()
 	} else {
-		m.stop(a)
+		m.stopFor(a, addonapi.ShutdownStop)
 	}
 	m.changed(false)
 	return nil
@@ -924,9 +1068,16 @@ func (m *Manager) clash(id string, ports []catalog.Port) error {
 	return nil
 }
 
-// room checks the disk for a version, with what the build for arch downloads on top: its binary and
-// its extra files.
-func (m *Manager) room(v catalog.Version, arch string) error {
+// storageReserveMB is the room left free on the storage partition when an add-on is installed or
+// updated, so a firmware rootfs download (up to ~120 MB on an arm64 Show) and the device's own
+// settings and logs always have space.
+const storageReserveMB = 160
+
+// room checks the disk for a version, with what the build for arch downloads on top (its binary and
+// its extra files) and storageReserveMB kept free for TECHO5 updates. Storage the add-on's state
+// folder already occupies on disk (during an update, or a reinstall over kept state) is not counted a
+// second time against free space.
+func (m *Manager) room(id string, v catalog.Version, arch string) error {
 	free, err := freeMB(m.root)
 	if err != nil {
 		return nil // not knowing is not a reason to refuse
@@ -935,8 +1086,14 @@ func (m *Manager) room(v catalog.Version, arch string) error {
 	if !ok {
 		return errors.New("addons: its listing gives sizes that do not add up to an amount of storage")
 	}
+	if id != "" {
+		already := min(max(duMB(filepath.Join(m.dir(id), "state")), 0), int64(v.DiskMB))
+		need -= already
+	}
+	need += storageReserveMB
 	if free < need {
-		return fmt.Errorf("addons: it needs about %d MB of room on the device's storage, and %d MB is free", need, free)
+		return fmt.Errorf("addons: it needs about %d MB of room on the device's storage (%d MB of which TECHO5 keeps free for updates), and %d MB is free",
+			need, storageReserveMB, free)
 	}
 	return nil
 }
@@ -1105,7 +1262,13 @@ func (m *Manager) Install(ctx context.Context, id, version, shown string, agreed
 	if shown != catalog.Shown(entry, v) {
 		return ErrChanged
 	}
-	if ok, why := fits(v.MemoryMB); !ok {
+	if ok, why := fits(v.MemoryMB + v.TmpMB); !ok {
+		return errors.New("addons: it " + why)
+	}
+	if v.TmpMB > tmpCapMB() {
+		return fmt.Errorf("addons: it needs %d MB of scratch memory, and this device allows at most %d MB", v.TmpMB, tmpCapMB())
+	}
+	if why := m.capProblem(v.Capabilities); why != "" {
 		return errors.New("addons: it " + why)
 	}
 	if err := m.clash(id, v.Ports); err != nil {
@@ -1114,7 +1277,7 @@ func (m *Manager) Install(ctx context.Context, id, version, shown string, agreed
 	if err := os.MkdirAll(m.root, 0o755); err != nil {
 		return err
 	}
-	if err := m.room(v, m.device().Arch); err != nil {
+	if err := m.room(id, v, m.device().Arch); err != nil {
 		return err
 	}
 
@@ -1134,7 +1297,8 @@ func (m *Manager) Install(ctx context.Context, id, version, shown string, agreed
 	}
 	now := m.clock.Now()
 	rec := record{ID: id, Version: v.Version, Name: entry.Name, Author: entry.Author, Arch: m.device().Arch, UID: uid,
-		Enabled: true, Agreed: v.Asks(m.device().Arch), AgreedAt: now, InstalledAt: now, DiskMB: v.DiskMB}
+		Enabled: true, Agreed: v.Asks(m.device().Arch), AgreedAt: now, InstalledAt: now, DiskMB: v.DiskMB,
+		Requires: slices.Clone(v.Requires)}
 
 	// Into place: the add-on's folder may already be there, holding the state a removal kept.
 	m.phase("installing")
@@ -1192,7 +1356,20 @@ func (m *Manager) offer(rec record) (catalog.Addon, catalog.Version, *Offer) {
 		return entry, v, nil
 	}
 	o := &Offer{Version: v.Version, More: v.Asks(m.device().Arch).More(rec.Agreed), Shown: catalog.Shown(entry, v)}
-	if ok, why := fits(v.MemoryMB); !ok {
+	m.mu.Lock()
+	heldMB := 0
+	if cur := m.addons[rec.ID]; cur != nil {
+		heldMB = cur.tmpMounted
+		if cur.cancel != nil {
+			heldMB += cur.man.MemoryMB
+		}
+	}
+	m.mu.Unlock()
+	if ok, why := fits(max((v.MemoryMB+v.TmpMB)-heldMB, 0)); !ok {
+		o.Problem = "it " + why
+	} else if v.TmpMB > tmpCapMB() {
+		o.Problem = fmt.Sprintf("it needs %d MB of scratch memory, and this device allows at most %d MB", v.TmpMB, tmpCapMB())
+	} else if why := m.capProblem(v.Capabilities); why != "" {
 		o.Problem = "it " + why
 	}
 	return entry, v, o
@@ -1232,7 +1409,7 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 		return fmt.Errorf("addons: there is no newer %s to install", rec.Name)
 	}
 	if o.Problem != "" {
-		return errors.New("addons: " + o.Problem)
+		return fmt.Errorf("%w: %s", ErrCannotInstall, o.Problem)
 	}
 	if !fromHA && shown != o.Shown {
 		return ErrChanged
@@ -1254,17 +1431,26 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 	if err := m.clash(id, v.Ports); err != nil {
 		return err
 	}
-	if err := m.room(v, m.device().Arch); err != nil {
+	if err := m.room(id, v, m.device().Arch); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	rec = a.rec // as it is now, under the job: nothing else changes it from here
-	names := objectIDsOf(id, a.man)
+	listed := listedOf(a.rec, a.man)
 	m.mu.Unlock()
-	// However it ends, Home Assistant is given the add-on's entities as they are then, when they are not
-	// the ones it was given: an update that adds a command or an entity brings it, and one put back
-	// takes it away again.
-	defer m.relistIf(a, names)
+	// Home Assistant is given the add-on's entities as soon as the new version switches in, so its
+	// commands, entities and Home Assistant reads are there during its trial rather than a minute later,
+	// and again at the end if the trial puts the version before it back.
+	relist := func() {
+		m.mu.Lock()
+		now := listedOf(a.rec, a.man)
+		m.mu.Unlock()
+		if !slices.Equal(listed, now) {
+			listed = now
+			m.changed(true)
+		}
+	}
+	defer relist()
 
 	dir := m.dir(id)
 	stage, old := filepath.Join(dir, ".new"), filepath.Join(dir, ".old")
@@ -1282,7 +1468,7 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 	// The switch: the old version stopped and moved aside whole, the new one moved in, and started.
 	m.phase("switching")
 	wasOn := rec.Enabled
-	m.stop(a)
+	m.stopFor(a, addonapi.ShutdownUpdate)
 	if err := os.MkdirAll(old, 0o755); err != nil {
 		m.restart(a, wasOn)
 		return err
@@ -1308,6 +1494,7 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 	next := rec
 	// It stays as on or off as it was: an update installed while it was stopped is not a Start.
 	next.Version, next.Enabled, next.RolledBack, next.DiskMB = v.Version, wasOn, "", v.DiskMB
+	next.Requires = slices.Clone(v.Requires)
 	if len(o.More) > 0 {
 		next.Agreed, next.AgreedAt = merged(rec.Agreed, v.Asks(m.device().Arch)), m.clock.Now()
 	}
@@ -1319,6 +1506,7 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 		m.mu.Lock()
 		a.rec, a.man = next, man
 		m.mu.Unlock()
+		relist()
 		if err := m.writeRecord(dir, next); err != nil {
 			return err
 		}
@@ -1335,13 +1523,14 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 	m.startLocked(a)
 	exits := a.exits
 	m.mu.Unlock()
+	relist()
 	m.phase("trying")
 
 	select {
 	case <-exits:
 		// It did not stay up: back to the version it replaced.
 		slog.Warn("addons: an update did not stay up; going back", "id", id, "tried", v.Version, "back_to", rec.Version)
-		m.stop(a)
+		m.stopFor(a, addonapi.ShutdownUpdate)
 		putBack(dir, old)
 		back, rerr := m.read(id)
 		rec.RolledBack = v.Version
@@ -1353,7 +1542,7 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 		m.mu.Unlock()
 		_ = m.writeRecord(dir, rec)
 		m.restart(a, wasOn)
-		return fmt.Errorf("addons: %s %s did not stay up for %v, so %s is back", rec.Name, v.Version, trialFor, rec.Version)
+		return fmt.Errorf("%w: %s %s did not stay up for %v, so %s is back", ErrRolledBack, rec.Name, v.Version, trialFor, rec.Version)
 	case <-m.clock.After(trialFor):
 	case <-ctx.Done():
 		// The daemon is stopping before the trial was over: the record still names the version in
@@ -1371,17 +1560,6 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 	_ = os.RemoveAll(old)
 	slog.Info("addons: updated", "id", id, "from", rec.Version, "to", v.Version)
 	return nil
-}
-
-// relistIf asks Home Assistant to read the entities again when the add-on's names there are not
-// before's any more.
-func (m *Manager) relistIf(a *addon, before []string) {
-	m.mu.Lock()
-	now := objectIDsOf(a.rec.ID, a.man)
-	m.mu.Unlock()
-	if !slices.Equal(before, now) {
-		m.changed(true)
-	}
 }
 
 // putBack moves the version in old back over whatever is in dir, name by name, deleting a name in dir
@@ -1424,7 +1602,7 @@ func merged(a, b catalog.Asks) catalog.Asks {
 	}
 	out := catalog.Asks{Ports: slices.Clone(a.Ports), Root: a.Root || b.Root, Files: slices.Clone(b.Files),
 		Capabilities: union(a.Capabilities, b.Capabilities), Commands: union(a.Commands, b.Commands),
-		Entities: union(a.Entities, b.Entities)}
+		Entities: union(a.Entities, b.Entities), HARead: union(a.HARead, b.HARead), HACall: union(a.HACall, b.HACall)}
 	for _, p := range b.Ports {
 		covered := false
 		for _, q := range out.Ports {
@@ -1458,7 +1636,8 @@ func (m *Manager) Remove(id string, keepState bool) (err error) {
 		return err
 	}
 	defer func() { end(err) }()
-	m.stop(a)
+	m.stopFor(a, addonapi.ShutdownRemove)
+	unmountTmp(RunDir, id)
 	m.fw.closeFor(id)
 	m.mu.Lock()
 	rec, man := a.rec, a.man
@@ -1507,6 +1686,7 @@ type Status struct {
 	Repo                      string
 	Withdrawn                 string // why the catalog no longer lists it, or this version
 	Icon                      string // its mark on the screen, as the catalog's entry for this version gives it ("" for its initials)
+	NoDrawer                  bool   // its addon.json says "drawer": false: no tile under the drawer's Add-ons tab
 	Update                    *Offer
 	RolledBack                string
 	Log                       string // its log file
@@ -1536,7 +1716,7 @@ func (m *Manager) Installed() []Status {
 		m.mu.Lock()
 		s := Status{ID: a.rec.ID, Name: a.rec.Name, Author: a.rec.Author, Version: a.rec.Version, Enabled: a.rec.Enabled,
 			State: a.state, Problem: a.problem, Firewall: a.firewall, AsRoot: RunsAsRoot(a.man.Root),
-			Ports: a.man.Ports, Page: a.man.Page, RolledBack: a.rec.RolledBack,
+			Ports: a.man.Ports, Page: a.man.Page, RolledBack: a.rec.RolledBack, NoDrawer: catalog.Hidden(a.man.Drawer),
 			Log: filepath.Join(m.dir(a.rec.ID), "log")}
 		s.WritesPerDay, s.WritesKnown = a.writes.perDay()
 		s.WritesMuch = s.WritesKnown && s.WritesPerDay > writesWarnMB<<20
@@ -1617,7 +1797,11 @@ func (m *Manager) Available() []Listing {
 		l := Listing{Addon: a, Installed: installed[a.ID]}
 		if v, ok := a.Newest(d); ok {
 			l.Version, l.Runs = v, true
-			if ok, why := fits(v.MemoryMB); !ok {
+			if ok, why := fits(v.MemoryMB + v.TmpMB); !ok {
+				l.Runs, l.Why = false, why
+			} else if v.TmpMB > tmpCapMB() {
+				l.Runs, l.Why = false, fmt.Sprintf("needs %d MB of scratch memory, and this device allows at most %d MB", v.TmpMB, tmpCapMB())
+			} else if why := m.capProblem(v.Capabilities); why != "" {
 				l.Runs, l.Why = false, why
 			}
 		} else if v, ok := a.Latest(); ok {

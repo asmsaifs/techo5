@@ -83,7 +83,15 @@ func TestRoundScenesDraw(t *testing.T) {
 		week = append(week, hass.Day{When: at.AddDate(0, 0, i), Condition: c, High: float64(78 - 3*i), Low: float64(55 - 2*i), Rain: 10 * i})
 	}
 	scenes := map[string]roundScene{
-		"lost-home-spot":       {now: at, phase: "idle", weather: sky, linkDown: linkNoHome},
+		"lost-home-spot":                {now: at, phase: "idle", weather: sky, linkDown: linkNoHome},
+		"portal-sign-in-spot":           {now: at, phase: "idle", weather: sky, linkDown: linkPortal},
+		"portal-notice-spot":            {now: at, phase: "idle", linkDown: linkPortal, portal: &portalView{page: portalNotice, episode: 1, capable: true, mac: "02:00:00:00:ab:12"}},
+		"portal-notice-no-hotspot-spot": {now: at, phase: "idle", linkDown: linkPortal, portal: &portalView{page: portalNotice, episode: 1, mac: "02:00:00:00:ab:12"}},
+		"portal-starting-spot":          {now: at, phase: "idle", linkDown: linkPortal, portal: &portalView{page: portalStarting, episode: 1, capable: true}},
+		"portal-hotspot-spot": {now: at, phase: "idle", linkDown: linkPortal, portal: &portalView{page: portalRunning, episode: 1, capable: true, name: "TECHO5-AB12",
+			password: "k7mq3vtx9cwe", code: "WIFI:T:WPA;S:TECHO5-AB12;P:k7mq3vtx9cwe;;", left: 9*time.Minute + 41*time.Second, phones: 1}},
+		"portal-online-spot":   {now: at, phase: "idle", portal: &portalView{page: portalOnline, episode: 1, capable: true}},
+		"portal-failed-spot":   {now: at, phase: "idle", linkDown: linkPortal, portal: &portalView{page: portalFailed, episode: 1, mac: "02:00:00:00:ab:12"}},
 		"lost-wifi-muted-spot": {now: at, phase: "idle", weather: sky, muted: true, linkDown: linkNoWifi},
 		"lost-home-night-spot": {now: at, phase: "idle", redClock: true, linkDown: linkNoHome},
 		"failed-spot":          {now: at, phase: "lingering", heard: "Turn off the porch light", failed: voice.FailedNoHome},
@@ -136,9 +144,21 @@ func TestRoundScenesDraw(t *testing.T) {
 		"menu":          {now: at, phase: "idle", volume: 12, menuOpen: true, menuMode: modeMain, menuSel: 0, menuRot: restFor(0, len(mainItems))},
 		"menu-timers":   {now: at, phase: "idle", menuOpen: true, menuMode: modeMain, menuSel: 6, menuRot: restFor(6, len(mainItems)) + 0.3, timers: []timer.Countdown{{Left: 272 * time.Second, Total: 600 * time.Second, Active: true}}},
 		"jog-volume":    {now: at, phase: "idle", menuOpen: true, menuMode: modeVolume, volume: 14, maxVolume: 30},
-		"setup-ask":     {now: at, phase: "idle", setupAsking: true},
+		// Now Playing's volume ring, from the speaker beside the picture (#825): another room's player
+		// followed, named, its level a percentage; and this device's own, in its steps.
+		"nowplaying-volume": {now: at, phase: "idle", menuOpen: true, menuMode: modeMusicVolume, volume: 43, maxVolume: 100,
+			volTarget: volumeTarget{followed: true, name: "Kitchen", level: 0.43}},
+		"nowplaying-volume-device": {now: at, phase: "idle", menuOpen: true, menuMode: modeMusicVolume, volume: 14, maxVolume: 30,
+			volTarget: volumeTarget{level: 14.0 / 30}},
+		"setup-ask": {now: at, phase: "idle", setupAsking: true},
 		"house-word-ask": {now: at, phase: "idle", setupAsking: true,
-			join: houseword.Ask{ID: "1", From: "Kitchen", Code: "042 917"}},
+			join: houseword.Ask{ID: "1", From: "Kitchen", Address: "192.0.2.7", Code: "042 917"}},
+		// An offer whose sender is not where the device of that name is on the network.
+		"house-word-elsewhere": {now: at, phase: "idle", setupAsking: true,
+			join: houseword.Ask{ID: "1", From: "Kitchen", Address: "192.0.2.99", Code: "042 917", Elsewhere: true}},
+		// An offer whose name two devices on the network answer to.
+		"house-word-doubled": {now: at, phase: "idle", setupAsking: true,
+			join: houseword.Ask{ID: "1", From: "Kitchen", Address: "192.0.2.7", Code: "042 917", Elsewhere: true, Doubled: true}},
 		"record-word-take": {now: at, phase: "idle", setupAsking: true,
 			takes: takes.Card{ID: 2, Phase: takes.Recording, Run: true, Take: 7, Of: 20, Gap: 3 * time.Second, Listening: true}},
 		"record-word-again": {now: at, phase: "idle", setupAsking: true,

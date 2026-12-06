@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addons"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/buttons"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 )
 
@@ -22,6 +23,8 @@ func (d *display) note(s string)         { d.mu.Lock(); d.calls = append(d.calls
 func (d *display) PageChanged(id string) { d.note("page " + id) }
 func (d *display) CardChanged(id string) { d.note("card " + id) }
 func (d *display) Open(id string)        { d.note("open " + id) }
+func (d *display) Hold(id string)        { d.note("hold " + id) }
+func (d *display) Release(id string)     { d.note("release " + id) }
 func (d *display) Close(id string)       { d.note("close " + id) }
 func (d *display) Dropped(id string)     { d.note("dropped " + id) }
 func (d *display) has(s string) bool {
@@ -39,8 +42,8 @@ func screenHost(t *testing.T) (*hostRig, *display, *addonapi.Client) {
 	t.Helper()
 	skipWithoutAddons(t)
 	r := newHostRig(t)
-	r.g.Man.Capabilities = append(r.g.Man.Capabilities, addonapi.CapScreen)
-	r.g.Agreed.Capabilities = append(r.g.Agreed.Capabilities, addonapi.CapScreen)
+	r.g.Man.Capabilities = append(r.g.Man.Capabilities, addonapi.CapScreen, addonapi.CapScreenHold)
+	r.g.Agreed.Capabilities = append(r.g.Agreed.Capabilities, addonapi.CapScreen, addonapi.CapScreenHold)
 	d := &display{}
 	r.h.SetScreen(d)
 	path, err := r.h.Open(r.g)
@@ -87,6 +90,13 @@ func TestAddonScreen(t *testing.T) {
 	if tiles := r.h.ScreenTiles(); len(tiles) != 1 || tiles[0].Icon != "mdi:chef-hat" {
 		t.Errorf("tiles with an icon %+v", tiles)
 	}
+	// "drawer": false is the supervisor's word from addon.json; screen.full is in the grant (not given
+	// here, so the page has its name bar).
+	r.h.noDrawer = func() map[string]bool { return map[string]bool{"meals": true} }
+	if tiles := r.h.ScreenTiles(); len(tiles) != 1 || !tiles[0].NoDrawer || tiles[0].Full {
+		t.Errorf("tiles out of the drawer %+v", tiles)
+	}
+	r.h.noDrawer = func() map[string]bool { return nil }
 	// The catalog's name is drawn with nothing in it that hides or reorders words.
 	names := r.h.names
 	r.h.names = func() map[string]string { return map[string]string{"meals": "Me\u202eals\u200b"} }
@@ -130,4 +140,98 @@ func TestAddonScreenGoesOnRemoval(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// Holding Volume Up and Volume Down together for 5 seconds ends an add-on's hold on the screen and puts
+// its page away, whereas holding a single volume key or releasing before 5 seconds leaves the hold up.
+func TestBothVolumeButtonsEndAScreenHold(t *testing.T) {
+	r, d, c := screenHost(t)
+	if !hasScreen() {
+		t.Skip("no screen on a " + addons.Family())
+	}
+	if err := c.SetScene(sctx(t), addonapi.OnPage, addonapi.Text("Locked")); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		ev := <-c.Events()
+		var cmd addonapi.CommandEvent
+		_ = ev.Decode(&cmd)
+		_ = c.ReplyCommand(context.Background(), cmd.Call, true, "")
+	}()
+	if _, err := r.h.Command("meals", "next", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.HoldScreen(sctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if r.h.Holding() != "meals" || !d.has("hold meals") {
+		t.Fatalf("holding=%q calls=%v", r.h.Holding(), d.calls)
+	}
+
+	origPressed, origNow, origChime := volumePressed, buttonNow, buttonChime
+	t.Cleanup(func() { volumePressed, buttonNow, buttonChime = origPressed, origNow, origChime })
+	down := map[buttons.Name]time.Time{}
+	now := time.Now()
+	chimed := 0
+	volumePressed = func(n buttons.Name) (bool, time.Time) { at, ok := down[n]; return ok, at }
+	buttonNow = func() time.Time { return now }
+	buttonChime = func() { chimed++ }
+
+	// Single volume key held for 10 seconds: does not end the hold.
+	down[buttons.VolumeUp] = now.Add(-10 * time.Second)
+	r.h.buttonEvent(buttons.Event{Name: buttons.VolumeUp, Kind: buttons.Repeat})
+	if r.h.Holding() != "meals" {
+		t.Fatal("single volume button ended the hold")
+	}
+
+	// Second volume key down for 4.9 seconds: not yet.
+	down[buttons.VolumeDown] = now.Add(-4900 * time.Millisecond)
+	r.h.buttonEvent(buttons.Event{Name: buttons.VolumeDown, Kind: buttons.Repeat})
+	if r.h.Holding() != "meals" {
+		t.Fatal("ended before 5 seconds")
+	}
+
+	// At 5 seconds: ends the hold, closes the page, chimes once.
+	down[buttons.VolumeDown] = now.Add(-5 * time.Second)
+	r.h.buttonEvent(buttons.Event{Name: buttons.VolumeDown, Kind: buttons.Repeat})
+	if r.h.Holding() != "" || !d.has("close meals") || chimed != 1 {
+		t.Fatalf("after 5s: holding=%q calls=%v chimed=%d", r.h.Holding(), d.calls, chimed)
+	}
+}
+
+// The Skylight Calendar 15 has no volume buttons in TECHO5's device tree, so screen.hold is stripped from
+// the grant and refused even if an add-on's manifest and record list it.
+func TestSkylightRefusesScreenHold(t *testing.T) {
+	skipWithoutAddons(t)
+	if !hasScreen() {
+		t.Skip("no screen on a " + addons.Family())
+	}
+	was := isSkylight
+	isSkylight = func() bool { return true }
+	t.Cleanup(func() { isSkylight = was })
+
+	r, _, c := screenHost(t)
+	for _, cap := range c.Welcome().Capabilities {
+		if cap == addonapi.CapScreenHold {
+			t.Fatalf("Skylight welcome granted %s: %v", addonapi.CapScreenHold, c.Welcome().Capabilities)
+		}
+	}
+	if err := c.SetScene(sctx(t), addonapi.OnPage, addonapi.Text("Page")); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		ev := <-c.Events()
+		var cmd addonapi.CommandEvent
+		_ = ev.Decode(&cmd)
+		_ = c.ReplyCommand(context.Background(), cmd.Call, true, "")
+	}()
+	if _, err := r.h.Command("meals", "next", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.HoldScreen(sctx(t)); addonapi.CodeOf(err) != addonapi.CodeDenied {
+		t.Fatalf("HoldScreen on Skylight: %v, want denied", err)
+	}
+	if r.h.Holding() != "" {
+		t.Fatalf("Holding() = %q on Skylight", r.h.Holding())
+	}
 }

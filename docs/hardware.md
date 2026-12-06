@@ -187,11 +187,12 @@ control never touched the stream and why the ring geometry is what it is.
 
 The bit-identical ch 1 was the **driver**: with the device-tree property
 `amzn,mic-downmix` present, `amzn-mt-spi-pcm.c` replaces ch 0 and ch 1 of
-every frame with their average (`(s0 + s1) / 2`). The LineageOS device trees
-(all eleven appended to the kernel) carry it, so Amazon's own build shipped
-the Show 5 downmixed too. Deleting the property with
+every frame with their average (`(s0 + s1) / 2`). Stock Fire OS (`boot.img` on
+both 1st and 2nd gen Show 5) does not set `amzn,mic-downmix`, so Amazon's own
+front end received the two microphones separately; only the LineageOS 18.1
+device trees (all eleven appended to its kernel) added it. Deleting the property with
 `tools/linux/patch-dtb.py` — no kernel rebuild — makes the driver probe with
-`mic_downmix=0` and the stream carries the two microphones separately
+`mic_downmix=0` and the stream carries the two microphones separately, matching stock Fire OS
 (verified: correlation 0.95, difference −66 dBFS RMS, no longer identical).
 The bench unit boots `techo5-linux-boot-nodownmix.img` since 2026-09-15.
 - Host-side analysis: `go run ./tools/wavstats file.wav`.
@@ -302,8 +303,9 @@ Crown has the same fault: a 10 kHz tone played reaches its loopback at 6 kHz and
 3 kHz, while the microphones hear neither, so crown takes the software reference too. With the
 built-in canceller that made no difference to the wake word over music that could be measured, but
 with Amazon's factory ASP as the External ASP the wake word scores over music rose from 0.60-1.00 to
-0.88-1.00. Cronos reads its loopback through what looks like the same FPGA and may have the same
-fault; it has not been measured, so it keeps the card's loopback.
+0.88-1.00. Cronos has it too: a 10 kHz tone played reaches its loopback at 6 kHz and a 13 kHz one at
+3 kHz, at the level they were played (measured on a unit 2026-11-29, #806), so it takes the software
+reference as well.
 
 ### Android's audio stack cannot share the devices
 
@@ -479,6 +481,28 @@ whose kaeru is amonet-cronos v2.0.1's (checked by hash), then reads expdb back (
 kaeru, and runs the same file there; its `lk` must stay stock too (patched, it relocked the unit). A cold
 boot is the real test: `fastboot continue` resumes the kaeru already in RAM and proves nothing. `swdl` (p11) holds an Android boot image (Amazon's recovery/download
 image).
+
+### The TECHO5 boot logo on each model
+
+Every screen model shows TECHO5's logo from its bootloader at power-on, before the daemon's own splash.
+All of it is our work, with our own tools:
+
+| Model | Where the logo lives | Done on our units | Written by |
+| --- | --- | --- | --- |
+| Show 5 2nd gen (cronos) | kaeru's copy of LK in `expdb`, the 6105-byte wordmark slot at 335736 | 2026-09-15 | `install-show.py` (`put_logo`), by default |
+| Show 8 1st gen (crown) | the same, at 288716 | 2026-10 | `install-show.py`, by default |
+| Show 5 1st gen (checkers) | the same, at 335308 of amonet-checkers v2.0.1's kaeru | 2026-12-05 (cold-boot checked) | `install-show.py`, by default |
+| Spot (rook) | kaeru's copy of LK in `expdb`, the 480×480 logo's 12096-byte slot at 431416 | 2026-09-16 | `install-spot.py` (techo5-spot), by default |
+| Show 8 2nd gen (athena) | LK itself (`lk`, p18; there is no `expdb`), the 6105-byte wordmark slot at 0x85CBC, LK loaded at 0x56000000 | 2026-10-15, both units | `install-athena.py` (`put_logo`), by default |
+| Skylight | the kernel's own boot logo (fbcon, `tools/linux/skylight/kernel/mklogo.py`) | 2026-10-17 | the Skylight's boot image |
+
+Each installer writes only the logo slot, only over the exact bootloader it was made for (checked by
+sha256 first), reads the result back from the flash and puts its saved copy back if it is wrong.
+`--amazon-logo` keeps Amazon's logo. On athena `lk` is LK proper, not a copy the unlock loads, so a
+wrong write there cannot be undone from fastboot (fastboot lives in LK): the installer only ever writes
+the slot over the one LK whose patched result has booted on our units
+(`tools/boot-logo/athena-wordmark.bin`; made with `tools/linux/patch-lk-logo.py --base 0x56000000
+--bundle 0x85CBC --in-place --key 24 --colors 16`).
 
 ## Factory data (`/proc/idme`)
 

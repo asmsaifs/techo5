@@ -35,11 +35,12 @@ func rainbowHere(s scene) bool { return rainbowOn() && !s.redClockFace() && !nig
 // whether the page kept under it will do (rainbowKept); rainbowTurn draws it over the page.
 func (r *renderer) rainbowBegin(s scene) {
 	r.rainbow.Prepare(r.w, r.h)
+	r.rainbow.SetAside(r.packOverBeside()) // the card at the left for an add-on's pictures at its right
 	light, words := cueOver(s)
 	var t rainbow.Turn
 	if light {
 		t = rainbow.Turn{Phase: s.cue, Heard: s.heard, Reply: s.reply, Said: s.said}
-		if !words || s.failed != "" {
+		if !words || s.failed != "" || r.packOverWordsNone() {
 			// A failed request's line is the plain captions' (turnCue): the card has no words then.
 			t.Heard, t.Reply = "", ""
 		}
@@ -58,6 +59,9 @@ type rainbowPageKey struct {
 	second                                                     int64
 	dash, sheet, weather, drawer, calendar, deck, alert, strip bool
 	tess                                                       int
+	addonID                                                    string
+	addonHeld                                                  bool
+	addonRev                                                   uint64
 }
 
 func rainbowKeyOf(s scene) (rainbowPageKey, bool) {
@@ -66,10 +70,14 @@ func rainbowKeyOf(s scene) (rainbowPageKey, bool) {
 	// a button, a line or a card from a frame that is no longer on the screen (skipCacheable).
 	// Nor a page with a finger's press on it, which is gone a moment later.
 	quiet := !s.showCamera && !s.showRadar && !s.showVolume && skipCacheable(s) && !s.press.on
-	return rainbowPageKey{
+	k := rainbowPageKey{
 		second: s.now.Unix(), dash: s.showDash, sheet: s.showSheet, weather: s.showWeather, drawer: s.showDrawer,
 		calendar: s.showCalendar, deck: s.showDeck, alert: s.showAlert, strip: s.strip, tess: s.tessPage,
-	}, quiet
+	}
+	if s.addonPage != nil {
+		k.addonID, k.addonHeld, k.addonRev = s.addonPage.id, s.addonPage.held, s.addonPage.sc.Rev
+	}
+	return k, quiet
 }
 
 // rainbowKept puts the page kept under Rainbow back on the screen, if it is still the page s shows,
@@ -113,6 +121,7 @@ func (r *renderer) rainbowTurn(s scene) {
 	}
 	r.rainbowReused = false
 	at := r.rainbow.Finish(r.dst, rainbow.Faces{Heard: r.tiny, Reply: r.small})
+	r.packOverRainbow(s, at) // an add-on's pictures over the turn (render_pack_over.go)
 	r.setCaptionsAt(at)
 	if !r.rainbow.Busy() && !r.rainbow.Active() {
 		r.rainbowPageOK = false

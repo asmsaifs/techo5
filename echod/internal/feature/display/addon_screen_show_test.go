@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/security"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/touch"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/fonts"
@@ -72,6 +74,21 @@ func TestAddonPreviews(t *testing.T) {
 		}
 		h.set("meals", addonapi.OnPage, controlsPage(), addonNow)
 		frame("addon-controls", scene{addonPage: addonPageOf(h, "meals")})
+		// Buttons and chips wider than what they hold: their icon and label in their middle.
+		h.set("meals", addonapi.OnPage, widePage(), addonNow)
+		frame("addon-wide", scene{addonPage: addonPageOf(h, "meals")})
+		h.set("meals", addonapi.OnPage, dotsPage(), addonNow)
+		frame("addon-dots", scene{addonPage: addonPageOf(h, "meals")})
+		// The view chips in the name bar after the name; with a name too long for them beside it, a row
+		// at the top of the page, as the add-on would have drawn them.
+		h.set("meals", addonapi.OnPage, barCookingPage(), addonNow)
+		frame("addon-bar-chips", scene{addonPage: addonPageOf(h, "meals")})
+		frame("addon-bar-chips-muted", scene{muted: true, addonPage: addonPageOf(h, "meals")})
+		long := addonPageOf(h, "meals")
+		long.name = "Meals from the Family Recipe Box"
+		frame("addon-bar-chips-long", scene{addonPage: long})
+		h.set("meals", addonapi.OnPage, smallControlsPage(), addonNow)
+		frame("addon-controls-small", scene{addonPage: addonPageOf(h, "meals")})
 		// More than a column or a card has room for: what does not fit whole is left out, never drawn
 		// over its neighbors or cut through.
 		h.set("meals", addonapi.OnPage, overflowPage(), addonNow)
@@ -95,6 +112,33 @@ func TestAddonPreviews(t *testing.T) {
 		frame("addon-icon-page", scene{addonPage: addonPageOf(h, "meals")})
 		frame("addon-icon-card", scene{weather: hassSunny(), addonCard: addonCardOf(h, "meals")})
 		withIcon(h, "")
+
+		// An add-on holding the screen on its page: its mark and name on the bar, with no way out.
+		withIcon(h, "mdi:shield-lock-outline")
+		h.mu.Lock()
+		h.tiles[0].Name = "House Lock"
+		h.mu.Unlock()
+		forgetTiles()
+		h.set("meals", addonapi.OnPage, armedPage(), addonNow)
+		h.setHolding("meals")
+		frame("addon-held", scene{addonPage: addonPageOf(h, "meals")})
+		h.setHolding("")
+		h.mu.Lock()
+		h.tiles[0].Name = "Meals"
+		h.mu.Unlock()
+		withIcon(h, "")
+
+		// A page on the whole screen (screen.full): no name bar, the way out a × over the scene's corner.
+		h.mu.Lock()
+		h.tiles[0].Full = true
+		h.mu.Unlock()
+		forgetTiles()
+		h.set("meals", addonapi.OnPage, cardsPage(), addonNow)
+		frame("addon-full", scene{addonPage: addonPageOf(h, "meals")})
+		h.mu.Lock()
+		h.tiles[0].Full = false
+		h.mu.Unlock()
+		forgetTiles()
 
 		// Paper, a light theme.
 		applyTheme(themes[themeIndex("Paper")])
@@ -214,6 +258,125 @@ func TestAddonPageFingers(t *testing.T) {
 	}
 }
 
+// An add-on holding the screen keeps its page up with no way out on the name bar, ignores swipes and the
+// idle wait, suppresses non-critical pages and overlays, and yields only to calls, rings, setup let-in,
+// network sign-in, critical notifications and voice turns before returning straight to the held page.
+func TestAddonHeldPage(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	h := sampleHost(t, listPage())
+	h.setHolding("meals")
+	useHost(t, h)
+
+	img := image.NewRGBA(image.Rect(0, 0, show8Wide, show8High))
+	d := &Display{on: true, ceiling: 60, sheet: true, drawer: true, wifiOpen: true, appsPop: true, poke: make(chan struct{}, 1), r: newRenderer(img)}
+	addonSink{d}.Hold("meals")
+	d.mu.Lock()
+	if d.sheet || d.drawer || d.wifiOpen || d.appsPop || d.addon.page != "meals" {
+		t.Fatalf("holdAddon left sheets up: sheet=%v drawer=%v wifi=%v apps=%v page=%q", d.sheet, d.drawer, d.wifiOpen, d.appsPop, d.addon.page)
+	}
+	d.addon.touched = time.Now().Add(-time.Hour)
+	d.mu.Unlock()
+	if d.addonPageGone("meals", time.Now().Add(-time.Hour)) {
+		t.Fatal("a held page timed out while idle")
+	}
+
+	frame := func(s scene) scene {
+		s.now, s.phase = addonNow, cmpOr(s.phase, "idle")
+		d.addonFrameBegin()
+		d.addonScene(&s, addonNow)
+		d.addonCovered(&s)
+		d.addonHeldSuppress(&s)
+		d.addonSettle()
+		return s
+	}
+
+	// Non-critical pages and overlays are suppressed while the page is held.
+	suppressed := frame(scene{
+		showSheet: true, showDrawer: true, showCamera: true, showCast: true,
+		showCalendar: true, showWeather: true, showAlert: true, showWifi: true,
+		pin: pinView{open: true}, showVideo: true, showVideoAsk: true,
+		showReminder: true, showAnnouncement: true, announceRecording: true,
+		showNotification: true, muted: true,
+	})
+	if suppressed.addonPage == nil || !suppressed.addonPage.held {
+		t.Fatalf("held page did not stay over non-critical pages: %+v", suppressed.addonPage)
+	}
+	if suppressed.showReminder || suppressed.showAnnouncement || suppressed.announceRecording || suppressed.showNotification {
+		t.Errorf("non-critical overlays stayed over held page: rem=%v ann=%v rec=%v notif=%v",
+			suppressed.showReminder, suppressed.showAnnouncement, suppressed.announceRecording, suppressed.showNotification)
+	}
+
+	// A critical notification and the setup let-in notice stay visible over the held page, while a
+	// spoofed non-Own notification carrying LetInTag is still suppressed.
+	crit := frame(scene{showNotification: true, notification: notify.Notification{ID: "fire", Critical: true}})
+	if !crit.showNotification || crit.addonPage == nil {
+		t.Errorf("critical notification over held page: notif=%v page=%+v", crit.showNotification, crit.addonPage)
+	}
+	letIn := frame(scene{showNotification: true, notification: notify.Notification{ID: "letin", Tag: notify.LetInTag, Own: true}})
+	if !letIn.showNotification || letIn.addonPage == nil {
+		t.Errorf("setup let-in notice over held page: notif=%v page=%+v", letIn.showNotification, letIn.addonPage)
+	}
+	spoofed := frame(scene{showNotification: true, notification: notify.Notification{ID: "spoof", Tag: notify.LetInTag}})
+	if spoofed.showNotification {
+		t.Errorf("non-Own notification with LetInTag stayed over held page")
+	}
+
+	// Reserved device screens still take the display and return straight to the held page afterward.
+	for what, s := range map[string]scene{
+		"a ring":       {ring: ringState{timer: "Rice"}},
+		"a voice turn": {phase: "listening"},
+		"setup let-in": {setupAsking: true},
+		"portal":       {portal: &portalView{page: portalNotice}},
+	} {
+		h.calls = nil
+		if got := frame(s); got.addonPage != nil {
+			t.Errorf("held page drew over %s", what)
+		}
+		if !h.said("shown meals page off") {
+			t.Errorf("under %s the add-on was not told shown off: %v", what, h.calls)
+		}
+		h.calls = nil
+		if back := frame(scene{}); back.addonPage == nil || !back.addonPage.held || !h.said("shown meals page on") {
+			t.Errorf("after %s the held page did not return: %+v %v", what, back.addonPage, h.calls)
+		}
+	}
+
+	// Draw the held page: no close button on the bar, header pill fits at the right, swipes do nothing,
+	// and taps on blocks still reach the add-on.
+	suppressed.addonPage.pics = picturesNow
+	d.r.draw(suppressed)
+	bar, closeAt, _ := d.r.addonPageRooms()
+	pill := d.r.addonPillAt(suppressed)
+	if pill.Empty() || !pill.In(bar) {
+		t.Errorf("header pill on held bar: %v in %v", pill, bar)
+	}
+	d.r.zmu.Lock()
+	at := d.r.addon.pageAt
+	d.r.zmu.Unlock()
+	if !at.held || !at.close.Empty() || !d.addonPageHeld() {
+		t.Fatalf("held pageAt: held=%v close=%v pageHeld=%v", at.held, at.close, d.addonPageHeld())
+	}
+
+	var soup image.Rectangle
+	for i, b := range at.lay.boxes {
+		if b.tap == "soup" {
+			_, soup = at.lay.at(i, nil, image.Point{})
+		}
+	}
+	h.calls = nil
+	d.gesture(touch.Gesture{Kind: touch.Tap, X: closeAt.Min.X + 5, Y: closeAt.Min.Y + 5})
+	d.gesture(touch.Gesture{Kind: touch.SwipeUp, X: soup.Min.X + 10, Y: soup.Min.Y + 10})
+	d.gesture(touch.Gesture{Kind: touch.SwipeRight, X: 20, Y: 300})
+	d.gesture(touch.Gesture{Kind: touch.SwipeLeft, X: 600, Y: 300})
+	if d.addon.page != "meals" || d.addon.scrolls[0] != 0 || len(h.calls) != 0 {
+		t.Errorf("close tap or swipes acted on a held page: page=%q scroll=%d calls=%v", d.addon.page, d.addon.scrolls[0], h.calls)
+	}
+	d.gesture(touch.Gesture{Kind: touch.Tap, X: soup.Min.X + 10, Y: soup.Min.Y + 10})
+	if !h.said("touch meals page soup") {
+		t.Errorf("tap on block of held page did not reach add-on: %v", h.calls)
+	}
+}
+
 // An add-on that opens its page at night lifts the night light, as a long press does: the server allows
 // it only in answer to somebody. Closed by the add-on, the page goes.
 func TestAddonOpenAtNight(t *testing.T) {
@@ -267,6 +430,213 @@ func TestAddonTab(t *testing.T) {
 	d.drawerRowTap(rows[0].id)
 	if !h.said("asked meals") || d.addon.page != "meals" || d.drawer {
 		t.Errorf("a tap on the tile: %v, page %q, drawer %v", h.calls, d.addon.page, d.drawer)
+	}
+}
+
+// An add-on whose addon.json says "drawer": false has no tile under the Add-ons tab, and with no other
+// add-on with one the tab is not there; its page still opens when it brings it up, under its own name.
+func TestAddonOutOfTheDrawer(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	h := sampleHost(t, cookingPage())
+	h.tiles[1].NoDrawer = true
+	useHost(t, h)
+	rows, _ := addonRows()
+	if len(rows) != 1 || rows[0].id != "addon:meals" {
+		t.Fatalf("rows with Plex out of the drawer: %+v", rows)
+	}
+	h.tiles[0].NoDrawer = true
+	forgetTiles()
+	for _, id := range shownTabIDs() {
+		if id == drawerAddons {
+			t.Fatal("an Add-ons tab with every add-on out of the drawer")
+		}
+	}
+	d := &Display{poke: make(chan struct{}, 1)}
+	d.openAddon("plex", addonName("plex"))
+	if d.addon.page != "plex" || d.addon.name != "Plex Remote" {
+		t.Errorf("an add-on out of the drawer bringing its page up: page %q name %q", d.addon.page, d.addon.name)
+	}
+}
+
+// A page on the whole screen (screen.full) has no name bar: the × over it in the corner leaves, as does a
+// swipe down from the top edge, while a swipe down lower on the page scrolls its list as on any page.
+func TestAddonFullPage(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	h := sampleHost(t, listPage())
+	h.tiles[0].Full = true
+	useHost(t, h)
+	img := image.NewRGBA(image.Rect(0, 0, show8Wide, show8High))
+	d := &Display{on: true, poke: make(chan struct{}, 1), r: newRenderer(img)}
+	draw := func() {
+		s := scene{now: addonNow, phase: "idle"}
+		d.addonScene(&s, addonNow)
+		s.addonPage.pics = picturesNow
+		d.r.draw(s)
+	}
+	up := func() string {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.addon.page
+	}
+	d.openAddon("meals", "Meals")
+	draw()
+	d.r.zmu.Lock()
+	at := d.r.addon.pageAt
+	d.r.zmu.Unlock()
+	wantClose, content := d.r.addonFullRooms()
+	if !at.full || at.close != wantClose || at.lay == nil {
+		t.Fatalf("full pageAt: full=%v close=%v (want %v)", at.full, at.close, wantClose)
+	}
+	if bar, _, _ := d.r.addonPageRooms(); content.Min.Y >= bar.Max.Y {
+		t.Errorf("the full page's content starts at %d, under where the bar would end (%d)", content.Min.Y, bar.Max.Y)
+	}
+	// A swipe down lower on the page is the list's, not the way out.
+	d.mu.Lock()
+	d.addon.scrolls[0] = 40
+	d.mu.Unlock()
+	d.gesture(touch.Gesture{Kind: touch.SwipeDown, X: 400, Y: d.r.addonTopEdge() + 200})
+	if up() != "meals" {
+		t.Fatal("a swipe down in the middle of the page left it")
+	}
+	// In the top edge but on a list scrolled down, a swipe down scrolls it back rather than leaving.
+	on := image.Point{-1, -1}
+	for y := content.Min.Y; y < d.r.addonTopEdge() && on.X < 0; y++ {
+		if i := at.lay.listAt(image.Pt(400, y), image.Point{}); i == 0 {
+			on = image.Pt(400, y)
+		}
+	}
+	if on.X < 0 {
+		t.Fatal("the sample page has no list under the top edge to try")
+	}
+	d.mu.Lock()
+	d.addon.scrolls[0] = 40
+	d.mu.Unlock()
+	d.gesture(touch.Gesture{Kind: touch.SwipeDown, X: on.X, Y: on.Y})
+	d.mu.Lock()
+	back := d.addon.scrolls[0]
+	d.addon.scrolls[0] = 0
+	d.mu.Unlock()
+	if up() != "meals" || back >= 40 {
+		t.Fatalf("a swipe down from the top edge on a scrolled list: page %q, scroll %d (was 40)", up(), back)
+	}
+	d.gesture(touch.Gesture{Kind: touch.SwipeDown, X: 400, Y: d.r.addonTopEdge() / 2})
+	if up() != "" {
+		t.Error("a swipe down from the top edge left the full page up")
+	}
+	d.openAddon("meals", "Meals")
+	draw()
+	d.gesture(touch.Gesture{Kind: touch.Tap, X: wantClose.Min.X + 5, Y: wantClose.Min.Y + 5})
+	if up() != "" {
+		t.Error("the × over the full page left it up")
+	}
+	// Held, a full page keeps it: no way out drawn, and the top swipe does nothing.
+	h.setHolding("meals")
+	d.openAddon("meals", "Meals")
+	draw()
+	d.r.zmu.Lock()
+	at = d.r.addon.pageAt
+	d.r.zmu.Unlock()
+	if !at.close.Empty() {
+		t.Errorf("a held full page drew its way out at %v", at.close)
+	}
+	d.gesture(touch.Gesture{Kind: touch.SwipeDown, X: 400, Y: 5})
+	if up() != "meals" {
+		t.Error("a swipe down from the top left a held full page")
+	}
+}
+
+// A page on the whole screen (screen.full) has no name bar for its bar chips: they are a row at the top
+// of the screen, short of the × in the corner and of the pill beside it, every one of them whole, and the
+// page starts under it. Where they do not fit whole beside those, the row starts under the corner.
+func TestAddonFullPageBarChips(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	for _, panel := range showPanels()[:2] {
+		h := sampleHost(t, barCookingPage())
+		h.tiles[0].Full = true
+		useHost(t, h)
+		img := image.NewRGBA(image.Rect(0, 0, panel.wide, panel.high))
+		d := &Display{on: true, poke: make(chan struct{}, 1), r: newRenderer(img)}
+		d.openAddon("meals", "Meals")
+		corner, content := d.r.addonFullRooms()
+		sc, _ := h.Scene("meals", addonapi.OnPage)
+		l := &sceneLayouter{p: &d.r.paint, m: d.r.sceneMetrics(), k: d.r.faceKey()}
+		whole := map[string]int{}
+		want := l.m.gap[1] * (len(sc.Root.Bar) - 1)
+		for i := range sc.Root.Bar {
+			whole[sc.Root.Bar[i].ID] = l.pressWidth(&sc.Root.Bar[i], content.Dx())
+			want += whole[sc.Root.Bar[i].ID]
+		}
+		for _, muted := range []bool{false, true} {
+			s := scene{now: addonNow, phase: "idle", muted: muted, timers: sampleTimers()}
+			d.addonScene(&s, addonNow)
+			s.addonPage.pics = picturesNow
+			d.r.draw(s)
+			d.r.zmu.Lock()
+			at := d.r.addon.pageAt
+			d.r.zmu.Unlock()
+			if !at.full || at.bar == nil || at.lay == nil {
+				t.Fatalf("%s: full=%v, bar chips laid out %v", panel.name, at.full, at.bar != nil)
+			}
+			pill := d.r.addonPillAt(s)
+			if muted && pill.Empty() {
+				t.Fatalf("%s: no pill with the microphone off", panel.name)
+			}
+			n := 0
+			for i, b := range at.bar.boxes {
+				if b.tap == "" {
+					continue
+				}
+				n++
+				_, c := at.bar.at(i, nil, image.Point{})
+				if c.Dx() < whole[b.tap] {
+					t.Errorf("%s (muted %v): the chip %s is %d wide, cut from %d", panel.name, muted, b.tap, c.Dx(), whole[b.tap])
+				}
+				if c.Overlaps(at.close) || c.Overlaps(pill) || !c.In(content) {
+					t.Errorf("%s (muted %v): the chip %s at %v: under the way out %v or the pill %v, or out of %v",
+						panel.name, muted, b.tap, c, at.close, pill, content)
+				}
+				if top := content.Min.Y; c.Min.Y != top && (!muted || c.Min.Y < corner.Max.Y) {
+					// At the top of the screen; with the pill up, under the corner when they don't fit
+					// beside it.
+					t.Errorf("%s (muted %v): the chip %s at %v, not a row at the top of %v", panel.name, muted, b.tap, c, content)
+				}
+				if c.Max.Y > at.lay.room.Min.Y {
+					t.Errorf("%s (muted %v): the chip %s at %v, over the page's room %v", panel.name, muted, b.tap, c, at.lay.room)
+				}
+			}
+			if n != 3 {
+				t.Fatalf("%s (muted %v): %d bar chips to tap", panel.name, muted, n)
+			}
+		}
+		_, plan := func() (image.Rectangle, image.Rectangle) {
+			d.r.zmu.Lock()
+			defer d.r.zmu.Unlock()
+			for i, b := range d.r.addon.pageAt.bar.boxes {
+				if b.tap == "plan" {
+					return d.r.addon.pageAt.bar.at(i, nil, image.Point{})
+				}
+			}
+			return image.Rectangle{}, image.Rectangle{}
+		}()
+		d.gesture(touch.Gesture{Kind: touch.Tap, X: plan.Min.X + plan.Dx()/2, Y: plan.Min.Y + plan.Dy()/2})
+		if !h.said("touch meals page plan") {
+			t.Errorf("%s: a tap on a full page's bar chip: %v", panel.name, h.calls)
+		}
+
+		// A pill that leaves too little room beside it: the row starts under the corner, every chip whole.
+		var kept addonLaid
+		end := content.Min.X + want - 1 + d.r.s(14)
+		laid, room := d.r.addonBarChips(&kept, "meals", "Meals", sc, image.Rectangle{}, corner, content, end)
+		for i, b := range laid.boxes {
+			if b.tap == "" {
+				continue
+			}
+			_, c := laid.at(i, nil, image.Point{})
+			if c.Dx() < whole[b.tap] || c.Min.Y < corner.Max.Y || c.Max.Y > room.Min.Y {
+				t.Errorf("%s: with the pill at %d the chip %s at %v (whole %d): not a row under the corner %v, over the room %v",
+					panel.name, end, b.tap, c, whole[b.tap], corner, room)
+			}
+		}
 	}
 }
 
@@ -441,6 +811,86 @@ func TestAddonStepperAndToggleFingers(t *testing.T) {
 	// A new scene: what the screen showed of the toggle is dropped.
 	if lay = draw(); value(lay, "warm") != true {
 		t.Error("a new scene kept the toggle as a tap left it")
+	}
+}
+
+// A tap on a page dot lights it on the screen at once and sends the add-on its number, with the revision
+// of the layout the finger was on, as a stepper's − and + do; a tap on the dot lit already does nothing.
+// The add-on's own patch takes over from what the screen showed, and a new scene drops it.
+func TestAddonDotsFingers(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	h := sampleHost(t, dotsPage())
+	useHost(t, h)
+	img := image.NewRGBA(image.Rect(0, 0, showWide, showHigh))
+	d := &Display{on: true, poke: make(chan struct{}, 1), r: newRenderer(img)}
+	d.openAddon("meals", "Meals")
+	draw := func() *sceneLayout {
+		s := scene{now: addonNow, phase: "idle"}
+		d.addonScene(&s, addonNow)
+		d.r.draw(s)
+		d.r.zmu.Lock()
+		defer d.r.zmu.Unlock()
+		return d.r.addon.pageAt.lay
+	}
+	tap := func(lay *sceneLayout, n int) {
+		t.Helper()
+		for i, b := range lay.boxes {
+			if b.dot && b.tap == "step_dots" && b.step == n {
+				_, r := lay.at(i, nil, image.Point{})
+				d.gesture(touch.Gesture{Kind: touch.Tap, X: r.Min.X + r.Dx()/2, Y: r.Min.Y + r.Dy()/2})
+				return
+			}
+		}
+		t.Fatalf("no dot %d", n)
+	}
+	lit := func(lay *sceneLayout) any {
+		for _, b := range lay.boxes {
+			if b.dot && b.tap == "step_dots" {
+				return changeValue(b.b)
+			}
+		}
+		return nil
+	}
+	lay := draw()
+	tap(lay, 5)
+	sc, _ := h.Scene("meals", addonapi.OnPage)
+	if !h.said("change meals page step_dots 5") || h.revs[len(h.revs)-1] != sc.Rev {
+		t.Fatalf("a tap on dot 5: %v %v", h.calls, h.revs)
+	}
+	if lay = draw(); lit(lay) != 5.0 {
+		t.Errorf("dot %v is lit after a tap on 5, not 5 at once", lit(lay))
+	}
+	// A tap on the dot lit already sends nothing.
+	n := len(h.calls)
+	tap(lay, 5)
+	if len(h.calls) != n {
+		t.Errorf("a tap on the lit dot sent %v", h.calls[n:])
+	}
+	// The add-on lights another (a patch): that is what shows.
+	page := dotsPage()
+	page.Children[2].Children[1] = addonapi.Dots("step_dots", 8, 6)
+	page.Children[2].Children[1].Weight = 1
+	h.patch("meals", addonapi.OnPage, page, addonNow)
+	if lay = draw(); lit(lay) != 6.0 {
+		t.Errorf("after the add-on's patch dot %v is lit", lit(lay))
+	}
+	// A patch that takes dots away from under a tapped one not yet answered: the held dot would be past
+	// the last and light none, so the add-on's own lit dot shows.
+	tap(lay, 7)
+	if lay = draw(); lit(lay) != 7.0 {
+		t.Fatalf("dot %v is lit after a tap on 7", lit(lay))
+	}
+	page.Children[2].Children[1] = addonapi.Dots("step_dots", 7, 6)
+	page.Children[2].Children[1].Weight = 1
+	h.patch("meals", addonapi.OnPage, page, addonNow)
+	if lay = draw(); lit(lay) != 6.0 {
+		t.Errorf("after a patch down to 7 dots, dot %v is lit, not the add-on's 6", lit(lay))
+	}
+	// A new scene: what the screen showed is dropped.
+	tap(lay, 0)
+	h.set("meals", addonapi.OnPage, dotsPage(), addonNow)
+	if lay = draw(); lit(lay) != 2.0 {
+		t.Errorf("a new scene kept dot %v lit as a tap left it", lit(lay))
 	}
 }
 
@@ -710,4 +1160,303 @@ func TestAddonCardOverTheSun(t *testing.T) {
 	if p, ok := inked(img, box, walnut); ok {
 		t.Errorf("the Sun draws at %v, under the card %v", p, box)
 	}
+}
+
+// During a screen hold on Show, holdAddon closes any settings PIN and blocks askFirst, while tapping Allow
+// on setup let-in with Settings Lock enabled shows and accepts the PIN keypad over the hold.
+func TestAddonHeldPINPadAndNightSuppress(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	if err := security.Get().SetPIN("2468"); err != nil {
+		t.Fatal(err)
+	}
+	if err := security.Get().SetLockToOpen(true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pinPress("cancel")
+		_ = security.Get().SetPIN("")
+	})
+
+	h := sampleHost(t, listPage())
+	useHost(t, h)
+	img := image.NewRGBA(image.Rect(0, 0, show8Wide, show8High))
+	d := &Display{on: true, ceiling: 60, poke: make(chan struct{}, 1), r: newRenderer(img)}
+
+	// Open a settings PIN before the hold starts; holdAddon closes it and askFirst cannot reopen one.
+	openPIN("SSH", func() {})
+	if !pinNow(time.Now()).open {
+		t.Fatal("settings PIN did not open before hold")
+	}
+	h.setHolding("meals")
+	addonSink{d}.Hold("meals")
+	if pinNow(time.Now()).open {
+		t.Fatal("holdAddon left a settings PIN open")
+	}
+	openedSheet := false
+	d.askFirst(func() { openedSheet = true })
+	if openedSheet || pinNow(time.Now()).open {
+		t.Fatalf("askFirst opened settings or PIN during hold: sheet=%v pin=%+v", openedSheet, pinNow(time.Now()))
+	}
+
+	// Setup let-in Allow opens a reserved PIN pad (forAsk=true), which stays visible and tappable over the hold.
+	answerSetup(true, "tok-1")
+	p := pinNow(time.Now())
+	if !p.open || !p.forAsk {
+		t.Fatalf("answerSetup with Settings Lock: %+v, want open forAsk PIN", p)
+	}
+	s := scene{now: addonNow, phase: "idle", pin: p}
+	d.addonScene(&s, addonNow)
+	if s.addonPage != nil || !s.pin.open {
+		t.Fatalf("reserved PIN pad was wiped or covered by held page: page=%+v pin=%+v", s.addonPage, s.pin)
+	}
+	d.r.draw(s)
+	keys := d.r.pinKeyRects()
+	// Tap digits 2, 4, 6, 8 and OK on the drawn PIN pad.
+	for _, idx := range []int{1, 3, 5, 7, 11} {
+		k := keys[idx]
+		if !d.pinGesture(touch.Gesture{Kind: touch.Tap, X: k.Min.X + k.Dx()/2, Y: k.Min.Y + k.Dy()/2}) {
+			t.Fatalf("pinGesture ignored key %d during hold", idx)
+		}
+	}
+	if pinNow(time.Now()).open {
+		t.Fatal("PIN pad stayed open after entering valid PIN")
+	}
+
+	// Night red clock with reminder/announcement arriving while held: addonHeldSuppress keeps redClockFace
+	// intact and never falls through to the unheld clock with reminders exposed.
+	nightScene := scene{now: addonNow, phase: "idle", redClock: true}
+	d.addonScene(&nightScene, addonNow)
+	if nightScene.addonPage != nil {
+		t.Fatal("addonScene drew over redClockFace")
+	}
+	nightScene.showReminder = true
+	nightScene.showAnnouncement = true
+	d.addonHeldSuppress(&nightScene)
+	if nightScene.showReminder || nightScene.showAnnouncement || !nightScene.redClockFace() {
+		t.Fatalf("reminder/announcement broke night hold: rem=%v ann=%v redFace=%v",
+			nightScene.showReminder, nightScene.showAnnouncement, nightScene.redClockFace())
+	}
+
+	// A night dashboard opened earlier does not knock off redClockFace while an add-on holds the screen.
+	_ = config.Set().Dashboard().Mode(config.DashboardDrawn)
+	d.mu.Lock()
+	d.dash, d.dashNight = true, true
+	d.mu.Unlock()
+	dashNightScene := scene{now: addonNow, phase: "idle", redClock: true}
+	d.addonScene(&dashNightScene, addonNow)
+	d.dashScene(&dashNightScene, false)
+	d.addonHeldSuppress(&dashNightScene)
+	if dashNightScene.showDash || dashNightScene.dashAsked || !dashNightScene.redClockFace() || dashNightScene.addonPage != nil {
+		t.Fatalf("dashNight bypassed redClockFace during hold: showDash=%v dashAsked=%v redFace=%v addonPage=%+v",
+			dashNightScene.showDash, dashNightScene.dashAsked, dashNightScene.redClockFace(), dashNightScene.addonPage)
+	}
+	addonSink{d}.Hold("meals")
+	if d.dashNight {
+		t.Fatal("holdAddon left dashNight set")
+	}
+
+	// openAddon for another add-on is ignored while meals holds; Release keeps meals' page up even if
+	// d.addon.page had been cleared.
+	d.openAddon("plex", "Plex Remote")
+	if d.addon.page != "meals" {
+		t.Fatalf("openAddon replaced held page with %q", d.addon.page)
+	}
+	d.mu.Lock()
+	d.addon.page = ""
+	d.mu.Unlock()
+	h.setHolding("")
+	addonSink{d}.Release("meals")
+	if d.addon.page != "meals" {
+		t.Fatalf("Release did not leave meals' page up: %q", d.addon.page)
+	}
+}
+
+// widePage is buttons and chips given weights, so they are wider than what they hold: a row of tabs
+// sharing the width, a label alone, an icon alone, and the way on as three equal buttons.
+func widePage() addonapi.Block {
+	weighted := func(b addonapi.Block) addonapi.Block {
+		b.Weight = 1
+		return b
+	}
+	tabs := addonapi.Row(weighted(addonapi.Chip("shopping", "Shopping", "mdi:cart")), weighted(addonapi.Chip("plan", "Plan", "mdi:calendar")),
+		weighted(addonapi.Block{Type: addonapi.BlockChip, ID: "cooking", Label: "Cooking", Icon: "mdi:pot-steam", Selected: true}))
+	tabs.Spacing = "small"
+	more := addonapi.Row(weighted(addonapi.Chip("words", "Words alone", "")), weighted(addonapi.Chip("star", "", "mdi:star")))
+	more.Spacing = "small"
+	return addonapi.Column(tabs, more, addonapi.Block{Type: addonapi.BlockSpacer, Weight: 1},
+		addonapi.Row(weighted(addonapi.Button("back", "Back", "mdi:arrow-left")), weighted(addonapi.Button("timer_start", "Start", "mdi:timer-outline")),
+			weighted(addonapi.Button("next", "Next", "mdi:arrow-right"))))
+}
+
+// A page's bar chips are drawn in the name bar after the name, short of the way out, and the page keeps
+// its whole content; a tap on one is a tap on a chip. With a name too long for them beside it they are a
+// row at the top of the content instead, all of them, and the page starts under it. The device's pill
+// (the microphone off) takes its room from the chips, not the page, which does not move for it.
+func TestAddonBarChips(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	for _, panel := range showPanels()[:2] {
+		h := sampleHost(t, barCookingPage())
+		useHost(t, h)
+		img := image.NewRGBA(image.Rect(0, 0, panel.wide, panel.high))
+		d := &Display{on: true, poke: make(chan struct{}, 1), r: newRenderer(img)}
+		d.openAddon("meals", "Meals")
+		draw := func(name string, muted bool) (scene, *sceneLayout, *sceneLayout, map[string]image.Rectangle) {
+			s := scene{now: addonNow, phase: "idle", muted: muted, timers: sampleTimers()}
+			d.addonScene(&s, addonNow)
+			s.addonPage.pics = picturesNow
+			if name != "" {
+				s.addonPage.name = name
+			}
+			d.r.draw(s)
+			d.r.zmu.Lock()
+			lay, chips := d.r.addon.pageAt.lay, d.r.addon.pageAt.bar
+			d.r.zmu.Unlock()
+			if chips == nil {
+				t.Fatalf("%s: no bar chips laid out", panel.name)
+			}
+			at := map[string]image.Rectangle{}
+			for i, b := range chips.boxes {
+				if b.tap != "" {
+					_, at[b.tap] = chips.at(i, nil, image.Point{})
+				}
+			}
+			return s, lay, chips, at
+		}
+		bar, closeAt, content := d.r.addonPageRooms()
+
+		s, lay, _, at := draw("", false)
+		if len(at) != 3 {
+			t.Fatalf("%s: bar chips drawn %v", panel.name, at)
+		}
+		if lay.room != content {
+			t.Errorf("%s: with the chips in the bar the page's room is %v, not all of %v", panel.name, lay.room, content)
+		}
+		name := sceneFace(d.r.faceKey(), d.r.sceneMetrics().text[1], true)
+		nameEnd := bar.Min.X + d.r.s(cardInBase) + 2*d.r.s(18) + d.r.s(14) + d.r.width(name, "Meals")
+		last := 0
+		for _, id := range []string{"shopping", "plan", "cooking"} {
+			c := at[id]
+			if !c.In(bar) || c.Min.X <= nameEnd || c.Max.X > closeAt.Min.X || c.Min.X < last {
+				t.Errorf("%s: the bar chip %s at %v: not in the bar %v after the name (%d), in order, short of the way out %v",
+					panel.name, id, c, bar, nameEnd, closeAt)
+			}
+			last = c.Max.X
+		}
+		plan := at["plan"]
+		d.gesture(touch.Gesture{Kind: touch.Tap, X: plan.Min.X + plan.Dx()/2, Y: plan.Min.Y + plan.Dy()/2})
+		if !h.said("touch meals page plan") {
+			t.Errorf("%s: a tap on a bar chip: %v", panel.name, h.calls)
+		}
+
+		// The microphone off: its pill keeps its place at the bar's end. The chips stay in the bar only
+		// whole and short of it, the page where it was; otherwise they are the row at the top and the
+		// page starts under it. No chip is cut either way.
+		sc, _ := h.Scene("meals", addonapi.OnPage)
+		l := &sceneLayouter{p: &d.r.paint, m: d.r.sceneMetrics(), k: d.r.faceKey()}
+		whole := map[string]int{}
+		want := l.m.gap[1] * (len(sc.Root.Bar) - 1)
+		for i := range sc.Root.Bar {
+			whole[sc.Root.Bar[i].ID] = l.pressWidth(&sc.Root.Bar[i], content.Dx())
+			want += whole[sc.Root.Bar[i].ID]
+		}
+		s, lay, _, at = draw("", true)
+		pill := d.r.addonPillAt(s)
+		if pill.Empty() {
+			t.Fatalf("%s: no pill with the microphone off", panel.name)
+		}
+		inBar := at["shopping"].In(bar)
+		for id, c := range at {
+			if c.Dx() < whole[id] {
+				t.Errorf("%s: with the pill up the chip %s is %d wide, cut from %d", panel.name, id, c.Dx(), whole[id])
+			}
+			if c.In(bar) != inBar {
+				t.Errorf("%s: with the pill up the chips are split between the bar and the row: %v", panel.name, at)
+			}
+			if inBar && c.Overlaps(pill) {
+				t.Errorf("%s: the bar chip %s at %v is under the pill %v", panel.name, id, c, pill)
+			}
+			if !inBar && c.Min.Y != content.Min.Y {
+				t.Errorf("%s: with the pill up the chip %s at %v, not a row at the top of %v", panel.name, id, c, content)
+			}
+		}
+		if inBar != (lay.room == content) {
+			t.Errorf("%s: with the pill up the chips in the bar %v, the page's room %v of %v", panel.name, inBar, lay.room, content)
+		}
+
+		// Where the pill begins decides it: room for every chip whole before it keeps them in the bar,
+		// a pixel less sends all of them to the row at the top, every one of them there to tap.
+		var kept addonLaid
+		fits := nameEnd + d.r.s(24) + want + d.r.s(14)
+		for _, end := range []int{fits, fits - 1, nameEnd + d.r.s(24) + d.r.s(100)} {
+			laid, room := d.r.addonBarChips(&kept, "meals", "Meals", sc, bar, closeAt, content, end)
+			n := 0
+			for i, b := range laid.boxes {
+				if b.tap == "" {
+					continue
+				}
+				n++
+				_, c := laid.at(i, nil, image.Point{})
+				if c.Dx() < whole[b.tap] {
+					t.Errorf("%s: with the pill at %d the chip %s is %d wide, cut from %d", panel.name, end, b.tap, c.Dx(), whole[b.tap])
+				}
+				switch {
+				case end == fits && (!c.In(bar) || c.Max.X > end-d.r.s(14) || room != content):
+					t.Errorf("%s: with room for them whole before the pill at %d the chip %s at %v, the page's room %v", panel.name, end, b.tap, c, room)
+				case end < fits && (c.Min.Y != content.Min.Y || c.Max.Y > room.Min.Y):
+					t.Errorf("%s: with the pill at %d the chip %s at %v, not a row over the page's room %v", panel.name, end, b.tap, c, room)
+				}
+			}
+			if n != 3 {
+				t.Errorf("%s: with the pill at %d, %d chips left to tap", panel.name, end, n)
+			}
+		}
+
+		// A name too long for the chips beside it: all of them a row at the top of the page.
+		_, lay, _, at = draw("Meals from the Family Recipe Box and Kitchen", false)
+		if len(at) != 3 {
+			t.Fatalf("%s: with a long name the chips drawn %v", panel.name, at)
+		}
+		for id, c := range at {
+			if !c.In(content) || c.Min.Y != content.Min.Y {
+				t.Errorf("%s: with a long name the chip %s at %v, not at the top of %v", panel.name, id, c, content)
+			}
+			if c.Max.Y > lay.room.Min.Y {
+				t.Errorf("%s: the chip %s at %v reaches into the page's room %v", panel.name, id, c, lay.room)
+			}
+		}
+		h.calls = nil
+		cooking := at["cooking"]
+		d.gesture(touch.Gesture{Kind: touch.Tap, X: cooking.Min.X + cooking.Dx()/2, Y: cooking.Min.Y + cooking.Dy()/2})
+		if !h.said("touch meals page cooking") {
+			t.Errorf("%s: a tap on a bar chip in the row: %v", panel.name, h.calls)
+		}
+
+		// A page without bar chips leaves nothing of them to tap.
+		h.set("meals", addonapi.OnPage, cookingPage(), addonNow)
+		s = scene{now: addonNow, phase: "idle"}
+		d.addonScene(&s, addonNow)
+		d.r.draw(s)
+		d.r.zmu.Lock()
+		gone := d.r.addon.pageAt.bar
+		d.r.zmu.Unlock()
+		if gone != nil {
+			t.Errorf("%s: a page without bar chips kept some to tap", panel.name)
+		}
+	}
+}
+
+// barCookingPage is the cooking page with its view chips handed to the name bar (addonapi.Block.Bar)
+// rather than in a row of their own.
+func barCookingPage() addonapi.Block {
+	page := cookingPage()
+	page.Bar = page.Children[0].Children
+	page.Children = page.Children[1:]
+	return page
+}
+
+// smallControlsPage is controlsPage with its stepper small, a chip's height.
+func smallControlsPage() addonapi.Block {
+	page := controlsPage()
+	page.Children[1].Size = addonapi.SizeSmall
+	return page
 }

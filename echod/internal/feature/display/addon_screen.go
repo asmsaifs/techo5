@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 )
 
@@ -25,20 +26,41 @@ import (
 func (r *renderer) addonPage(s scene) {
 	v := s.addonPage
 	pal := themePalette()
-	bar, closeAt, content := r.addonPageRooms()
+	bar, closeAt, content := r.addonPageRoomsFor(v.full)
+	if v.held {
+		closeAt = image.Rectangle{}
+	}
 	fillCanvas(r.dst, walnut)
-	var lay *sceneLayout
+	pill := r.addonPillAt(s).Min.X
+	var lay, chips *sceneLayout
 	if v.has {
+		chips, content = r.addonBarChips(&r.addon.bar, v.id, v.name, v.sc, bar, closeAt, content, pill)
 		lay = r.laid(&r.addon.page, v.id, v.sc, v.local, content, false, v.images)
+		if v.full {
+			lay.thumbClear = closeAt
+		}
 		r.drawScene(lay, v.scrolls[:], image.Point{}, pal, timersIn(s.timers), v.pics)
 	} else {
 		f := sceneFace(r.faceKey(), r.sceneMetrics().text[1], false)
 		msg := r.fit(f, fmt.Sprintf(tr("addon_waiting"), v.name), content.Dx())
 		r.text(f, msg, content.Min.X+(content.Dx()-r.width(f, msg))/2, content.Min.Y+content.Dy()/2, dim)
 	}
-	r.addonBar(v.name, v.icon, bar, closeAt, pal, r.addonPillAt(s).Min.X)
+	if v.full {
+		// No name bar: the chips' row, then the way out over the scene, drawn after it.
+		if chips != nil {
+			r.drawScene(chips, nil, image.Point{}, pal, nil, nil)
+		}
+		r.addonClose(closeAt, pal)
+	} else {
+		r.addonBar(v.name, v.icon, bar, closeAt, pal, pill)
+		if chips != nil {
+			r.drawScene(chips, nil, image.Point{}, pal, nil, nil)
+		}
+	}
 	r.zmu.Lock()
-	r.addon.pageAt.id, r.addon.pageAt.lay, r.addon.pageAt.scrolls, r.addon.pageAt.close = v.id, lay, v.scrolls, closeAt
+	r.addon.pageAt.id, r.addon.pageAt.lay, r.addon.pageAt.scrolls = v.id, lay, v.scrolls
+	r.addon.pageAt.bar = chips
+	r.addon.pageAt.close, r.addon.pageAt.held, r.addon.pageAt.full = closeAt, v.held, v.full
 	r.zmu.Unlock()
 }
 
@@ -50,10 +72,18 @@ func (r *renderer) addonPillAt(s scene) image.Rectangle {
 	if line == "" || s.addonPage == nil {
 		return image.Rectangle{}
 	}
-	bar, closeAt, _ := r.addonPageRooms()
+	bar, closeAt, _ := r.addonPageRoomsFor(s.addonPage.full)
 	w, pad := r.width(r.tiny, line), r.s(14)
-	right := closeAt.Min.X - r.s(16)
+	right := closeAt.Min.X - r.s(14)
+	if s.addonPage.held {
+		right = r.w - r.s(cardInBase)
+	}
 	top := bar.Min.Y + (bar.Dy()-r.s(28))/2
+	if s.addonPage.full {
+		// Beside the way out, over the scene, as there is no bar to put it in.
+		full, _ := r.addonFullRooms()
+		top = full.Min.Y + (full.Dy()-r.s(28))/2
+	}
 	return image.Rect(right-w-2*pad, top, right, top+r.s(28))
 }
 
@@ -115,8 +145,13 @@ func (r *renderer) addonClear(s scene) {
 }
 
 // openAddon puts the add-on's page up: the drawer goes, and the page is drawn once nothing more pressing
-// is up.
+// is up. Ignored while another add-on holds the screen.
 func (d *Display) openAddon(id, name string) {
+	if h := addonHost(); h != nil {
+		if held := h.Holding(); held != "" && held != id {
+			return
+		}
+	}
 	d.mu.Lock()
 	if d.addon.page != id {
 		d.addon.scrolls = [maxSceneLists]int{}
@@ -128,6 +163,22 @@ func (d *Display) openAddon(id, name string) {
 	d.wake()
 }
 
+// holdAddon puts the add-on's page up with the screen held on it: settings, any settings PIN pad, the
+// Wi-Fi page, the drawer and the apps popup are closed so the held page takes the screen at once, under
+// only a call, a ring, the setup page's let-in, a network sign-in, a critical notification or a voice turn.
+func (d *Display) holdAddon(id, name string) {
+	closePIN()
+	d.mu.Lock()
+	if d.addon.page != id {
+		d.addon.scrolls = [maxSceneLists]int{}
+	}
+	d.addon.page, d.addon.name, d.addon.touched = id, name, time.Now()
+	d.sheet, d.wifiOpen, d.drawer, d.drawerPick, d.appsPop, d.dashNight = false, false, false, "", false, false
+	d.mu.Unlock()
+	slog.Info("add-on holding the screen", "addon", id)
+	d.wake()
+}
+
 // addonScene fills in the add-on's page, when one is up and nothing that comes before it has the screen;
 // called before the deck, the custom screens and the dashboard, which it comes before.
 func (d *Display) addonScene(s *scene, now time.Time) {
@@ -135,10 +186,26 @@ func (d *Display) addonScene(s *scene, now time.Time) {
 	if h == nil {
 		return
 	}
+	if heldID := h.Holding(); heldID != "" {
+		if !s.pin.forAsk {
+			s.pin = pinView{}
+		}
+		s.bt.Pairing = false
+		s.showWifi, s.qrscan, s.camtest = false, nil, nil
+		s.showSheet, s.showDrawer, s.appsPop = false, false, false
+		s.showCamera, s.showAlert, s.showCalendar = false, false, false
+		s.showWeather, s.showRadar, s.showCast, s.showCastAsk = false, false, false, false
+		over := s.callPageUp() || s.ring.any() || s.pin.open || s.setupAsking || s.portal != nil || s.redClockFace() || s.phase != "idle"
+		if over {
+			return
+		}
+		s.addonPage = d.addonPageNow(h, heldID, addonName(heldID))
+		return
+	}
 	over := s.showSheet || s.showDrawer || s.showCamera || s.showWifi || s.showAlert || s.showCalendar ||
 		s.showWeather || s.showRadar || s.bt.Pairing || s.showCast || s.showVideo || s.showVideoAsk || s.setupAsking ||
-		s.pin.open || s.ring.any() || s.callPageUp() || s.camtest != nil || s.qrscan != nil || s.redClockFace() ||
-		s.phase != "idle"
+		s.portal != nil || s.pin.open || s.ring.any() || s.callPageUp() || s.camtest != nil || s.qrscan != nil ||
+		s.redClockFace() || s.phase != "idle"
 	d.mu.Lock()
 	id, name, touched := d.addon.page, d.addon.name, d.addon.touched
 	d.mu.Unlock()
@@ -178,9 +245,16 @@ func (d *Display) addonCardScene(s *scene, clock bool) {
 }
 
 // addonCovered takes the page out of a frame whose setup page's question or video turned out, once the
-// frame had looked further, to be over it.
+// frame had looked further, to be over it. When the add-on holds the screen, only the setup page's
+// question or a network sign-in covers it.
 func (d *Display) addonCovered(s *scene) {
-	if s.addonPage == nil || !(s.setupAsking || s.showVideo || s.showVideoAsk) {
+	if s.addonPage == nil {
+		return
+	}
+	if s.addonPage.held {
+		s.showVideo, s.showVideoAsk = false, false
+	}
+	if !(s.setupAsking || s.portal != nil || s.showVideo || s.showVideoAsk) {
 		return
 	}
 	s.addonPage = nil
@@ -189,9 +263,36 @@ func (d *Display) addonCovered(s *scene) {
 	d.mu.Unlock()
 }
 
-// addonRows is the drawer's Add-ons tab: each running add-on that has a page, to open it.
+// addonHeldSuppress keeps non-critical cards, reminders, announcements and pop-ups off the screen
+// whenever an add-on holds it (including over the red night clock, where s.addonPage was left nil and an
+// unsuppressed reminder or announcement would otherwise knock redClockFace off and fall through to the
+// unheld day clock); critical notifications and the setup let-in notice stay over it.
+func (d *Display) addonHeldSuppress(s *scene) {
+	h := addonHost()
+	heldID := ""
+	if h != nil {
+		heldID = h.Holding()
+	}
+	if (s.addonPage == nil || !s.addonPage.held) && heldID == "" {
+		return
+	}
+	s.announceRecording, s.showAnnouncement = false, false
+	s.showReminder, s.popup = false, nil
+	if !keptOverHeld(s.notification) {
+		s.showNotification = false
+	}
+	if s.addonPage == nil && heldID != "" {
+		over := s.callPageUp() || s.ring.any() || s.pin.open || s.setupAsking || s.portal != nil || s.redClockFace() || s.phase != "idle"
+		if !over {
+			s.addonPage = d.addonPageNow(h, heldID, addonName(heldID))
+		}
+	}
+}
+
+// addonRows is the drawer's Add-ons tab: each running add-on that has a page, to open it, but those that
+// leave their tile out (drawerTiles).
 func addonRows() ([]settingRow, string) {
-	tiles := addonTiles()
+	tiles := drawerTiles()
 	if len(tiles) == 0 {
 		return nil, tr("drawer_no_addons")
 	}
@@ -217,6 +318,31 @@ func (d *Display) addonTileTap(id string) {
 
 // addonLiftNight lifts the night light for a page somebody asked for, as a long press does.
 func (d *Display) addonLiftNight() { d.liftNightLight("an add-on's page somebody asked for") }
+
+func (d *Display) addonClearIdleDim(now time.Time) {
+	d.mu.Lock()
+	was := d.idleDimmed
+	d.idleDimmed = false
+	d.dimAskedAt = time.Time{}
+	d.usedAt = now
+	d.mu.Unlock()
+	if !was {
+		return
+	}
+	if d.dimSensor != nil {
+		d.dimSensor.Set(false)
+	}
+	d.relight(true)
+}
+
+func (d *Display) panelBusyNow(now time.Time) (string, bool) {
+	d.mu.Lock()
+	phase := d.view.Phase
+	upd := d.updateShown(now)
+	d.mu.Unlock()
+	inCall := phone.Get().State().Phase != phone.Idle
+	return phase, inCall || d.ringing(now).any() || coverClosed() || upd || d.firstRunActive()
+}
 
 // addonBackEdge is how near the left edge a swipe right starts to be the back gesture: where a swipe in
 // opens the dashboard from the clock.

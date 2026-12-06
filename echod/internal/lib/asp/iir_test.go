@@ -207,17 +207,28 @@ func TestTheCannoliDriverEQIsTheSpeakerVendors(t *testing.T) {
 	dir := cannoliDir(t, []iirSection{flat}, nil)
 	writeIIR(t, filepath.Join(dir, "GSE_"+Cannoli.IIR), []iirSection{gainSection(-6)})
 	idme := filepath.Join(t.TempDir(), "speaker_vendor")
-	was := SpeakerVendor
-	SpeakerVendor = idme
-	t.Cleanup(func() { SpeakerVendor = was })
+	mix := filepath.Join(t.TempDir(), "spk_vendor_mix")
+	was, wasMix := SpeakerVendor, SpeakerVendorMix
+	SpeakerVendor, SpeakerVendorMix = idme, mix
+	t.Cleanup(func() { SpeakerVendor, SpeakerVendorMix = was, wasMix })
 
-	for _, c := range []struct{ vendor, want string }{
-		{"gse\n", "GSE_" + Cannoli.IIR},
-		{"GTK", Cannoli.IIR}, // no file of its own: the default
-		{"../GSE", Cannoli.IIR},
-		{"", Cannoli.IIR},
+	for _, c := range []struct{ vendor, mix, want string }{
+		{"gse\n", "", "GSE_" + Cannoli.IIR},
+		{"GTK", "", Cannoli.IIR}, // no file of its own: the default
+		{"../GSE", "", Cannoli.IIR},
+		{"", "", Cannoli.IIR},
+		// The Echo Dot 4th gen's: an empty speaker_vendor, the vendor beside its driver, each ending in a NUL.
+		{"\x00", "FullRange:GSE\x00", "GSE_" + Cannoli.IIR},
+		{"\x00", "FullRange:GTK\x00", Cannoli.IIR},
+		{"\x00", "Woofer:GSE\x00", Cannoli.IIR},
+		{"\x00", "GSE\x00", Cannoli.IIR},
+		{"\x00", "FullRange:../GSE\x00", Cannoli.IIR},
+		{"GTK\x00", "FullRange:GSE\x00", Cannoli.IIR}, // speaker_vendor says, so it decides
 	} {
 		if err := os.WriteFile(idme, []byte(c.vendor), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(mix, []byte(c.mix), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		tun, err := LoadSet(dir, Cannoli)
@@ -225,8 +236,26 @@ func TestTheCannoliDriverEQIsTheSpeakerVendors(t *testing.T) {
 			t.Fatal(err)
 		}
 		if tun.DriverFile() != c.want {
-			t.Errorf("speaker vendor %q loaded %s, want %s", c.vendor, tun.DriverFile(), c.want)
+			t.Errorf("speaker vendor %q, mix %q loaded %s, want %s", c.vendor, c.mix, tun.DriverFile(), c.want)
 		}
+	}
+	os.Remove(mix)
+
+	// Mainline kernels without /proc/idme expose speaker_vendor via device tree (NUL-terminated).
+	dt := filepath.Join(t.TempDir(), "value")
+	wasDT := SpeakerVendorDT
+	SpeakerVendor = filepath.Join(t.TempDir(), "missing")
+	SpeakerVendorDT = dt
+	t.Cleanup(func() { SpeakerVendorDT = wasDT })
+	if err := os.WriteFile(dt, []byte("gse\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tun, err := LoadSet(dir, Cannoli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tun.DriverFile() != "GSE_"+Cannoli.IIR {
+		t.Errorf("DT speaker vendor loaded %s, want GSE_%s", tun.DriverFile(), Cannoli.IIR)
 	}
 }
 
@@ -370,7 +399,7 @@ func TestTheCannoliLimitersThrottleAsFireOSDoes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := c.comp.(*limited)
+	l := c.comp.(ceilingTester)
 	ceil := func() string {
 		var s []string
 		for _, v := range l.ceilingsDB() {
@@ -412,7 +441,7 @@ func TestTheCannoliLimitersThrottleAsFireOSDoes(t *testing.T) {
 	if c, err = tun.Chain(1024); err != nil {
 		t.Fatal(err)
 	}
-	l = c.comp.(*limited)
+	l = c.comp.(ceilingTester)
 	c.Volume(0.3)
 	c.Throttle(3)
 	if got := ceil(); got != "-0.10 -2.00 -1.00 -1.00 -1.00" {
@@ -463,4 +492,10 @@ func TestTheCannoliKeepsHeadroomForUltrasound(t *testing.T) {
 	if _, ok := tun.UltrasoundLevel(0.5); ok {
 		t.Error("a tuning without the table says it keeps headroom")
 	}
+}
+
+// ceilingTester is either of the Echo Dot 5th gen's limiter stages, ours or the vendor's, as the tests
+// read their ceilings.
+type ceilingTester interface {
+	ceilingsDB() []float64
 }

@@ -26,7 +26,7 @@ import (
 // interface listing.
 func (d *Display) gather(s scene, restartArm time.Time) settings {
 	d.mu.Lock()
-	st := settings{cat: d.cat, picker: d.picker, cardScroll: d.cardScroll, pickScroll: d.pickScroll, checking: d.checking, colors: d.colors, folder: d.folder, brightness: d.ceiling, auto: d.autoOn, now: s.now, restartArm: restartArm, forgetArm: d.forgetArm}
+	st := settings{cat: d.cat, picker: d.picker, cardScroll: d.cardScroll, pickScroll: d.pickScroll, checking: d.checking, colors: d.colors, folder: d.folder, brightness: d.ceiling, auto: d.autoOn, now: s.now, restartArm: restartArm, forgetArm: d.forgetArm, forgetInAddr: d.forgetInAddr, forgetInArm: d.forgetInArm}
 	d.mu.Unlock()
 	if st.brightness == 0 {
 		st.brightness = config.DefaultScreenBrightness
@@ -70,6 +70,11 @@ func (d *Display) gather(s scene, restartArm time.Time) settings {
 	st.address = address()
 	if !wifi.Available() {
 		st.wifi = st.address
+		if st.address != "" && st.address != "-" {
+			st.wifiName = tr("wifi_connected")
+		} else {
+			st.wifiName = tr("not_connected")
+		}
 	}
 	st.sendspin = sendspin.Get().Enabled()
 	st.insecureTLS = c.Diag.InsecureTLS

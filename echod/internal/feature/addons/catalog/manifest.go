@@ -38,6 +38,16 @@ type Manifest struct {
 	Page string `json:"page,omitempty"`
 
 	MemoryMB int `json:"memory_mb"`
+	// TmpMB, when positive, asks for a dedicated tmpfs of this many megabytes at
+	// /run/techo5-addons/<id>/tmp (named in TECHO5_ADDON_TMP), emptied whenever the add-on stops.
+	TmpMB int `json:"tmp_mb,omitempty"`
+
+	// Drawer false ("page1") leaves the add-on's tile out of the drawer's Add-ons tab: an add-on whose
+	// page is only ever brought up by a command or an event, as a picker in a voice flow is, and is
+	// clutter the rest of the time. It still runs, answers its commands and entities, and its page
+	// opens when it brings it up; the setup page lists it as any other. Only with the screen
+	// capability, and its catalog entry says the same (Version.Drawer).
+	Drawer *bool `json:"drawer,omitempty"`
 
 	// API is the add-on API level it speaks (pkg/addonapi), 0 for none: with one, the daemon makes it a
 	// socket and names it in TECHO5_ADDON_API. Capabilities are what it uses of the API, each a line on
@@ -49,6 +59,17 @@ type Manifest struct {
 	Commands     []addonapi.Command `json:"commands,omitempty"`
 	Settings     *addonapi.Settings `json:"settings,omitempty"`
 	Entities     []addonapi.Entity  `json:"entities,omitempty"`
+
+	// HARead is what it reads from Home Assistant with ha.read: entity ids, or an entity's attribute as
+	// entity:attribute. HACall is the actions it may ask Home Assistant to run with ha.call. Both are
+	// listed in its catalog entry too, and named on the consent screen.
+	HARead []string `json:"ha_read,omitempty"`
+	HACall []string `json:"ha_call,omitempty"`
+
+	// Libraries are the folders it asks for with library.read (library1), each a use the owner gives a
+	// folder of a network library for; listed in its catalog entry too, and named on the consent
+	// screen.
+	Libraries []addonapi.LibraryUse `json:"libraries,omitempty"`
 }
 
 // maxManifest is a sanity bound on addon.json: a few hundred bytes for most, a few kilobytes for one
@@ -83,6 +104,12 @@ func (m Manifest) Valid() error {
 		return fmt.Errorf("addon.json: the command %q is not a plain program name", m.Command[0])
 	case m.MemoryMB <= 0:
 		return errors.New("addon.json: no memory use")
+	case m.TmpMB < 0 || m.TmpMB > MaxTmpMB:
+		return fmt.Errorf("addon.json: tmp_mb %d is not between 0 and %d", m.TmpMB, MaxTmpMB)
+	case m.TmpMB > 0 && m.Root:
+		return errors.New("addon.json: an add-on running as root does not use tmp_mb")
+	case Hidden(m.Drawer) && !slices.Contains(m.Capabilities, addonapi.CapScreen):
+		return errors.New(`addon.json: "drawer": false is for an add-on with a page (the screen capability)`)
 	}
 	for _, a := range append(append([]string(nil), m.Command[1:]...), m.Args...) {
 		if strings.ContainsRune(a, 0) {
@@ -137,6 +164,10 @@ func (m Manifest) Matches(id string, v Version, arch string) error {
 		return fmt.Errorf("addon.json is for %s, not %s", m.Version, v.Version)
 	case m.Root != v.Root:
 		return errors.New("addon.json and the catalog differ on whether it runs as root")
+	case m.TmpMB != v.TmpMB:
+		return fmt.Errorf("addon.json asks for %d MB of scratch memory, and the catalog lists %d", m.TmpMB, v.TmpMB)
+	case Hidden(m.Drawer) != Hidden(v.Drawer):
+		return errors.New("addon.json and the catalog differ on whether its tile is in the drawer")
 	case !Same(m.Ports, v.Ports):
 		return errors.New("addon.json asks for other ports than the catalog lists")
 	case m.API != v.API:
@@ -150,6 +181,14 @@ func (m Manifest) Matches(id string, v Version, arch string) error {
 	case !sameSet(addonapi.EntityRefs(m.Entities), v.Entities):
 		return fmt.Errorf("addon.json declares other entities (%s) than the catalog lists (%s)",
 			listOrNone(addonapi.EntityRefs(m.Entities)), listOrNone(v.Entities))
+	case !sameSet(m.HARead, v.HARead):
+		return fmt.Errorf("addon.json reads other things from Home Assistant (%s) than the catalog lists (%s)",
+			listOrNone(m.HARead), listOrNone(v.HARead))
+	case !sameSet(m.HACall, v.HACall):
+		return fmt.Errorf("addon.json calls other Home Assistant actions (%s) than the catalog lists (%s)",
+			listOrNone(m.HACall), listOrNone(v.HACall))
+	case !slices.Equal(m.Libraries, v.Libraries):
+		return errors.New("addon.json asks for other library folders than the catalog lists")
 	}
 	names := slices.Sorted(slices.Values(m.Files))
 	if pinned := FileNames(v.FilesFor(arch)); !slices.Equal(names, pinned) {
@@ -189,7 +228,8 @@ func (m Manifest) PageFor(host string) string {
 // that name is. A declaration without its capability would be drawn or offered while every request for
 // it is refused; a capability without its declaration would be a consent line for nothing.
 func (m Manifest) validAPI() error {
-	declares := len(m.Capabilities) > 0 || len(m.Commands) > 0 || m.Settings != nil || len(m.Entities) > 0
+	declares := len(m.Capabilities) > 0 || len(m.Commands) > 0 || m.Settings != nil || len(m.Entities) > 0 ||
+		len(m.HARead) > 0 || len(m.HACall) > 0 || len(m.Libraries) > 0
 	switch {
 	case m.API == 0 && declares:
 		return errors.New("addon.json: it declares capabilities, commands, settings or entities without \"api\"")
@@ -212,6 +252,21 @@ func (m Manifest) validAPI() error {
 		return errors.New("addon.json: settings are declared with the settings capability, and only with it")
 	case has(addonapi.CapEntities) != (len(m.Entities) > 0):
 		return errors.New("addon.json: entities are declared with the entities capability, and only with it")
+	case has(addonapi.CapHARead) != (len(m.HARead) > 0):
+		return errors.New("addon.json: ha_read is listed with the ha.read capability, and only with it")
+	case has(addonapi.CapHACall) != (len(m.HACall) > 0):
+		return errors.New("addon.json: ha_call is listed with the ha.call capability, and only with it")
+	case has(addonapi.CapLibraryRead) != (len(m.Libraries) > 0):
+		return errors.New("addon.json: libraries are listed with the library.read capability, and only with it")
+	}
+	if err := addonapi.ValidLibraryUses(m.Libraries); err != nil {
+		return fmt.Errorf("addon.json: %w", err)
+	}
+	if err := addonapi.ValidHARead(m.HARead); err != nil {
+		return fmt.Errorf("addon.json: %w", err)
+	}
+	if err := addonapi.ValidHACall(m.HACall); err != nil {
+		return fmt.Errorf("addon.json: %w", err)
 	}
 	if err := addonapi.ValidCommands(m.Commands); err != nil {
 		return fmt.Errorf("addon.json: %w", err)
@@ -223,6 +278,11 @@ func (m Manifest) validAPI() error {
 	}
 	if err := addonapi.ValidEntities(m.Entities); err != nil {
 		return fmt.Errorf("addon.json: %w", err)
+	}
+	if has(addonapi.CapScreenHold) && len(m.Commands) == 0 && !slices.ContainsFunc(m.Entities, func(e addonapi.Entity) bool {
+		return e.Domain == addonapi.DomainSwitch
+	}) {
+		return fmt.Errorf("addon.json: %s needs a command or a switch entity, so Home Assistant can turn it on and off", addonapi.CapScreenHold)
 	}
 	// A command's button and an entity share the add-on's object ids in Home Assistant
 	// (addon_<id>_<name>), so a name may be one or the other.
@@ -248,8 +308,36 @@ func ValidCapabilities(caps []string) error {
 			return fmt.Errorf("the capability %s is named twice", c)
 		}
 	}
+	// The words said are given with the voice events, never on their own.
+	if slices.Contains(caps, addonapi.CapVoiceTranscripts) && !slices.Contains(caps, addonapi.CapVoiceEvents) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapVoiceTranscripts, addonapi.CapVoiceEvents)
+	}
+	// Holding the screen holds the add-on's page, in answer to Home Assistant.
+	if slices.Contains(caps, addonapi.CapScreenHold) {
+		if !slices.Contains(caps, addonapi.CapScreen) {
+			return fmt.Errorf("the capability %s needs %s", addonapi.CapScreenHold, addonapi.CapScreen)
+		}
+		if !slices.Contains(caps, addonapi.CapCommands) && !slices.Contains(caps, addonapi.CapEntities) {
+			return fmt.Errorf("the capability %s needs %s or %s", addonapi.CapScreenHold, addonapi.CapCommands, addonapi.CapEntities)
+		}
+	}
+	if slices.Contains(caps, addonapi.CapPanel) && !slices.Contains(caps, addonapi.CapScreen) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapPanel, addonapi.CapScreen)
+	}
+	if slices.Contains(caps, addonapi.CapScreenFull) && !slices.Contains(caps, addonapi.CapScreen) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapScreenFull, addonapi.CapScreen)
+	}
+	// A whole-screen page has no name bar, so its × and the swipe down are its only way out; a hold takes
+	// both away, which would leave a page that names nobody and cannot be left.
+	if slices.Contains(caps, addonapi.CapScreenFull) && slices.Contains(caps, addonapi.CapScreenHold) {
+		return fmt.Errorf("the capability %s cannot go with %s", addonapi.CapScreenFull, addonapi.CapScreenHold)
+	}
 	return nil
 }
+
+// Hidden is whether a drawer setting (Manifest.Drawer, Version.Drawer) leaves the tile out: only an
+// explicit false does.
+func Hidden(drawer *bool) bool { return drawer != nil && !*drawer }
 
 // sameSet is whether two lists hold the same names, in any order.
 func sameSet(a, b []string) bool {

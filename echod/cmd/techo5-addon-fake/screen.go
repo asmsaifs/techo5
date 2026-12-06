@@ -32,6 +32,21 @@ func (f fakeScreen) Open(id string) {
 	f.d.srv.Shown(id, addonapi.OnPage, true)
 }
 
+func (f fakeScreen) Hold(id string) {
+	f.d.say("brings the page up and holds the screen on it (type unhold to end the hold)")
+	f.d.srv.Shown(id, addonapi.OnPage, true)
+	if sc, ok := f.d.srv.Scene(id, addonapi.OnPage); ok {
+		f.d.drawScene(addonapi.OnPage, sc)
+	}
+}
+
+func (f fakeScreen) Release(id string) {
+	f.d.say("lets its hold on the screen go")
+	if sc, ok := f.d.srv.Scene(id, addonapi.OnPage); ok {
+		f.d.drawScene(addonapi.OnPage, sc)
+	}
+}
+
 func (f fakeScreen) Close(id string) {
 	f.d.say("puts the page away")
 	f.d.srv.Shown(id, addonapi.OnPage, false)
@@ -77,7 +92,12 @@ func (d *fake) drawScene(on string, sc serve.Scene) {
 	if d.draw.to == "" {
 		return
 	}
-	img, err := display.RenderAddonScene(d.draw.size, d.name, on, sc.Root,
+	d.drawMu.Lock()
+	defer d.drawMu.Unlock()
+	held := on == addonapi.OnPage && d.srv.Holding() == d.id
+	g, _ := d.srv.Grant(d.id)
+	full := on == addonapi.OnPage && g.Has(addonapi.CapScreenFull)
+	img, err := display.RenderAddonScenePage(d.draw.size, d.name, on, held, full, sc.Root,
 		func(b *addonapi.Block) ([]byte, string, bool) { return d.srv.Image(d.id, b) }, d.timerLeft)
 	if err != nil {
 		d.say("the %s could not be drawn: %v", on, err)
@@ -109,7 +129,7 @@ func (d *fake) timerLeft(id string) (time.Duration, time.Duration, bool) {
 }
 
 func countBlocks(b addonapi.Block) int {
-	n := 1
+	n := 1 + len(b.Bar)
 	for _, c := range b.Children {
 		n += countBlocks(c)
 	}
@@ -149,7 +169,8 @@ func (d *fake) screenKeys(verb, rest string) {
 			d.say("touch takes the id of a button or a chip on the %s in view: touch ID [page|card]", on)
 		}
 	case "change":
-		// A tap on a stepper's − or + (the number it makes it) or on a toggle (on or off).
+		// A tap on a stepper's − or + (the number it makes it), on a toggle (on or off) or on one of page
+		// dots (the dot's number, from 0).
 		on := arg(2, addonapi.OnPage)
 		sc, _ := d.srv.Scene(d.id, on)
 		var v any
@@ -164,7 +185,7 @@ func (d *fake) screenKeys(verb, rest string) {
 			}
 		}
 		if len(args) == 0 || v == nil || !d.srv.Change(d.id, on, args[0], sc.Rev, v) {
-			d.say("change takes a stepper's id and a number, or a toggle's and on or off, on the %s in view: change ID VALUE [page|card]", on)
+			d.say("change takes a stepper's id and a number, a toggle's and on or off, or page dots' and a dot's number, on the %s in view: change ID VALUE [page|card]", on)
 		}
 	case "swipe":
 		if !d.srv.Swipe(d.id, arg(0, "")) {
@@ -184,9 +205,19 @@ func (d *fake) screenKeys(verb, rest string) {
 	case "dismiss":
 		d.srv.DismissCard(d.id)
 	case "close":
+		if d.srv.Holding() == d.id {
+			d.say("the add-on holds the screen: the name bar has no way out (type unhold to end the hold)")
+			return
+		}
 		// The name bar's way out: the page goes, and what an earlier tap allowed is used up.
 		d.srv.Left(d.id)
 		fakeScreen{d}.Close(d.id)
+	case "unhold":
+		if d.srv.ReleaseScreen(d.id) == "" {
+			d.say("the add-on is not holding the screen")
+			return
+		}
+		d.say("ended the add-on's hold on the screen, as holding both volume buttons or the setup page does")
 	case "scene":
 		on := arg(0, addonapi.OnPage)
 		sc, ok := d.srv.Scene(d.id, on)

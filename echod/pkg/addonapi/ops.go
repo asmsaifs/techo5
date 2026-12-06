@@ -43,9 +43,10 @@ const (
 	// MediaPlayEvery.
 	MediaPlayBurst = 3
 	MediaPlayEvery = 30 * time.Second
-	// MaxURL and MaxTitle bound a media.play.
-	MaxURL   = 2048
-	MaxTitle = 100
+	// MaxURL, MaxTitle and MaxMediaStartMs bound a media.play.
+	MaxURL          = 2048
+	MaxTitle        = 100
+	MaxMediaStartMs = int64((24 * time.Hour) / time.Millisecond)
 	// MediaPositionEvery is the most often a media.state event says only that the position moved:
 	// a change of state is said at once (within MediaCoalesce), a playing track's position at most this
 	// often.
@@ -164,10 +165,12 @@ const (
 )
 
 // MediaPlay is media.play: a video full screen, or audio on the speaker, from an http(s) address.
+// StartMs, for a video with a length, begins playback that many milliseconds in (0..MaxMediaStartMs).
 type MediaPlay struct {
-	URL   string `json:"url"`
-	Kind  string `json:"kind"`
-	Title string `json:"title,omitempty"`
+	URL     string `json:"url"`
+	Kind    string `json:"kind"`
+	Title   string `json:"title,omitempty"`
+	StartMs int64  `json:"start_ms,omitempty"`
 }
 
 // MediaStarted is media.play's answer: the id the media.state events of what it started carry.
@@ -297,9 +300,9 @@ type ScenePatch struct {
 	Block Block  `json:"block"`
 }
 
-// ImagePut is image.put: a JPEG or a PNG under a name, which a scene's image block shows by that name
-// (Block.Name). It is kept in RAM only, counted toward the add-on's MaxImageBudget, until image.drop,
-// another put of the name, or the add-on's last connection closing.
+// ImagePut is image.put: a JPEG, a PNG or a WebP under a name, which a scene's image block shows by that
+// name (Block.Name). It is kept in RAM only, counted toward the add-on's MaxImageBudget, until
+// image.drop, another put of the name, or the add-on's last connection closing.
 type ImagePut struct {
 	Name string `json:"name"`
 	Data []byte `json:"data"`
@@ -327,15 +330,15 @@ type TouchEvent struct {
 
 // ChangeEvent is a tap that changed one of the add-on's blocks on the screen itself, by its id, on its page
 // or its card, and what it made it (Value): a stepper's number (a float64, held to its range), a toggle's
-// on or off (a bool). The device shows it at once; the add-on may patch the block to set it otherwise, as
-// it would any block.
+// on or off (a bool), the dot of page dots now lit (a float64, a whole number from 0). The device shows it
+// at once; the add-on may patch the block to set it otherwise, as it would any block.
 type ChangeEvent struct {
 	ID    string `json:"id"`
 	On    string `json:"on"`
 	Value any    `json:"value"`
 }
 
-// Number is a stepper's new number, and whether Value is one.
+// Number is a stepper's new number, or the dot of page dots now lit, and whether Value is one.
 func (e ChangeEvent) Number() (float64, bool) {
 	v, ok := e.Value.(float64)
 	return v, ok
@@ -353,12 +356,116 @@ type SwipeEvent struct {
 	Direction string `json:"direction"`
 }
 
-// ScreenStateEvent is the add-on's page coming into view or going out of it (Shown), so an add-on knows
-// when its page is seen, or its card swiped away by the owner (On is OnCard, Dismissed true): it is
-// gone, and comes back only with the next scene.set for the card. Of the card nothing else is said, as
-// when it is in view would tell an add-on when somebody is looking at the clock.
+// ScreenStateEvent is the add-on's page coming into view or going out of it (Shown), whether it holds
+// the screen on its page (Held, from screen.hold until screen.release, screen.close, or the owner
+// ending the hold with the volume buttons or on the setup page), or its card swiped away by the owner
+// (On is OnCard, Dismissed true): it is gone, and comes back only with the next scene.set for the card.
+// Of the card nothing else is said, as when it is in view would tell an add-on when somebody is looking
+// at the clock.
 type ScreenStateEvent struct {
 	On        string `json:"on"`
 	Shown     bool   `json:"shown"`
+	Held      bool   `json:"held,omitempty"`
 	Dismissed bool   `json:"dismissed,omitempty"`
+}
+
+// Voice states, a voice event's State: the phases of a turn as the screen's cue follows them.
+const (
+	VoiceListening = "listening"
+	VoiceThinking  = "thinking"
+	VoiceReplying  = "replying"
+	VoiceIdle      = "idle"
+)
+
+// MaxVoiceText is the most characters of the words heard, and of the reply, a voice event carries: as
+// many as the device's own esphome.techo5_voice event gives Home Assistant.
+const MaxVoiceText = 1000
+
+// VoiceEvent is a voice event's data, and voice.status's answer: the phase the device's voice is in.
+// Heard and Reply are only ever given to an add-on granted voice.transcripts, and only while the device
+// sends Home Assistant the words too (its Send voice text switch); voice.status never has them. They are
+// the turn's words so far: Heard once the words are known, Reply once the answer has come.
+type VoiceEvent struct {
+	State string `json:"state"`
+	Heard string `json:"heard,omitempty"`
+	Reply string `json:"reply,omitempty"`
+}
+
+// Panel kinds, reasons, touch phases, and key names for direct panel handoff (panel.take).
+const (
+	PanelDRM   = "drm"
+	PanelFBDev = "fbdev"
+
+	PanelReasonAddon     = "addon"
+	PanelReasonGesture   = "gesture"
+	PanelReasonButtons   = "buttons"
+	PanelReasonVoice     = "voice"
+	PanelReasonPreempted = "preempted"
+	PanelReasonDevice    = "device"
+
+	PanelTouchDown   = "down"
+	PanelTouchMove   = "move"
+	PanelTouchUp     = "up"
+	PanelTouchCancel = "cancel"
+
+	PanelKeyBack = "back"
+
+	PanelAudioRate     = 48000
+	PanelAudioChannels = 2
+)
+
+// PanelLease is panel.take's answer: the panel the daemon handed over, its geometry and rotation into
+// the device's upright frame, and the Unix stream socket in the add-on's folder that takes 48 kHz
+// stereo S16_LE PCM through the device's speaker while the panel is held.
+type PanelLease struct {
+	Kind       string `json:"kind"`
+	Device     string `json:"device"`
+	RenderNode string `json:"render_node,omitempty"`
+	Connector  string `json:"connector,omitempty"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	// Rotation into the upright visible frame: for "drm", the Wayland wl_output transform (270 on
+	// portrait Echo Show 5/8, 90 on Lenovo ThinkSmart View, 0 on landscape panels); for "fbdev", the
+	// clockwise rotation in degrees (90 for Xorg Rotate "CW" on portrait Echo Show 5/8, 0 on Spot).
+	Rotation    int          `json:"rotation"`
+	AudioSocket string       `json:"audio_socket,omitempty"`
+	AudioRate   int          `json:"audio_rate,omitempty"`
+	AudioCh     int          `json:"audio_channels,omitempty"`
+	Inputs      []PanelInput `json:"inputs,omitempty"`
+}
+
+// PanelInput is a paired Bluetooth controller or keyboard event node lent to the add-on while it owns
+// the panel.
+type PanelInput struct {
+	Path string `json:"path"`
+	Name string `json:"name,omitempty"`
+	Kind string `json:"kind,omitempty"`
+}
+
+// PanelInputs is panel.input: the full list of external input nodes currently lent to the add-on
+// whenever a paired controller or keyboard connects or disconnects while the panel is held.
+type PanelInputs struct {
+	Inputs []PanelInput `json:"inputs"`
+}
+
+// PanelState is panel.state: whether the add-on owns the panel now, and when false, why it ended.
+type PanelState struct {
+	Active bool   `json:"active"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// PanelTouch is panel.touch: one finger's movement in the upright visible frame (0..VisibleW-1 by
+// 0..VisibleH-1) while the add-on owns the panel. ID (0..9) identifies each simultaneous finger from
+// "down" through "up" or "cancel" (0 for a single finger).
+type PanelTouch struct {
+	ID    int    `json:"id"`
+	Phase string `json:"phase"`
+	X     int    `json:"x"`
+	Y     int    `json:"y"`
+}
+
+// PanelKey is panel.key: a hardware button mapped for the add-on while it owns the panel ("back" on a
+// short tap of the Action button).
+type PanelKey struct {
+	Key string `json:"key"`
 }

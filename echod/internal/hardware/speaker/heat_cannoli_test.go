@@ -1,4 +1,4 @@
-//go:build dot && cannoli
+//go:build dot && cannoli && !brownie
 
 package speaker
 
@@ -67,5 +67,25 @@ func TestHeatReadsTheKernelsZones(t *testing.T) {
 	write("sys/class/thermal/cooling_device1/cur_state", "2")
 	if _, cooler = readHeat(); cooler != 2 {
 		t.Errorf("the audio cooler reads %d", cooler)
+	}
+}
+
+// Mainline Linux exposes cpu-thermal in place of the stock 5.4 soc_max / cpu_virtual zones.
+func TestHeatFallsBackToMainlineCPUThermal(t *testing.T) {
+	var h heatState
+	for _, c := range []struct {
+		temp int
+		want int
+	}{
+		{60000, 0},
+		{92000, 1},
+		{94500, 2},
+		{92500, 2}, // inside 94.0's 1.9 C hysteresis
+		{92000, 1},
+		{90000, 0},
+	} {
+		if got := h.update(map[string]int{"cpu-thermal": c.temp}, -1); got != c.want {
+			t.Errorf("cpu-thermal %d: state %d, want %d", c.temp, got, c.want)
+		}
 	}
 }

@@ -154,6 +154,7 @@ func (d *Display) dashboardAsked(up bool) {
 func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 	f := dashboard.Get()
 	mode := f.Mode()
+	holding := addonHoldingNow()
 	d.mu.Lock()
 	if (d.dash || d.streamDeck) && !d.dashHeld && dashForgotten(d.dashTouched) {
 		d.dash, d.streamDeck = false, false
@@ -162,7 +163,7 @@ func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 		d.dashNight = false
 	}
 	asked, deckAsked := d.dash, d.streamDeck
-	overNight := d.dash && d.dashNight
+	overNight := !holding && d.dash && d.dashNight
 	// Under the red night clock a dashboard is not seen: one not opened from the night screen is put
 	// by rather than fetched and redrawn all night for nobody.
 	hidden := s.redClock && !overNight
@@ -171,7 +172,7 @@ func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 
 	free := s.phase == "idle" && !sheetOrDrawer && !hidden &&
 		!s.showCamera && !s.showWeather && !s.showRadar && !s.showCalendar && !s.showDeck && s.custom.name == "" && !s.showWifi && !s.bt.Pairing &&
-		s.addonPage == nil
+		s.addonPage == nil && !holding
 	// The deck is its own page, whatever the dashboard's mode: asked for by a swipe from the right, or
 	// standing in for the clock. A dashboard that was asked for by hand wins over an idle deck, and an
 	// idle deck over an idle dashboard.
@@ -437,7 +438,7 @@ func (d *Display) tileHeld() {
 	d.mu.Lock()
 	dr := &d.dashDrag
 	t := dr.tile
-	held := dr.down && !dr.moved && !dr.sliding && !dr.scrolling && t != nil
+	held := dr.down && !dr.moved && !dr.sliding && !dr.scrolling && t != nil && t.page == 0
 	dr.held = held
 	d.mu.Unlock()
 	if !held {

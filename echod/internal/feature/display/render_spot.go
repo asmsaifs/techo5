@@ -171,13 +171,16 @@ type roundScene struct {
 	// phoneReady is whether the phone is signed in, houseReady whether this device has a house word;
 	// callButton is the face's Call button switched on; contacts are who Call lists (while it is open),
 	// contactCount how many there are.
-	phoneReady   bool
-	contacts     []phone.Callee
-	sky          skyFx // the weather face's sky moving (weatherfx.go)
-	houseReady   bool
-	callButton   bool
-	contactCount int
-	contactTop   int // the first contact shown
+	phoneReady      bool
+	contacts        []phone.Callee
+	sky             skyFx // the weather face's sky moving (weatherfx.go)
+	sunRise, sunSet time.Time
+	sunOK           bool
+	sunPlaced       bool
+	houseReady      bool
+	callButton      bool
+	contactCount    int
+	contactTop      int // the first contact shown
 
 	// slideshow is Background mode's current photo, drawn under the clock face in place of the flat
 	// background. slideshowScreensaver is Screensaver mode's, taking the whole face; slideshowOverlay
@@ -241,6 +244,10 @@ type roundScene struct {
 	takes       takes.Card
 	join        houseword.Ask
 
+	// portal is the sign-in page of a hotel's or guest network while it is up (portal_spot.go), under
+	// a browser's question and over everything after it.
+	portal *portalView
+
 	// sunrise is how far the light before an alarm has come, 0 to 1, and sunriseFace whether the sun
 	// is drawn with a face on it.
 	sunrise     float64
@@ -276,6 +283,9 @@ type roundScene struct {
 
 	// press is a finger on the face, shown on what it is on (press.go).
 	press pressView
+
+	// volTarget is what Now Playing's volume ring sets (modeMusicVolume, volume_spot.go).
+	volTarget volumeTarget
 }
 
 type roundRenderer struct {
@@ -288,6 +298,9 @@ type roundRenderer struct {
 	tiny                             font.Face
 	mid                              font.Face // the screensaver's Medium clock, between small and clock
 
+	// secrets is where the frame last drawn showed the hotspot's password and its code, covered in
+	// screenshots (portal_spot.go); under zmu.
+	secrets []image.Rectangle
 	// reminderMax is how far a reminder's words could scroll in the frame last drawn; under zmu.
 	reminderMax int
 	// alertPillAt is where an alert pill was drawn in the frame last drawn, for a tap, and alertMax how
@@ -387,6 +400,9 @@ func (r *roundRenderer) draw(s roundScene) {
 	r.setCaptionsAt(image.Rectangle{}) // until a frame draws them (render_cue_spot.go)
 	// Where an add-on's page or card was is nothing to tap once something else is drawn there.
 	r.addonForget(&r.addon, s.addonPage == nil, s.addonCard == nil)
+	r.zmu.Lock()
+	r.secrets = r.secrets[:0]
+	r.zmu.Unlock()
 	// A video is over everything it is not covered by (video_spot.go decides which): the picture is
 	// the face, with no rim.
 	if s.showVideo {
@@ -445,6 +461,10 @@ func (r *roundRenderer) draw(s roundScene) {
 		default:
 			r.setupAskFace(s)
 		}
+		return
+	}
+	if s.portal != nil {
+		r.portalFaceSpot(s)
 		return
 	}
 	if s.showVideoAsk {
@@ -701,8 +721,9 @@ func (r *roundRenderer) conversation(s roundScene) {
 
 // failedWords is why a request failed, in the answer's place from baseline y down: in the timer's
 // amber, as what the device has lost is said on the clock (statusWord), and two lines at the most.
-func (r *roundRenderer) failedWords(s roundScene, y int) {
-	r.paragraph(r.body, failedLine(s.failed), y, colTimer, 2)
+// It returns the baseline after the last line.
+func (r *roundRenderer) failedWords(s roundScene, y int) int {
+	return r.paragraph(r.body, failedLine(s.failed), y, colTimer, 2)
 }
 
 func (r *roundRenderer) volume(s roundScene) {

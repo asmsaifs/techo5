@@ -4,6 +4,7 @@ package api
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 
 	"github.com/libp2p/zeroconf/v2"
@@ -17,12 +18,16 @@ import (
 // and later refuse an app, finds none and fails; this passes them in. The records are the library's:
 // Home Assistant reads the TXT keys to decide how to connect.
 func advertiseMDNS(cfg mdns.Config) (interface{ Close() error }, error) {
+	ifaces := metrics.MulticastInterfaces()
+	if runtime.GOOS == "android" && len(ifaces) == 0 {
+		return nil, fmt.Errorf("mdns: no multicast interfaces")
+	}
 	ips := make([]string, 0, len(cfg.IPs))
 	for _, ip := range cfg.IPs {
 		ips = append(ips, ip.String())
 	}
 	srv, err := zeroconf.RegisterProxy(cfg.Name, mdns.Service, mdns.Domain, cfg.Port, cfg.Name, ips,
-		txtRecords(cfg), metrics.MulticastInterfaces())
+		txtRecords(cfg), ifaces)
 	if err != nil {
 		return nil, fmt.Errorf("mdns: register: %w", err)
 	}

@@ -1102,6 +1102,76 @@ data:
   id: "{{ listing.alarms[0].id }}"
 ```
 
+## Update an alarm by its id
+
+In YAML, refer to this action as `esphome.<node>_alarm_update_id`.
+
+Changes the time, the on/off state, or both of an existing device alarm picked by its `id` from
+`alarms_list`, leaving everything else (its days, label, wake light, wake-with music, and whether it
+is a reminder, silent or light-only) as it is. It never creates an alarm, and fails if no alarm has
+that id, if `time` is not a valid time, or if `on` is not `true` or `false`.
+
+Changing an alarm's time drops any skipped occurrence stored for that alarm, since skips are matched
+by exact time. Moving a dated one-off to a time already past today clears its date so it rings at
+the next occurrence. A pending snooze is kept unless `on` is set to `false` (turning the alarm off
+drops its snooze, as `alarm_turn_off_id` does). Setting `on` to `true` while every alarm is off
+(`Alarms on` off) turns all alarms back on, as `alarm_turn_on_id` does.
+
+If you just want a device to ring from a Home Assistant `input_datetime` helper, the device can
+follow helpers as alarms directly with [`alarms_follow`](#follow-home-assistant-helpers-as-alarms),
+without needing an automation to copy changes over.
+
+### id (Required)
+
+*string*
+
+An alarm's `id` from `alarms_list`.
+
+### time (Can be empty)
+
+*string*
+
+New time of day, such as `07:30` or `07:30:00` (same formats as `alarm_set`'s `time`). Leave empty
+(`""`) to keep the alarm's current time.
+
+### on (Can be empty)
+
+*string*
+
+`"true"` or `"false"` (`"on"` and `"off"` work too). Leave empty (`""`) to keep the alarm's current
+on/off state.
+
+```yaml
+action: esphome.bedroom_alarm_update_id
+data:
+  id: "{{ listing.alarms[0].id }}"
+  time: "07:15"
+  on: ""
+```
+
+To drive one device alarm from a time picker (`input_datetime` with time only) and a toggle helper
+(`input_boolean`) in Home Assistant, copy the alarm's `id` from `esphome.<node>_alarms_list` once
+and sync both helpers to it:
+
+```yaml
+alias: Bedroom alarm follows Home Assistant helpers
+triggers:
+  - trigger: state
+    entity_id:
+      - input_datetime.bedroom_alarm_time
+      - input_boolean.bedroom_alarm_on
+    not_to:
+      - unknown
+      - unavailable
+actions:
+  - action: esphome.bedroom_alarm_update_id
+    data:
+      id: "m1x2y3" # the alarm's id from esphome.bedroom_alarms_list
+      time: "{{ states('input_datetime.bedroom_alarm_time')[:5] }}"
+      on: "{{ 'true' if is_state('input_boolean.bedroom_alarm_on', 'on') else 'false' }}"
+mode: restart
+```
+
 ## Turn every alarm off for a while
 
 The **Alarms on** switch (`switch.<node>_alarms_on`) turns all of a device's alarms off at once, for
@@ -1605,8 +1675,15 @@ How long to show it for. `0` means the default, 30 seconds.
 
 *string*
 
-Whether to play the camera's audio with the view: `on` or `off`. Anything else — an empty string
-included — leaves it to the device's own **Camera sound** setting, off on a new device.
+Whether to play the camera's audio with the view: `on` or `off`, or `muted` to have it come up
+silent with **Unmute** on the view. Anything else — an empty string included — leaves it to the
+device's own **Camera sound** setting, off on a new device.
+
+`muted` is for a doorbell put up on every screen: no room hears the street unasked, and whoever walks
+up to one device can listen in on that one alone. The stream is asked for and kept coming, silenced,
+exactly as a tap on **Mute** leaves it, so one tap on **Unmute** brings the sound in at once from the
+same stream, without a second request to Home Assistant, and on that device only. With `off` there
+is no control at all.
 
 The sound is heard over whatever the device is playing, which carries on underneath and comes back
 up when the view ends — further down than it goes for an answer, since a camera's own audio is what
@@ -1623,6 +1700,15 @@ data:
   entity: camera.front_door
   seconds: 60
   sound: "on"
+```
+
+```yaml
+# The doorbell on every screen, silent until somebody taps Unmute on one of them.
+action: esphome.office_home_show_camera_sound
+data:
+  entity: camera.front_door
+  seconds: 60
+  sound: "muted"
 ```
 
 ## Buttons on a camera's view
@@ -1971,7 +2057,7 @@ its time runs out. It chimes, speaks, replaces and reports exactly as `notify` d
 | `picture` | string | One of the four kinds below. Anything else fails the call with *not a camera, an image entity, a path on Home Assistant or an http(s) address*, and nothing is shown. | Not allowed. |
 | `chime` | string | `"on"`, `true`, `yes` or `1` to chime; `"off"`, `false`, `no` or `0` to come up without one. Any letter case; any other text chimes. | The usual chime. |
 | `speak` | string | `"on"`, `true`, `yes` or `1` to have the title and message said aloud after the chime; `"off"`, `false`, `no` or `0` to keep them to the screen. Any letter case; any other text leaves them unsaid. | Not said. A picture with no words never says anything. |
-| `sound` | string | A camera's own audio, as `home_show_camera_sound` takes it: `"on"` (or `true`, `yes`, `1`) to play it, `"off"` (or `false`, `no`, `0`) to keep it silent. Any other text uses the device's setting. Only a camera Home Assistant can stream has any; a still and a Reolink camera ignore it. Never at night or in quiet hours. | The device's own **Camera sound** setting, off on a new device. |
+| `sound` | string | A camera's own audio, as `home_show_camera_sound` takes it: `"on"` (or `true`, `yes`, `1`) to play it, `"off"` (or `false`, `no`, `0`) to keep it silent, `"muted"` to bring it up silent with **Unmute** on the page. Any other text uses the device's setting. Only a camera Home Assistant can stream has any; a still and a Reolink camera ignore it. Never at night or in quiet hours, `"muted"` included, so the page then has no sound control. | The device's own **Camera sound** setting, off on a new device. |
 | `tag` | string | Any text you choose, carried back as `tag` on this notification's events. | No tag (`""` in the events). |
 | `seconds` | integer | How long it stays up, in seconds, counted from when the picture arrives (a camera that is slow to start loses none of it). At most a day. | With `0` or a negative number: a live camera stays 30 seconds, as `home_show_camera` treats `0`; a still stays until somebody taps it, with "tap to close" and no countdown, but no longer than 12 hours, then `expired`; on a Dot, until its chime and words are done. |
 

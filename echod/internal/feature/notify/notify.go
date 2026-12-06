@@ -24,6 +24,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/addons"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/remind"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/ring"
@@ -38,6 +39,11 @@ func init() {
 
 // Event is the name of the Home Assistant event a notification fires.
 const Event = "esphome.techo5_notification"
+
+// LetInTag is the tag on the notice that Home Assistant let a browser in onto the setup page
+// (feature/setup). The screen keeps a notice with this tag up even while an add-on holds the screen, so
+// a browser let in from away leaves a trace on the device.
+const LetInTag = "setup-let-in"
 
 const (
 	// untilTappedCap is how long words or a still picture asked for with no time stay if nobody taps
@@ -95,6 +101,9 @@ type Notification struct {
 	BrightnessRise time.Duration
 	volumeRise     time.Duration // how long a critical one's ring takes to climb to its volume; 0 for none
 }
+
+// IsLetIn is whether n is the setup page's own notice that Home Assistant let a browser in (LetIn).
+func (n Notification) IsLetIn() bool { return n.Own && n.Tag == LetInTag }
 
 // pictures is the camera page, as a picture notification uses it (home.Feature).
 type pictures interface {
@@ -176,6 +185,15 @@ func Get() *Feature {
 					slog.Warn("notify: too many notes at once, one dropped")
 				}
 			})
+			if addons.Here {
+				addons.Get().Note.Listen(func(n addons.ScreenNote) {
+					select {
+					case notes <- home.Hint{Title: n.Title, Message: n.Message}:
+					default:
+						slog.Warn("notify: too many notes at once, one dropped")
+					}
+				})
+			}
 			safe.Go("notes", func() {
 				for h := range notes {
 					shared.Note(h.Title, h.Message)
@@ -334,8 +352,8 @@ func (f *Feature) NotifySized(message, title, icon, chime, speak, tag string, se
 // NotifyPicture puts words up over a picture on the camera page, or the picture alone when there are
 // none: a doorbell's camera says enough by itself. The picture is checked on every device, so a Dot
 // refuses what a Show would. chime and speak are as Notify takes them, and sound is a camera's own audio
-// as home_show_camera_sound takes it (on or off, or anything else for the device's Camera sound
-// setting); it stays off at night and in quiet hours.
+// as home_show_camera_sound takes it (on, off or muted, or anything else for the device's Camera
+// sound setting); it stays off at night and in quiet hours, muted included.
 func (f *Feature) NotifyPicture(message, title, picture, chime, speak, sound, tag string, seconds int) error {
 	return f.NotifyPictureSized(message, title, picture, chime, speak, sound, tag, seconds, "")
 }
@@ -351,11 +369,14 @@ func (f *Feature) NotifyPictureSized(message, title, picture, chime, speak, soun
 	// notification, so the whole sequence goes one at a time.
 	f.order.Lock()
 	defer f.order.Unlock()
-	// A picture takes the camera page at once and cannot wait behind a critical notification as words
-	// do (park), so it is refused while one rings, rather than covering it. One that has been quieted
-	// is replaced like any card.
+	// A picture takes the camera page at once and cannot wait behind a critical notification or a setup
+	// let-in notice as words do (park), so it is refused while either holds the slot, rather than covering
+	// it. A critical one that has been quieted is replaced like any card.
 	if f.criticalRinging() {
 		return errors.New("notify: a critical notification is ringing; the picture is not shown over it")
+	}
+	if f.letInUp() {
+		return errors.New("notify: the setup let-in notice is up; the picture is not shown over it")
 	}
 	h := how{silent: !home.ParseOnOff(chime, true), aloud: home.ParseOnOff(speak, false), hushed: f.hushed(), untilDone: seconds <= 0}
 	if h.hushed {
@@ -388,12 +409,12 @@ func (f *Feature) NoteFor(title, message string, d time.Duration) {
 	defer f.order.Unlock()
 	up, showing := f.Showing()
 	if message == "" {
-		if showing && up.Own {
+		if showing && up.Own && !up.IsLetIn() {
 			f.dismiss(up.ID)
 		}
 		return
 	}
-	if showing && !up.Own {
+	if showing && (!up.Own || up.IsLetIn()) {
 		slog.Info("notify: a notification is up, so the device's own note is not shown over it")
 		return
 	}
@@ -420,6 +441,23 @@ func (f *Feature) Alert(title, message string, d time.Duration, silent bool) {
 		ID: f.nextID(), Kind: Text, Title: clean(title, maxTitle), Message: message,
 		Until: f.now().Add(min(max(d, time.Minute), longest)), Own: true,
 	}, how{silent: silent, hushed: f.hushed()})
+}
+
+// LetIn puts up the setup page's notice that Home Assistant let a browser in: an own card tagged
+// LetInTag for a minute, with its chime unless hushed. Because it is Own, Home Assistant cannot clear it
+// with notify_clear or forge it through notify, and holdsBack keeps ordinary notifications waiting behind
+// it until it is dismissed or its minute runs out.
+func (f *Feature) LetIn(message, title string) {
+	message = clean(message, maxMessage)
+	if message == "" {
+		return
+	}
+	f.order.Lock()
+	defer f.order.Unlock()
+	f.put(Notification{
+		ID: f.nextID(), Kind: Text, Title: clean(title, maxTitle), Message: message,
+		Icon: "mdi:tools", Tag: LetInTag, Until: f.now().Add(time.Minute), Own: true,
+	}, how{hushed: f.hushed()})
 }
 
 // how is what a notification is put up with.
@@ -468,7 +506,7 @@ func (f *Feature) put(n Notification, h how) {
 		return
 	}
 	f.up = &n
-	if !n.Critical && f.waiting != nil {
+	if !n.Critical && !n.IsLetIn() && f.waiting != nil {
 		// What waited is older news than n, which takes the place it waited for.
 		f.report(f.waiting.n, "replaced")
 		f.waiting = nil

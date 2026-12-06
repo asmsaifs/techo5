@@ -801,3 +801,277 @@ line, and with the footer busy and the Call button up; it failed for the Sun and
 
 The page going with the add-on's last connection is as decided: the display puts it away, and it does
 not come back on its own when the add-on connects again; the docs now say so.
+
+## Stage 3 as built (voice)
+
+The voice half of stage 3: the `voice` events, and the words with them behind a capability of their own.
+[addon-api.md](addon-api.md#stage-3-the-voice) says what was built. Where it differs from the plan, and
+why:
+
+- **Two capabilities, `voice.events` and `voice.transcripts`**, not one `voice.events` with transcripts
+  "if asked". The plan and the decisions want transcripts behind a separate bold line; a line is a
+  capability, pinned by the catalog and the consent hash and checked by the daemon, so the words are one
+  of their own. An update that adds them asks for the box again, as any new capability does, and the
+  update's card says their line whole (the part after its colon is the warning). `voice.transcripts` is
+  refused without `voice.events`: the words ride on the voice events.
+- **The lines.** `voice.events`: "Knows when somebody talks to this device (listening, thinking,
+  answering), never what is said." `voice.transcripts`, in bold: "Gets the words of everything said to
+  this device, and its answers, as text: what anyone near it says to it reaches this add-on's code." The
+  plan's "Knows when you talk to the device (and, if asked, what you said)" became two lines, and the
+  second says plainly where the words go, as the plan asks.
+- **`voice1` and `"api": 1`.** As with `screen1`, the voice adds an op and an event and changes none, so
+  the level stays 1 and a version with either capability requires `voice1` beside `api1`; a device before
+  stage 3 skips it. The Dot may have it: it has a voice and no screen, and nothing here draws.
+- **What the phases are.** The device's own `voice.Changed`, the state the screen's cue and words are
+  drawn from, so an add-on is told exactly what the screen shows: a question Home Assistant asks is
+  `replying` while it is said, and a turn woken by mistake goes from `listening` straight to `idle`.
+- **The words follow Send voice text.** The plan gives an add-on the words "as `esphome.techo5_voice`
+  gives Home Assistant"; with the device's Send voice text switch off, Home Assistant gets none, so no
+  add-on does either, transcripts or not. The phases still go. Its card says it gets none then.
+- **`voice.status`**, not in the plan: an add-on that connects (or reconnects) in the middle of a turn
+  would otherwise not know until the next phase. It answers the phase only, never words, with or without
+  transcripts, so the words reach an add-on only as they happen.
+- **`idle` carries no words**, and an add-on with transcripts is told again when new words come within a
+  phase (realtime voice can hear more than once in a turn); one without them is told phases only.
+- **No rate limit of its own.** The events are the device's, not the add-on's requests: there are as
+  many as there are turns, and an add-on cannot make more. The device's voice never waits for an add-on:
+  it hands each state to a queue and goes on; one goroutine of the server's, there only while there is
+  something to send, sends them in order to each connection that said hello. Two states in a row of the
+  same phase are one (the latest words), and past 32 waiting the oldest go, as each says the turn so far.
+  An add-on that stops reading is disconnected by the existing 128-message rule.
+- **Where it shows that an add-on hears the words.** The plan says the card shows it. While an add-on
+  granted transcripts is connected, its card on the setup page says so in bold: "Connected, and getting
+  the words said to this device.", or "Connected; it gets no words while Send voice text is off." The
+  card is where the owner manages the add-on (its state, its log, its limits, Remove), so the line stands
+  beside what can be done about it, and nothing new is drawn on the device's screen, which a household
+  looks at all day: a mark on the clock would be one more thing on every screen and every golden, for
+  something the owner agreed to with a bold line. Left open: whether the screen should show it too (the
+  microphone pill, or the Add-ons tab's row for an add-on that also has a page); `Host.Transcribing` is
+  there for it.
+- **The lines are translated**, in every screen language's catalog (`lib/locale`), with the card's two
+  lines; the setup page, which is in English throughout, shows the English. The other consent lines are
+  still only in the setup page's code, in English.
+
+Storage, per day: nothing. The voice's queue and what was last sent are in RAM, a few hundred bytes;
+nothing of the voice is logged at any level or written, and nothing is kept per add-on.
+## Stage 3 as built (Home Assistant)
+
+This is the Home Assistant half of stage 3: `ha.read` and `ha.call`, under `voice1`. Voice events are
+the other half. [addon-api.md](addon-api.md) says what was built. It differs from the plan in these
+ways, each for the reason given:
+
+- **Entity ids, not whole domains.** `ha_read` lists entity ids, or one attribute of an entity as
+  `entity:attribute`, at most 32. The plan let an add-on name a whole domain. The device follows Home
+  Assistant over its ESPHome link (`hastate`), and that link subscribes one entity at a time, with no
+  wildcard. Following a domain would take the Home Assistant token and its WebSocket API, which the
+  plan keeps from add-ons. It would also hand an add-on every entity of a kind that the owner never saw
+  named, such as every lock or every `device_tracker`. If domains are wanted later, the owner could pick
+  entities in a setting of the add-on's (the `entity` setting type), which would also be a grant.
+- **Three attributes are never read.** `access_token`, `entity_picture` and `entity_picture_local` carry a token that Home
+  Assistant gives a camera's, an image's or a media player's picture. With it an add-on could fetch what
+  Home Assistant guards. The catalog and the manifest both refuse them.
+- **A call acts only on entities the add-on reads.** `ha.call` takes `action`, `entity_id` and `data`.
+  Every entity id must be one the add-on lists in `ha_read`. The data may not hold `entity_id`,
+  `device_id`, `area_id`, `floor_id`, `label_id`, `target`, `entities`, `group_members`, another
+  action's own name for a target (a key ending in `_entity_id`, `_player` and the like), or any value
+  shaped as an entity id the add-on does not read. Without this,
+  a listed `light.turn_on` would act on every light in the house, which is a wildcard by another name.
+  An action that takes no target, such as a script or a notification, is called without one. Data values
+  are text, numbers or true/false, sent as text. They are never templates: the device sends only
+  `data`, which Home Assistant does not render.
+- **Some actions can never be listed.** The decisions ruled out "nothing touching users, auth or the
+  device's own settings". The list in `pkg/addonapi/ha.go` spells that out. No add-on may call the
+  actions of these domains: `homeassistant` (its `turn_on` reaches every domain, and it can restart Home
+  Assistant), `hassio`, `backup`, `recorder`, `logger`, `system_log`, `auth`, `person`, `cloud`,
+  `shell_command`, `python_script`, `pyscript`, `command_line`, `downloader`, `file`, `mqtt`, `zha`,
+  `zwave_js`, `knx`, `modbus`, `matter`, `esphome`, `update`, `conversation`, `assist_satellite`,
+  `assist_pipeline` and `intent_script`. The `esphome` domain holds this device's actions too, including
+  its add-ons' own commands, which an add-on may not run itself. Eight single actions are refused too,
+  because they set entities named in their data or write a file on Home Assistant's host:
+  `scene.apply`, `scene.create`, `scene.delete`, `group.set`, `group.remove`, `camera.snapshot`,
+  `camera.record` and `media_player.join`. The catalog refuses a listing that names one. The daemon
+  checks again on every call.
+- **"Does Home Assistant let the device perform actions?" is asked through the call itself.** Home
+  Assistant tells a device nothing about the option. A call it refuses is a line in its own log and a
+  repair, and the device hears nothing back. So every add-on call carries a call id, which asks Home
+  Assistant to answer whether it ran (Home Assistant 2025.10 and later). Home Assistant answers only a
+  device it lets perform actions. If a call gets no answer within 5 seconds, on a connection where Home
+  Assistant has never answered one, the device takes it that the option is off. The add-on is told so
+  in words that name the option (`unavailable`). For the next minute its calls are refused without
+  being sent, so Home Assistant is not handed a repair for each one. A new connection tries again at
+  once, and turning the option on reloads the device's entry, which reconnects. A Home Assistant older
+  than 2025.10 never answers, so add-on calls are refused there. That is the safe way to be wrong.
+- **Home Assistant's answer is passed on, and its data is not.** A call that Home Assistant ran is
+  `ok`. One it refused (an unknown action, a bad value) is `bad_request` with Home Assistant's own
+  words, at most 200 characters on one line. The device never asks for an action's response data
+  (`wants_response`), so nothing more of Home Assistant reaches the add-on through a call.
+- **Limits.** `ha.call` is allowed 5 at once, then one a second (`rate_limited`, which counts toward
+  the disconnect for abuse). At most 4 calls of an add-on wait for Home Assistant at once (`busy`), and
+  each waits at most 5 seconds. A call whose connection closes is let go. `ha.state` is sent at most 5
+  times a second for each entity or attribute. A faster one's changes are gathered and the latest is
+  sent. A value longer than 4 KB (a long list in an attribute) is cut on a character's boundary and
+  marked `cut`.
+- **Following starts on a reconnect, as planned.** What the installed add-ons read is handed to
+  `hastate` while the entity list is read, which happens before Home Assistant connects. An install,
+  a removal, and an update that changes `ha_read` each ask for the reconnect that already brings an
+  add-on's entities.
+- **What is granted is the overlap.** An add-on reads and calls only what its manifest lists and the
+  owner agreed to, as with capabilities. An update that adds an entity or an action asks for the box
+  again, and the consent digest covers both lists.
+- **The consent lines are in bold and in English.** "Reads these from Home Assistant, as they change:
+  *list*." and "Asks Home Assistant to run these actions, on the entities it reads and no others:
+  *list*." They are bold as root is, since both reach past the add-on's own entities. The plan's
+  Languages section says consent lines are localized. As built, every consent line is on the setup page,
+  which is English throughout. None of the earlier lines is in the screen's catalogs
+  (`internal/lib/locale`), so these two were not added there either. Translating the setup page is a
+  separate job.
+- **Nothing is logged per call or per state.** The device's own action path logs each call it sends.
+  An add-on's call is marked quiet, so it is logged at Debug only. The not-connected line is skipped for
+  it as well. Refusals go through the server's once-a-minute rule, as every other op's do.
+
+Security: nothing of the link is handed over. The add-on talks to the daemon, the daemon talks to Home
+Assistant, and only values and answers pass between them. The device's Home Assistant token, when it has one, the
+ESPHome key and the link itself never reach an add-on. One thing to keep in mind: what is readable is
+whatever the owner agreed to. A `person`, `device_tracker` or `camera` entity's state (home or away, a
+zone) is readable once listed. The consent line names it, in bold, and the catalog's reviewer sees it.
+Locks and alarms can be called once listed too (`lock.unlock`). The consent line names the action and
+the entity, so the owner sees the front door before agreeing to it.
+
+Storage, per day: nothing. States and calls live in RAM. Nothing is written per state or per call, and
+nothing is logged above Debug for either.
+
+## Hold the screen (`hold1`)
+
+Built for #824 so owners can write their own kids'-lock, kiosk or "security system armed" add-ons driven
+from Home Assistant without adding a device setting:
+
+- **Catalog level and capability.** `requires: ["api1", "screen1", "hold1"]`, capability `screen.hold`
+  beside `screen` and at least one command or `switch` entity (not available on the Dots or on the
+  Skylight Calendar 15, which has no volume buttons in TECHO5's device tree). Bold consent line: "Holds
+  the screen on its page when Home Assistant asks, with touches going only to its page and swipes
+  nowhere; hold both volume buttons for 5 seconds or use this page to end it."
+- **Gate.** `screen.hold` succeeds only within 5 seconds of Home Assistant calling one of the add-on's
+  commands (`command`) or toggling one of its `switch` entities (`entity.command`), sharing the
+  `screen.open` rate limit. Screen taps (`Asked`), non-switch entities, timers and startup cannot start
+  a hold. `screen.release` and `screen.close` are always allowed.
+- **On the screen.** The daemon keeps its name bar (mark and name) without the `×` close button (or the
+  Spot's bottom button), ignores swipes and the Spot's long-press ring menu, suppresses non-critical
+  pages and overlays, and yields only to calls, alarm and timer rings, setup let-in, network sign-in,
+  critical notifications and voice turns before returning straight to the held page.
+- **Owner escape hatches.** Holding **Volume Up and Volume Down together for 5 seconds** (which works on
+  every supported screen board, including the ThinkSmart View with Volume Up on `gpio-keys`, Volume Down
+  on `pm8941_resin`, and a mute slide switch, without tripping Amazon's hardware mute latch) or pressing
+  **Release the screen** on the setup page clears the hold and closes the page.
+- **Storage, per day: nothing.** Hold state lives in RAM only and clears on disconnect, stop or removal.
+
+## Turn styles from add-ons (`turn1`), planned
+
+**Status (2026-12-03):** plan only, awaiting the owner's approval. Chosen over live frames: an add-on
+hands the daemon pictures once, and the daemon plays them, so no add-on code runs during a voice turn.
+
+**Why.** New turn screen looks are asked for again and again (#52 orb, #251 "Siri", #264 face, #756 ring,
+#854 faces); each one built in is a setting choice, golden screens and drawing code kept forever. A
+pack lets anyone ship a look as an add-on, and the core list stops growing.
+
+**Catalog level and capability.** `requires: ["api1", "screen1", "turn1"]`, capability `turn.style`.
+Consent line (not bold: it sees nothing of what is said): "Adds a look to the Turn screen choices." It
+may sit beside `voice.events` but needs nothing else. The screen part runs on the Shows and the Spot,
+the ring part (below) on the Dot builds; not the Panel app (no add-ons).
+
+**What the add-on sends.** One `turn.pack` call per connection (resent after a reconnect, as scenes are):
+- `name` (at most 24 characters, the add-on's own name by default), shown in the Turn screen select.
+- `place`: `above` (over the words, as Orb and HAL 9000), `beside` (left of the words, as Face), or
+  `whole` (the Spot's circle). The daemon fits the frames into that room on each screen and keeps the
+  words, captions, failed line and night dimming exactly as the built-in styles do.
+- `phases`: for each of `waking`, `listening`, `thinking`, `replying`, `done`, `failed`, a list of
+  frames (image names put with `image.put`), a frame rate (1 to 30) and `loop` or `once`. Missing
+  phases borrow the nearest (`waking` from `listening`, `done` from `replying`, `failed` from `done`).
+- Optional `voice`: for `listening` and `replying`, frames picked by loudness (2 to 8 steps, quiet to
+  loud) instead of by time, laid over the phase's frames. This is the moving mouth or pulsing orb.
+- Optional `night` frames for each phase; without them the daemon dims the day frames as it does now.
+
+**Limits.** Frames are PNG or WebP, at most 600×600 and 256 KB each, 120 frames and 12 MB decoded per
+pack, one pack per add-on. Decoded once when the pack arrives, never per frame. A pack past a limit is
+`too_large`, and nothing of it is used.
+
+**The select.** A received pack adds one choice to Turn screen: the pack's name. Choosing it saves
+`addon:<id>` as the turn style. When the pack is not there (the add-on stopped, crashed, updated or was
+removed), the turn screen draws Classic and the saved choice stays, so the look comes back when the
+add-on does. Removing the add-on clears the choice back to Classic. No new device setting.
+
+**Drawing.** The daemon plays the frames from memory at the screen's own pace, scaled once per screen
+size, with the same frame budget as the Face style; the Show 5's fbdev path is the test case. The add-on
+is not called during a turn and cannot change the pack mid-turn (a new `turn.pack` takes effect at the
+next turn).
+
+**The light ring (second part, same stage).** A pack may also carry `ring`: for each of `waking`,
+`listening`, `thinking`, `replying`, `done`, `failed`, frames of 24 colors around the circle (clockwise
+from the top), a frame rate and `loop` or `once`, with optional loudness frames as on the screen. The
+daemon stretches the 24 points to the unit's own LEDs (Dot 2, Dot 3, Dot 5, Echo 2nd gen, Echo Input),
+so an author never needs to know which ring it is. Limits: 240 ring frames per pack.
+- **Only the turn.** A pack replaces the turn's animations and nothing else. Mute, timers and alarms,
+  setup, errors, updates and the "can't reach Home Assistant" signal stay TECHO5's own and always win
+  over a pack, at the same priorities as now, so a pack can never hide that the microphones are off.
+  Night brightness and the ring light entity's brightness still scale a pack's colors.
+- **The select.** On a device with a ring and no screen, a pack with `ring` adds a "Light ring" select
+  (Classic plus each pack's name). It exists only while such an add-on is installed and goes with it,
+  so it is the add-on's, not a new device setting. A Show or Spot ignores `ring`; a Dot ignores the
+  screen frames, so one add-on can serve both.
+- Built after the screen part; ships in the same release if ready, otherwise the next.
+
+**Storage, per day: nothing.** The pack lives in RAM and goes with the connection; the only write is
+the saved choice when the owner changes it.
+
+**Testing.** Pack checks and limits in `pkg/addonapi`; the fake daemon draws a pack's phases to PNGs;
+golden screens for a sample pack on Show 5, Show 8, Skylight and Spot; ring frames checked against each
+ring's LED count in tests and on a Dot 3 by eye, with mute and a timer ring shown over a pack; a frame-time check on the Show 5
+next to the Face style. A sample pack add-on (`techo5-turn-sample`, a simple orb) in the catalog, so
+authors have one to copy.
+
+## Turn styles as built (screen part)
+
+Built on `feat-addon-turn1` (2026-12-03); the reference is [Turn styles](addon-api.md#turn-styles-turn1).
+Where it differs from the plan above:
+
+- **Frames have their own op and budget.** `turn.frame` puts a frame into the add-on's turn store, 12 MB
+  and 120 frames, apart from `image.put`'s 8 MB for scenes: at four bytes a pixel the scene budget would
+  hold about 20 frames of a useful size. `turn.frame`, like `image.put`, may pass the 64 KB message
+  limit. So `turn.style` needs neither `screen` nor `screen1`, only `turn1`.
+- **No `name` in the pack.** The choice is the add-on's catalog name, known from the install, so the
+  select's options are there before the add-on connects and stay while it restarts. A name a built-in
+  style has gets " (add-on)" after it.
+- **No `waking` phase.** The screen has no phase between the wake word and listening; a pack that wants
+  an opening plays `listening` once (`once`) or starts its loop with it. `done` is the answer lingering,
+  `failed` the lingering of a turn that failed.
+- **`loud` frames** are drawn over the phase's frame by time, and a phase may have only them.
+- **Decoding** is once per pack, off the draw path; frames are scaled to fit a square of the room's
+  shorter side, rounded down to 24 pixels so a band that moves a little with the words reuses them,
+  kept up to 24 MB. A turn in a pack's look is drawn as often as its fastest phase plays (at least ten a
+  second with `loud`), never faster than the bars.
+- **Device check (2026-12-03):** on a Show 8 2nd gen the sample look (Pulse) was chosen
+  from Home Assistant and played smoothly (the owner watched three turns). Benchmarked on its CPU,
+  32-bit: a Pulse frame 4.9 ms at the Show 5's size and 13.8 ms at the Show 8's, the Face style 18.1 and
+  27.9 ms.
+- **Golden screens** added (a look above and beside the words, Show 5 and Show 8). A Show 5 check was skipped (2026-12-03, owner): no Show 5 here runs the public build; the benchmark above stands in for it.
+
+## Turn styles as built (ring part)
+
+- **Into the existing lists, not a new select.** Every device with a ring already has, per wake word, a
+  Wake word effect, a Thinking effect and a Replying effect. A ring look is offered on those three by
+  the add-on's name ("(add-on)" after a name a built-in effect has: the built-in default is Pulse) and
+  stored as `addon:<id>`; chosen as the wake effect with the others on Default, it plays all three
+  phases. No new setting. The plan's separate "Light ring" select would have been a second control for
+  the same thing.
+- **12 segments, not 24:** the rings are 12 segments on every model (led.Segments).
+- **Listening, thinking, replying only:** a turn's ring claim ends with the turn, so there is no done or
+  failed on the ring; failures keep their own effect (PriorityTrouble), over a look.
+- **No loudness frames on the ring yet;** frames by time only.
+- **Kept across restarts:** the settings are restored before the add-ons are loaded, and a stored
+  effect the device does not know is corrected to None. A stored look is kept, and while its add-on is
+  not running a turn shows Pulse. When the looks come, the lists are offered again and Home Assistant
+  reconnects at the next idle moment to read them.
+- **On a Dot,** `turn.frame` is checked and let go (no screen to draw it), so the same add-on serves
+  every device.
+- **Device check (2026-12-03):** on a Dot 3 (dot-v1.0.89 + this branch), Home Assistant
+  listed "Pulse (add-on)" after the add-on connected; chosen as the wake effect it played blue
+  listening, violet thinking and green replying over three turns ("ring looked good").

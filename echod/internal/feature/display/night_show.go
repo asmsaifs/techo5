@@ -5,6 +5,7 @@ package display
 import (
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	esphome "github.com/ygelfand/go-esphome-device"
@@ -163,13 +164,11 @@ func glowFor(wide bool) int {
 	return 6
 }
 
-// hasGlowRow: the Show's night light brightness is set in Home Assistant only.
-const hasGlowRow = false
+// glowWide mirrors d.wide (> 1000 px) once Open runs so glowLevelSet agrees with glowSetting (#840).
+var glowWide atomic.Bool
 
-// glowLevelSet and stepGlow are the Spot's brightness row, which the Show does not have.
-func glowLevelSet() int { return glowFor(false) }
-
-func (d *Display) stepGlow(int) {}
+// glowLevelSet is glowSetting for the settings sheet's rows, using the panel size once known (#840).
+func glowLevelSet() int { return glowFor(glowWide.Load()) }
 
 // nightClockSoon: the Show takes its night light up once nothing has happened for nightIdle, Night
 // light chosen or not.

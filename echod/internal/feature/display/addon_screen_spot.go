@@ -55,9 +55,10 @@ func addonTile(id string) (addonhost.ScreenTile, bool) {
 	return addonhost.ScreenTile{}, false
 }
 
-// addonItems is the add-ons dial: one item for each running add-on with a page.
+// addonItems is the add-ons dial: one item for each running add-on with a page, but those that leave
+// their tile out (drawerTiles).
 func addonItems() []menuItem {
-	tiles := addonTiles()
+	tiles := drawerTiles()
 	out := make([]menuItem, len(tiles))
 	for i, t := range tiles {
 		out[i] = menuItem{addonItem(t.ID), addonItemColor}
@@ -67,7 +68,7 @@ func addonItems() []menuItem {
 
 // withAddons is the main dial with the Add-ons item before Settings, when an add-on with a page runs.
 func withAddons(items []menuItem) []menuItem {
-	if len(addonTiles()) == 0 {
+	if len(drawerTiles()) == 0 {
 		return items
 	}
 	out := make([]menuItem, 0, len(items)+1)
@@ -100,7 +101,7 @@ func addonItemHint(id itemID) (string, bool) {
 		return "", ok
 	}
 	var names []string
-	for _, t := range addonTiles() {
+	for _, t := range drawerTiles() {
 		names = append(names, t.Name)
 	}
 	return strings.Join(names, " · "), true
@@ -138,7 +139,7 @@ func (r *roundRenderer) addonIcon(id itemID, x, y, u, w float64, c color.RGBA) b
 // actAddons does what the Add-ons item or an add-on's item says: the add-on's page, or with several the
 // dial of them.
 func (d *Display) actAddons(id itemID) bool {
-	tiles := addonTiles()
+	tiles := drawerTiles()
 	switch {
 	case id == itemAddons && len(tiles) == 1:
 		d.addonTileTap(tiles[0].ID)
@@ -169,8 +170,13 @@ func (d *Display) addonTileTap(id string) {
 }
 
 // openAddon puts the add-on's page up: the menu goes, and the page is drawn once nothing more pressing
-// is up.
+// is up. Ignored while another add-on holds the screen.
 func (d *Display) openAddon(id, name string) {
+	if h := addonHost(); h != nil {
+		if held := h.Holding(); held != "" && held != id {
+			return
+		}
+	}
 	d.mu.Lock()
 	if d.addon.page != id {
 		d.addon.scrolls = [maxSceneLists]int{}
@@ -184,8 +190,35 @@ func (d *Display) openAddon(id, name string) {
 	d.wake()
 }
 
+// holdAddon puts the add-on's page up on the round face with the screen held on it: any settings PIN
+// pad, the ring menu and settings sheet go away so the held page takes the face at once.
+func (d *Display) holdAddon(id, name string) {
+	closePIN()
+	d.mu.Lock()
+	if d.addon.page != id {
+		d.addon.scrolls = [maxSceneLists]int{}
+	}
+	d.addon.page, d.addon.name, d.addon.touched = id, name, time.Now()
+	d.sheetOpen = false
+	if d.menuOpen {
+		d.closeMenu()
+	}
+	d.mu.Unlock()
+	slog.Info("add-on holding the screen", "addon", id)
+	d.wake()
+}
+
 // addonLiftNight takes the red night clock down for a page somebody asked for, as a touch does.
 func (d *Display) addonLiftNight() { d.liftNight() }
+
+func (d *Display) addonClearIdleDim(time.Time) {}
+
+func (d *Display) panelBusyNow(now time.Time) (string, bool) {
+	d.mu.Lock()
+	phase := d.view.Phase
+	d.mu.Unlock()
+	return phase, phone.Get().Busy() || ringingNow(now).any() || d.firstRunActive()
+}
 
 // addonBackEdge is how near the left edge of the circle a swipe right starts to be the back gesture.
 func (d *Display) addonBackEdge() int { return 70 }
@@ -195,9 +228,15 @@ func (r *roundRenderer) addonPageSpot(s roundScene) {
 	v := s.addonPage
 	pal := themePalette()
 	fillCanvas(r.dst, walnut)
-	bar, closeAt, content := r.addonPageRooms()
-	var lay *sceneLayout
+	bar, closeAt, content := r.addonPageRoomsFor(v.full)
+	if v.held {
+		closeAt = image.Rectangle{}
+	}
+	var lay, chips *sceneLayout
 	if v.has {
+		// The round face's bar has no room beside the name: bar chips are a row at the top of the
+		// content.
+		chips, content = r.addonBarChips(&r.addon.bar, v.id, v.name, v.sc, bar, closeAt, content, 0)
 		lay = r.laid(&r.addon.page, v.id, v.sc, v.local, content, false, v.images)
 		r.drawScene(lay, v.scrolls[:], image.Point{}, pal, timersIn(s.timers), v.pics)
 	} else {
@@ -205,7 +244,18 @@ func (r *roundRenderer) addonPageSpot(s roundScene) {
 		msg := r.fit(f, fmt.Sprintf(tr("addon_waiting"), v.name), content.Dx())
 		r.text(f, msg, center-r.width(f, msg)/2, center, dim)
 	}
-	r.addonBar(v.name, v.icon, bar, closeAt, pal, 0)
+	if v.full {
+		// No band across the top: the chips' row, then the way out at the foot, over the scene.
+		if chips != nil {
+			r.drawScene(chips, nil, image.Point{}, pal, nil, nil)
+		}
+		r.addonClose(closeAt, pal)
+	} else {
+		r.addonBar(v.name, v.icon, bar, closeAt, pal, 0)
+		if chips != nil {
+			r.drawScene(chips, nil, image.Point{}, pal, nil, nil)
+		}
+	}
 	if s.showVolume {
 		// The volume being turned, over the page: the page dimmed under it, so its number reads, and
 		// still in view.
@@ -213,7 +263,9 @@ func (r *roundRenderer) addonPageSpot(s roundScene) {
 		r.volume(s)
 	}
 	r.zmu.Lock()
-	r.addon.pageAt.id, r.addon.pageAt.lay, r.addon.pageAt.scrolls, r.addon.pageAt.close = v.id, lay, v.scrolls, closeAt
+	r.addon.pageAt.id, r.addon.pageAt.lay, r.addon.pageAt.scrolls = v.id, lay, v.scrolls
+	r.addon.pageAt.bar = chips
+	r.addon.pageAt.close, r.addon.pageAt.held, r.addon.pageAt.full = closeAt, v.held, v.full
 	r.zmu.Unlock()
 }
 
@@ -281,12 +333,30 @@ func (d *Display) addonSceneSpot(s *roundScene) {
 	if h == nil {
 		return
 	}
+	if heldID := h.Holding(); heldID != "" {
+		if !s.pin.forAsk {
+			s.pin = pinView{}
+		}
+		s.announceRecording, s.showReminder, s.showAnnouncement = false, false, false
+		if !keptOverHeld(s.notification) {
+			s.showNotification = false
+		}
+		s.showAlert, s.sheetOpen, s.menuOpen, s.showCamera, s.btPairing = false, false, false, false, false
+		over := s.phase != "idle" || s.call.Phase != phone.Idle || s.ringing.any() || s.pin.open || s.setupAsking ||
+			s.portal != nil || s.firstRunUp || s.nightClockFace() || (s.showNotification && keptOverHeld(s.notification))
+		if over {
+			return
+		}
+		s.addonPage = d.addonPageNow(h, heldID, addonName(heldID))
+		return
+	}
 	// The volume is not among them: it is drawn over the page, dimmed for it, and the page stays in view
 	// under it (addonPageSpot), as on the Show. A call is, whatever its phase: the call's screens are the
 	// device's.
-	over := s.phase != "idle" || s.call.Phase != phone.Idle || s.ringing.any() || s.pin.open || s.setupAsking || s.showVideoAsk ||
-		s.firstRunUp || s.announceRecording || s.showNotification || s.showReminder || s.showAnnouncement || s.showAlert ||
-		s.sheetOpen || s.menuOpen || s.showCamera || s.btPairing || s.showVideo || s.nightClockFace()
+	over := s.phase != "idle" || s.call.Phase != phone.Idle || s.ringing.any() || s.pin.open || s.setupAsking ||
+		s.portal != nil || s.showVideoAsk || s.firstRunUp || s.announceRecording || s.showNotification ||
+		s.showReminder || s.showAnnouncement || s.showAlert || s.sheetOpen || s.menuOpen || s.showCamera ||
+		s.btPairing || s.showVideo || s.nightClockFace()
 	d.mu.Lock()
 	id, name, touched := d.addon.page, d.addon.name, d.addon.touched
 	d.mu.Unlock()

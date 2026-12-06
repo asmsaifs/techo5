@@ -9,13 +9,18 @@
 # feature/camstream) and DLNA's SSDP searches (1900/udp, IPv4), and AirPlay 2 (7000/tcp, 319-320/udp, and
 # its senders' own ports, from a chain of its own below),
 # which nothing listens on unless their switches are on; DHCP replies, ping,
-# IPv6 neighbor discovery, and anything answering a connection the device made (calls included). A TCP
+# IPv6 neighbor discovery, and anything answering a connection the device made (calls over TLS included;
+# a plain SIP line's calls come in through a rule echod puts first in INPUT for its server, feature/phone
+# door.go, while the line is open). A TCP
 # segment for a connection that is no longer there is answered with a reset rather than dropped; a new
 # connection to anything else is dropped.
 # Out: everything, as before.
 #
 # Only wlan0 is filtered, from a chain of its own: loopback and any other interface are left as they
-# were, and so are rules anything else keeps. Rescue mode (tools/linux/init) runs none of this, on
+# were, and so are rules anything else keeps. The access point beside wlan0 (ap0) carries nothing until
+# echod's sign-in hotspot opens it (feature/portal), which fences it with chains of its own
+# (TECHO5-AP-IN, TECHO5-AP-FWD, TECHO5-AP-GUARD, TECHO5-AP-NAT) for as long as it is open, and takes
+# them away again; nothing here touches them. Rescue mode (tools/linux/init) runs none of this, on
 # purpose: it is what a unit falls back to, and must stay reachable whatever went wrong.
 #
 # The kernel has iptables but not nftables, so the legacy tools are the ones that work. A rule that

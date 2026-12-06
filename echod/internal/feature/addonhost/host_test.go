@@ -16,6 +16,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addons"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addons/catalog"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/keepawake"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 )
@@ -171,6 +172,61 @@ func TestEntitiesAreTheAddonsOwn(t *testing.T) {
 	}
 }
 
+// A routine version bump (0.1.0 -> 0.2.0) whose entity and command declarations are unchanged keeps the
+// exact *esphome.Entity pointers Home Assistant already holds, so entity.set lands on the live entity
+// without Entities() re-running; changing entity metadata rebuilds them.
+func TestEntitiesStayLiveAcrossAnUnchangedVersionBump(t *testing.T) {
+	skipWithoutAddons(t)
+	r := newHostRig(t)
+	first := r.h.Entities()
+	if len(first) != 4 {
+		t.Fatalf("initial entities: %d", len(first))
+	}
+	liveStep := first[1].(*esphome.TextSensor)
+
+	// Bump to 0.2.0 with identical entity/command spec and re-open without calling Entities() again.
+	r.mu.Lock()
+	r.g.Man.Version = "0.2.0"
+	g2 := r.g
+	r.mu.Unlock()
+	path, err := r.h.Open(g2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := addonapi.Dial(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.SetEntity(ctx, "step", "Simmer for 10 min"); err != nil {
+		t.Fatal(err)
+	}
+	if liveStep.Get() != "Simmer for 10 min" {
+		t.Fatalf("live TextSensor held by Home Assistant got %q, want updated state", liveStep.Get())
+	}
+	after := r.h.Entities()
+	for i := range first {
+		if after[i] != first[i] {
+			t.Errorf("entity %d pointer changed across identical version bump", i)
+		}
+	}
+
+	// Changing entity metadata (servings Max 12 -> 24) rebuilds that entity on the next Open/Entities.
+	r.mu.Lock()
+	r.g.Man.Version = "0.3.0"
+	r.g.Man.Entities = slices.Clone(r.g.Man.Entities)
+	r.g.Man.Entities[2].Max = 24
+	g3 := r.g
+	r.mu.Unlock()
+	r.h.ensureEntities(g3)
+	rebuilt := r.h.Entities()
+	if rebuilt[3] == first[3] || rebuilt[3].(*esphome.Number).Max != 24 {
+		t.Errorf("changed metadata kept stale pointer or Max: same=%v max=%v", rebuilt[3] == first[3], rebuilt[3].(*esphome.Number).Max)
+	}
+}
+
 func TestFireKeepsWhoseEventItIs(t *testing.T) {
 	var got []component.Event
 	stop := component.Fire.Listen(func(e component.Event) { got = append(got, e) })
@@ -285,11 +341,12 @@ func TestEndToEnd(t *testing.T) {
 		t.Error("the hold did not reach the screen")
 	}
 
-	// Its entity's state reaches Home Assistant's.
-	r.h.Entities()
+	// Its entity's state reaches Home Assistant's even before Home Assistant has reconnected to list them
+	// (Open prepared them before the socket accepted hello), and Entities() hands those same entities out.
 	if err := c.SetEntity(ctx, "step", "Chop the onions"); err != nil {
 		t.Fatal(err)
 	}
+	r.h.Entities()
 	if ts := r.h.entitiesOf("meals").byID["step"].(*esphome.TextSensor); ts.Get() != "Chop the onions" {
 		t.Errorf("the sensor says %q", ts.Get())
 	}
@@ -371,6 +428,89 @@ func TestAddonSoundsAreCapped(t *testing.T) {
 	quiet := []int16{100, -200}
 	if got := capPeak(quiet, maxPeak); got[1] != -200 {
 		t.Error("a quiet sound was changed")
+	}
+}
+
+// An updated add-on whose manifest adds a new entity can set its initial state right after hello, before
+// Home Assistant has reconnected and called Entities() for the new version.
+func TestUpdatedAddonSetsNewEntityBeforeRelist(t *testing.T) {
+	skipWithoutAddons(t)
+	r := newHostRig(t)
+	r.h.Entities() // 0.1.0's entities cached
+
+	r.mu.Lock()
+	r.g.Man.Version = "0.2.0"
+	r.g.Man.Entities = append(slices.Clone(r.g.Man.Entities),
+		addonapi.Entity{Domain: addonapi.DomainBinarySensor, ID: "paused", Name: "Paused"})
+	g2 := r.g
+	r.mu.Unlock()
+
+	path, err := r.h.Open(g2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := addonapi.Dial(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.SetEntity(ctx, "paused", true); err != nil {
+		t.Fatalf("setting new entity before Entities() relist: %v", err)
+	}
+	ents := r.h.Entities()
+	var found *esphome.BinarySensor
+	for _, e := range ents {
+		if e.Object() == "addon_meals_paused" {
+			found = e.(*esphome.BinarySensor)
+		}
+	}
+	if found == nil || !found.Get() {
+		t.Fatalf("new entity after relist: %+v", found)
+	}
+}
+
+// Ring look selects and the Turn screen select are told when the installed add-on list changes: when
+// add-ons load/relist, when a turn.style add-on opens, and when an add-on is removed.
+func TestTurnStylesNotifyOnAddonListChange(t *testing.T) {
+	skipWithoutAddons(t)
+	r := newHostRig(t)
+	oldLooks := led.InstalledLooks
+	stopRelist := r.h.startTurn()
+	t.Cleanup(func() {
+		stopRelist()
+		led.InstalledLooks = oldLooks
+	})
+
+	var ringHits, turnHits int
+	stopRing := led.LooksChanged.Listen(func(struct{}) { ringHits++ })
+	stopTurn := TurnStylesChanged.Listen(func(struct{}) { turnHits++ })
+	t.Cleanup(func() {
+		stopRing()
+		stopTurn()
+	})
+
+	component.Relist.Emit(struct{}{})
+	if ringHits != 1 || turnHits != 1 {
+		t.Fatalf("after Relist: ring=%d turn=%d, want 1, 1", ringHits, turnHits)
+	}
+
+	r.mu.Lock()
+	r.g.Man.Capabilities = append(slices.Clone(r.g.Man.Capabilities), addonapi.CapTurnStyle)
+	r.g.Agreed.Capabilities = append(slices.Clone(r.g.Agreed.Capabilities), addonapi.CapTurnStyle)
+	g := r.g
+	r.mu.Unlock()
+	if _, err := r.h.Open(g); err != nil {
+		t.Fatal(err)
+	}
+	if ringHits != 2 || turnHits != 2 {
+		t.Fatalf("after Open with turn.style: ring=%d turn=%d, want 2, 2", ringHits, turnHits)
+	}
+
+	r.h.Removed("meals")
+	if ringHits != 3 || turnHits != 3 {
+		t.Fatalf("after Removed: ring=%d turn=%d, want 3, 3", ringHits, turnHits)
 	}
 }
 

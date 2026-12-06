@@ -2,9 +2,7 @@ package home
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
-	"math"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
@@ -37,11 +35,15 @@ func (f *Feature) refreshOwnWeather() {
 	}
 	out := make([]hass.Day, len(days))
 	for i, d := range days {
-		out[i] = hass.Day{When: d.When, Condition: d.Condition, High: d.High, Low: d.Low, Rain: d.Rain}
+		out[i] = hass.Day{When: d.When, Condition: d.Condition, High: d.High, Low: d.Low, HasHigh: true, HasLow: true, Rain: d.Rain}
+	}
+	hours := make([]hass.Day, len(now.Hours))
+	for i, h := range now.Hours {
+		hours[i] = hass.Day{When: h.When, High: h.Temp, HasHigh: true}
 	}
 	f.mu.Lock()
 	f.own, f.ownAt = now, time.Now()
-	f.forecast, f.fetched = out, time.Now()
+	f.forecast, f.hourly, f.fetched = out, hours, time.Now()
 	f.mu.Unlock()
 	f.Changed.Emit(struct{}{})
 }
@@ -52,6 +54,5 @@ func (f *Feature) ownWeather() Weather {
 	if f.ownAt.IsZero() || time.Since(f.ownAt) > ownStale || f.own.Condition == "" {
 		return Weather{}
 	}
-	// Adding zero turns the -0 that rounding -0.4 gives into 0, which is what a thermometer says.
-	return Weather{Condition: f.own.Condition, Temp: fmt.Sprintf("%.0f°", math.Round(f.own.Temp)+0)}
+	return Weather{Condition: f.own.Condition, Temp: tempText(f.own.Temp, config.Get().Home.Fahrenheit())}
 }

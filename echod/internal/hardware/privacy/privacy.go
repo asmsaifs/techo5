@@ -6,6 +6,7 @@ package privacy
 
 import (
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -44,14 +45,30 @@ func present(path string) bool {
 	return err == nil
 }
 
-// softwareCut is set by a device whose mute exists only in software (the Echo Spot), and by the 2nd
-// gen Show 8 on TECHO5's mainline kernel for its software mute over the latch (platform_athena.go);
-// nothing else ever sets it.
+// softwareCut is set by a device whose mute exists only in software (the Echo Spot), and by
+// mainline kernels without gpio-privacy for their software mute over the hardware latch
+// (platform_athena.go, platform_donut.go); nothing else ever sets it.
 var softwareCut atomic.Bool
 
-// SoftwareCut reports whether the capture source must hand on silence because a software mute is on.
-// It is always false where only the hardware cuts the microphones.
-func SoftwareCut() bool { return softwareCut.Load() }
+// SoftwareCut reports whether the capture source must hand on silence: a software mute is on, or
+// something has hushed the microphones for a moment of its own (Hush). Without either it is false where
+// only the hardware cuts the microphones.
+func SoftwareCut() bool { return softwareCut.Load() || hushes.Load() > 0 }
+
+// hushes counts the Hush calls not yet let go of.
+var hushes atomic.Int32
+
+// Hush has the capture source hand on silence until release is called, whatever the mute: for a moment
+// in which nothing must be heard, kept or streamed (feature/portal reading a password aloud). Wake
+// detection, the pre-roll history, a kept clip, the baby monitor and a call all get silence from the
+// next frame, the way a software mute gives it them. It is not a mute: the mute's state, its light and
+// what is saved of it do not move, and the hardware latch is not touched. release may be called more than
+// once; only the first counts.
+func Hush() (release func()) {
+	hushes.Add(1)
+	var once sync.Once
+	return func() { once.Do(func() { hushes.Add(-1) }) }
+}
 
 // Seed puts the saved mute in force before the first frame is captured, on a device whose mute is
 // the daemon's own.
@@ -61,10 +78,10 @@ func SoftwareCut() bool { return softwareCut.Load() }
 // and powered on, the pre-roll history and wake detection heard the room for that window, and a wake
 // word spoken in it started a turn on a device its owner believed was deaf. Short, and every boot.
 //
-// Only where the cut is software (the Spot, and the software mute of the 2nd gen Show 8 on TECHO5's
-// mainline kernel). On any other Show or a Dot the hardware holds the microphones and nothing reads
-// this; setting it there would be worse than useless, because unmuting writes the latch rather
-// than this flag and the frames would stay silent afterwards.
+// Only where the cut is software (the Spot, and the software mute over the hardware latch on
+// mainline kernels without gpio-privacy). On stock Shows and Dots the hardware holds the
+// microphones and nothing reads this; setting it there would be worse than useless, because
+// unmuting writes the latch rather than this flag and the frames would stay silent afterwards.
 func Seed(muted bool) { seedSoftwareCut(muted) }
 
 // heldHere is whether this process is the daemon, the one that holds the mute. Another process (the
@@ -93,7 +110,7 @@ func SetCodec(cut func(bool) error, read func() (bool, error)) {
 	codecRead.Store(&read)
 }
 
-//lint:ignore U1000 used by the 2nd gen Show 8's mute (platform_athena.go), which the Spot, Dot and panel builds leave out
+//lint:ignore U1000 used by mainline latch backends (platform_athena.go, platform_donut.go) which some builds leave out
 func codecCut(cut bool) error {
 	fn := codec.Load()
 	if fn == nil {

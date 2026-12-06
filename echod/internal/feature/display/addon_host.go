@@ -27,6 +27,13 @@ type screenHost interface {
 	DismissCard(id string)
 	Asked(id string)
 	Image(id string, b *addonapi.Block) ([]byte, string, bool)
+	Holding() string
+	PanelOwner() string
+	PanelTaking() string
+	PanelReleasing() bool
+	ReleasePanel(id, reason string) string
+	PanelTouch(id string, finger int, phase string, x, y int) bool
+	PanelInput(id string, inputs []addonapi.PanelInput) bool
 }
 
 // hostScene is an add-on's page or card as the host keeps it.
@@ -71,6 +78,29 @@ func forgetTiles() {
 	tilesKept.mu.Unlock()
 }
 
+// drawerTiles is the add-ons with a tile in the drawer's Add-ons tab (on the Spot, an item on the
+// add-ons dial): every running add-on with a page, but those whose addon.json says "drawer": false, whose
+// page comes up only when they bring it up.
+func drawerTiles() []addonhost.ScreenTile {
+	var out []addonhost.ScreenTile
+	for _, t := range addonTiles() {
+		if !t.NoDrawer {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// addonFull is whether a running add-on's page is drawn on the whole screen (screen.full).
+func addonFull(id string) bool {
+	for _, t := range addonTiles() {
+		if t.ID == id {
+			return t.Full
+		}
+	}
+	return false
+}
+
 // addonName is a running add-on's name, as its listing gives it; its id when it has none.
 func addonName(id string) string {
 	for _, t := range addonTiles() {
@@ -100,4 +130,10 @@ func addonRunning(id string) bool {
 		}
 	}
 	return false
+}
+
+// addonHoldingNow is whether an add-on holds the screen on its page now.
+func addonHoldingNow() bool {
+	h := addonHost()
+	return h != nil && h.Holding() != ""
 }

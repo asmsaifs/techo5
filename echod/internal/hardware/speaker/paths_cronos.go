@@ -59,17 +59,6 @@ var DRAMHold = onThinkSmart("", onSkylight("", onMainline("", "/dev/snd/pcmC0D1c
 // seen to end the storm on a unit yet.
 const startFull = true
 
-// A mixer write, as the shared player applies it.
-type kctl struct {
-	name  string
-	value string
-	level int32
-	blob  []byte
-	// ifPresent writes the control only on a unit that has it: a part that differs between units of
-	// the same model, rather than one that should always be there.
-	ifPresent bool
-}
-
 // On cronos the AIC3101 codec is left as the kernel brings it up, the playback stream is driven
 // at unity and the volume curve is applied in software; there is nothing to route, and the
 // amplifier switch is never touched (see AmpSwitch below). One write matters: the MAX98396 comes
@@ -228,9 +217,9 @@ const hwBits = Bits
 
 // softRef is whether the speaker may feed the software echo reference (lib/echoref), which it does
 // only while the microphones use it (echoref.InUse): athena on the mainline kernel, when the card's
-// own DL1_AWB_Record did not open (mic/athena.go), and the 1st gen Echo Show 5, whose loopback the
-// canceller cannot use above the bass (mic/softref_cronos.go).
-var softRef = layout.AthenaMainline() || layout.Checkers() || layout.Crown() || layout.ThinkSmart()
+// own DL1_AWB_Record did not open (mic/athena.go), and both Echo Show 5s and the 1st gen Show 8, whose
+// loopback the canceller cannot use above the bass (mic/softref_cronos.go).
+var softRef = layout.AthenaMainline() || layout.Show5() || layout.Crown() || layout.ThinkSmart()
 
 // onMainline picks the value for athena on TECHO5's mainline kernel over any other.
 func onMainline[T any](mainline, other T) T {

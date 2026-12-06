@@ -5,9 +5,11 @@ package setup
 import (
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addons"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addons/catalog"
 	"github.com/HuskerMinion/techo5/echod/internal/update"
@@ -16,7 +18,7 @@ import (
 // The warning, word for word as it was agreed. Changing it is a decision, not an edit: this test is
 // where that shows.
 func TestTheAddonWarningIsTheAgreedText(t *testing.T) {
-	text := strings.Join(strings.Fields(addonWarning), " ")
+	text := strings.Join(strings.Fields(addonWarning()), " ")
 	want := "<p><strong>Add-ons run on this device with access to its microphones, speaker, network and your Home " +
 		"Assistant connection.</strong> They are made and kept by their authors, not by TECHO5. Being listed here means " +
 		"it was looked over when it was added. It doesn't mean it's safe, that it will keep working, or that later " +
@@ -218,12 +220,24 @@ func TestAnInstallWithoutTheBoxIsRefused(t *testing.T) {
 
 // The card's forms come back to it, on System.
 func TestTheAddonFormsComeBackToTheCard(t *testing.T) {
-	for _, what := range []string{"addon-install", "addon-update", "addon-start", "addon-stop", "addon-remove", "addon-check"} {
+	for _, what := range []string{"addon-install", "addon-update", "addon-start", "addon-stop", "addon-release", "addon-remove", "addon-check"} {
 		if sectionOf(what) != "addons" || tabFor[what] != "system" {
 			t.Errorf("%s comes back to %s on %s", what, sectionOf(what), tabFor[what])
 		}
 		if _, ok := saves[what]; !ok {
 			t.Errorf("%s has no save", what)
 		}
+	}
+}
+
+// What an update newly asks of Home Assistant is said in the page's language, its entity and action as
+// they are.
+func TestMoreAsksHomeAssistant(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	_ = config.Set().Screen().Language("de")
+	got := moreWords([]string{"reading light.kitchen from Home Assistant", "the Home Assistant action light.turn_on"})
+	want := []string{"das Lesen von light.kitchen aus Home Assistant", "die Home-Assistant-Aktion light.turn_on"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("moreWords = %q, want %q", got, want)
 	}
 }

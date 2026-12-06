@@ -28,14 +28,42 @@ import (
 // screen capability, so a device that has no screen ops skips that version.
 const Version = 1
 
-// Levels are the catalog's names for what this package speaks: stage 1, and stage 2's screen.
+// Levels are the catalog's names for what this package speaks: stage 1, stage 2's screen, and stage
+// 3's voice.
 const (
 	LevelAPI1    = "api1"
 	LevelScreen1 = "screen1"
+	// LevelVoice1 is stage 3's: the voice (voice.events, voice.transcripts) and Home Assistant reads
+	// and calls (ha.read, ha.call).
+	LevelVoice1 = "voice1"
+	// LevelHold1 is holding the screen (screen.hold): an add-on keeping its page up, with touches
+	// going only to it and swipes nowhere, when Home Assistant asks.
+	LevelHold1 = "hold1"
+	// LevelPanel1 is taking the whole panel (panel.take): an add-on drawing its own display server on
+	// DRM or the framebuffer, receiving calibrated touches and Back, and streaming 48 kHz PCM audio
+	// through the device's speaker.
+	LevelPanel1 = "panel1"
+	// LevelTmp1 is per-add-on memory scratch space (tmp_mb): a dedicated tmpfs mounted at
+	// /run/techo5-addons/<id>/tmp (named in TECHO5_ADDON_TMP) while the add-on runs and unmounted when
+	// it stops.
+	LevelTmp1 = "tmp1"
+	// LevelTurn1 is a look for the turn screen (turn.style): pictures the add-on gives once, which the
+	// daemon plays during voice turns (turn.go).
+	LevelTurn1 = "turn1"
+	// LevelTurn2 extends turn.style packs with per-phase headings, word styling or picture-only mode,
+	// installed font selection, and a pack frame rate overridden per phase (turn.go).
+	LevelTurn2 = "turn2"
+	// LevelPage1 is the page's options: a page on the whole screen (screen.full), and an add-on whose
+	// tile is left out of the drawer's Add-ons tab (addon.json's "drawer": false).
+	LevelPage1 = "page1"
 )
 
 // EnvSocket names the environment variable the daemon gives an add-on the socket's path in.
 const EnvSocket = "TECHO5_ADDON_API"
+
+// EnvTmp names the environment variable the daemon gives an add-on its tmpfs scratch folder in when
+// addon.json sets tmp_mb.
+const EnvTmp = "TECHO5_ADDON_TMP"
 
 // Limits, the same on both ends. Past one a request is answered too_large or rate_limited; an add-on
 // that keeps on is disconnected for a minute.
@@ -75,11 +103,39 @@ const (
 	// CapScreen is stage 2's ("screen1"): a page of the add-on's own under the Add-ons tab, and a small
 	// card over the clock.
 	CapScreen = "screen"
+	// CapScreenHold ("hold1") lets the add-on hold the screen on its page when Home Assistant asks,
+	// with touches going only to its page and swipes nowhere, until it lets go or the owner ends it
+	// with the volume buttons or on the setup page; it is in bold, and needs CapScreen and a command
+	// or a switch from Home Assistant.
+	CapScreenHold = "screen.hold"
+	// CapScreenFull ("page1") has the add-on's page drawn on the whole screen, without the name bar:
+	// the daemon still draws the way out, a × over the scene in a corner, and a swipe down from the top
+	// edge leaves as well. It needs CapScreen.
+	CapScreenFull = "screen.full"
+	// CapPanel ("panel1") lets the add-on take the whole display panel (DRM master or framebuffer) when
+	// asked, receive calibrated touch and Back events while it holds it, and play 48 kHz stereo PCM
+	// through the device's speaker; it is in bold, and needs CapScreen.
+	CapPanel = "panel"
+	// CapVoiceEvents is stage 3's ("voice1"): when somebody talks to the device, as the screen's cue
+	// follows it (voice events), never what is said. CapVoiceTranscripts adds the words heard and the
+	// reply to them; it is a line of its own, in bold, and needs CapVoiceEvents.
+	CapVoiceEvents      = "voice.events"
+	CapVoiceTranscripts = "voice.transcripts"
+	// CapHARead and CapHACall are stage 3's ("voice1"): reading the Home Assistant entities the add-on
+	// lists, and asking Home Assistant to run the actions it lists (ha.go).
+	CapHARead = "ha.read"
+	CapHACall = "ha.call"
 )
+
+// CapTurnStyle ("turn1") lets the add-on give the device a look for its turn screen: pictures for
+// each phase of a voice turn, given once, which the daemon plays (turn.go). It sees nothing of what is
+// said; with CapVoiceEvents beside it, it knows when a turn happens as any such add-on does.
+const CapTurnStyle = "turn.style"
 
 // Capabilities is every capability this level knows, in the order the consent screen lists them.
 var Capabilities = []string{CapCommands, CapEvents, CapSpeak, CapSound, CapTimers, CapKeepAwake, CapSettings,
-	CapEntities, CapMedia, CapScreen}
+	CapEntities, CapMedia, CapScreen, CapScreenFull, CapScreenHold, CapPanel, CapTurnStyle, CapVoiceEvents, CapVoiceTranscripts, CapHARead, CapHACall, CapLibraryRead,
+	CapButtons, CapDeviceState, CapAlarmsRead}
 
 // Ops an add-on can ask for.
 const (
@@ -104,14 +160,31 @@ const (
 	OpMediaStop     = "media.stop"
 	OpMediaStatus   = "media.status"
 
-	// Stage 2, with the screen capability.
-	OpSceneSet    = "scene.set"
-	OpScenePatch  = "scene.patch"
-	OpScreenOpen  = "screen.open"
-	OpScreenClose = "screen.close"
-	OpCardClear   = "card.clear"
-	OpImagePut    = "image.put"
-	OpImageDrop   = "image.drop"
+	// Stage 2, with the screen capability (and screen.hold for hold/release).
+	OpSceneSet      = "scene.set"
+	OpScenePatch    = "scene.patch"
+	OpScreenOpen    = "screen.open"
+	OpScreenHold    = "screen.hold"
+	OpScreenRelease = "screen.release"
+	OpScreenClose   = "screen.close"
+	OpCardClear     = "card.clear"
+	OpImagePut      = "image.put"
+	OpImageDrop     = "image.drop"
+
+	// Direct panel handoff, with the panel capability.
+	OpPanelTake    = "panel.take"
+	OpPanelRelease = "panel.release"
+
+	// Turn styles, with the turn.style capability (turn.go).
+	OpTurnFrame = "turn.frame"
+	OpTurnPack  = "turn.pack"
+	OpTurnClear = "turn.clear"
+
+	// Stage 3, with the voice.events capability.
+	OpVoiceStatus = "voice.status"
+	// Stage 3, with ha.read and ha.call.
+	OpHAGet  = "ha.get"
+	OpHACall = "ha.call"
 )
 
 // Events the daemon sends.
@@ -129,6 +202,17 @@ const (
 	EventBack        = "back"
 	EventScreenState = "screen.state"
 	EventChange      = "change"
+
+	// Direct panel handoff, with the panel capability.
+	EventPanelState = "panel.state"
+	EventPanelTouch = "panel.touch"
+	EventPanelKey   = "panel.key"
+	EventPanelInput = "panel.input"
+
+	// Stage 3, with the voice.events capability.
+	EventVoice = "voice"
+	// Stage 3, with ha.read.
+	EventHAState = "ha.state"
 )
 
 // Error codes, a fixed set.
@@ -141,6 +225,8 @@ const (
 	CodeBusy        = "busy"
 	CodeUnavailable = "unavailable"
 	CodeInternal    = "internal"
+	// CodeNotFound is a library path that is not there (library1).
+	CodeNotFound = "not_found"
 )
 
 // Request is what an add-on sends.
@@ -354,4 +440,12 @@ type Device struct {
 	Language string `json:"language"`
 	// Version is the TECHO5 release it runs.
 	Version string `json:"version,omitempty"`
+	// From stage 4 ("device1"): the IANA time zone the device keeps its clock in, its screen's 24-hour
+	// clock setting, how it shows temperatures (UnitsF or UnitsC), and its screen's text size in percent
+	// (100 without a screen). A device before stage 4 leaves them out; a locale event says them again
+	// when one changes.
+	TimeZone string `json:"time_zone,omitempty"`
+	Clock24  bool   `json:"clock_24"`
+	Units    string `json:"units,omitempty"`
+	TextSize int    `json:"text_size,omitempty"`
 }

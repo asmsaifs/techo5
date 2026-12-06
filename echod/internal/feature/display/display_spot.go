@@ -34,6 +34,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	esphome "github.com/ygelfand/go-esphome-device"
@@ -56,6 +57,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/mute"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/portal"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/presence"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/remind"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/setup"
@@ -154,7 +156,9 @@ type Display struct {
 	// clockPos is Clock position, the clock across the middle or at the foot (clock_layout_spot.go).
 	clockPos *esphome.Select
 	// fontSel is Screen font, the font of every word the screen draws (font.go).
-	fontSel *esphome.Select
+	fontSel    *esphome.Select
+	fontOpts   *component.Options
+	fontsReady atomic.Bool
 	// textSizeSel is Screen text size, how large those words are drawn (text_size.go).
 	textSizeSel *esphome.Select
 	// styleNamed is the clock style a swipe turned to, said on the clock until styleNamedUntil.
@@ -187,6 +191,9 @@ type Display struct {
 	weatherFx *esphome.Switch
 	// muteRing is the muted ring drawn thin and dim, on or off (mutering_spot.go).
 	muteRing *esphome.Switch
+	// micOffSw is Show Microphone off (mic_off_pill.go): hides MICROPHONE OFF over the clock while
+	// keeping the red muted ring.
+	micOffSw *esphome.Switch
 	// camDot and idleRing are the quieter rims of #431 (rimdot_spot.go).
 	camDot   *esphome.Select
 	idleRing *esphome.Switch
@@ -229,6 +236,9 @@ type Display struct {
 	link          linkWatch // whether Home Assistant and the Wi-Fi are there, for the clock faces to say
 	volume        int
 	volAt         time.Time
+	// volFollowed is the level shown being the followed player's on Now Playing, a percentage, rather
+	// than this device's steps (volume_swipe.go).
+	volFollowed bool
 
 	// menuOpen is the ring menu on the screen, menuMode what it shows; menuSel the item at (or turning
 	// to) the top; menuRot the dial's rotation now and menuRest where it is heading; menuAt the last
@@ -324,8 +334,10 @@ type Display struct {
 	slideshowIdleSince time.Time
 
 	// weatherArmed is a weather question in progress; weatherUntil when the weather face comes down.
+	// sun caches today's sun times per minute for the frame loop.
 	weatherArmed bool
 	weatherUntil time.Time
+	sun          sunCache
 	calUntil     time.Time // the calendar face's, the same way
 
 	// quiet is a turn that was a screen command ("go home", "show the deck"): its words and reply are
@@ -372,6 +384,7 @@ type Display struct {
 	vp            videoPainter
 	vask          askLatch
 	pask          askLatch // the setup page's asking, drawn (pageAsk)
+	portalAsk     askLatch // the sign-in page drawn (portal_spot.go), so a tap answers the page on the screen
 	videoLit      uint64
 
 	// notifyLit is the last notification that lit the face, once per notification like videoLit.
@@ -423,19 +436,25 @@ func build() *Display {
 	firstrun.OnClock(func(on bool) { setClockFormat(d.clock, on, config.Get().Screen.NoAMPM); d.wake() })
 	d.clockStyleSel = clockStyleSelect(d)
 	d.clockPos = clockPositionSelect(d.wake)
-	d.fontSel = fontSelect(d)
+	d.fontSel, d.fontOpts = fontSelect(d)
+	fonts.Changed.Listen(func(struct{}) { d.syncFonts(); d.wake() })
 	d.textSizeSel = textSizeSelect(d)
 	setup.SetScreen(&setup.ScreenChoices{Styles: clockStyleOptions(), Current: clockStyleIndex, Choose: d.setClockStyle,
-		Fonts: fonts.Names(), FontNow: fontIndex, ChooseFont: d.setFont,
+		Skins: skinOptions(), SkinNow: skinIndex, ChooseSkin: func(i int) { setSkin(d.skinSl, i); d.wake() },
+		Fonts: fonts.Names, FontNow: fontIndex, ChooseFont: d.setFont,
 		OwnFonts: ownFonts, AddFont: d.addOwnFont, RemoveFont: d.removeOwnFont, MaxFont: fonts.MaxOwnFile,
 		Taps: clockTapOptions(), TapNow: clockTapIndex, ChooseTap: func(i int) { setClockTap(d.clockTap, i) },
 		Places: spotWorld, Swipe: func(on bool) { setStyleSwipe(d.styleSwipeSw, on) }, VolumeSwipe: func(on bool) { setVolumeSwipe(d.volumeSwipeSw, on) },
-		IgnoreRoomLights: d.setRoomLightsIgnored})
+		IgnoreRoomLights: d.setRoomLightsIgnored, GlowNow: d.glowSetting, SetGlow: func(v int) { d.setGlow(v, false) },
+		ShowMicOffHere: func() bool { return muteLightSaysIt() }, ShowMicOff: func(on bool) { setMicOffPillSaved(d.micOffSw, on, d.wake) },
+		SubtleMuteRing: func(on bool) { setMuteRingSubtleSaved(d.muteRing, on, d.wake) }})
 	d.camTime = cameraTimeSelect()
 	d.answerTime = answerTimeSelect()
 	d.turnStyle = turnStyleSelect(d.wake)
+	d.addonTurnStart(component.NewOptions(d.turnStyle))
 	d.skinSl = skinSelect(d.wake)
 	d.callBtn = callButtonSwitch(d.wake)
+	d.micOffSw = micOffPillSwitch(d.wake)
 	d.saverBtn, d.saverHideBtn = screensaverButton(d), screensaverHideButton(d)
 	d.styleSwipeSw = styleSwipeSwitch()
 	d.clockTap = clockTapSelect()
@@ -453,10 +472,18 @@ func build() *Display {
 	d.nightMode = nightModeSwitch(d)
 	d.lang = langSelect()
 	voice.Changed.Listen(d.changed)
+	voice.SetShownHere(func(heard string) bool { return home.Get().MatchCamera(heard) != "" })
 	go d.watchLink()
+	// The network wanting a sign-in is said as soon as it is found, not at the next look.
+	portal.Changed.Listen(func(struct{}) {
+		d.link.look(time.Now())
+		d.wake()
+	})
 	media.Get().OnVolume.Listen(d.volumeMoved)
+	home.Get().FollowVolume.Listen(d.followedVolumeHeard)
 	ambient.Get().Lux.Listen(d.lux)
 	touch.Get().Gestures.Listen(d.gesture)
+	touch.Get().Contacts.Listen(d.panelContact)
 	touch.Get().Landed.Listen(d.fingerLanded)
 	touch.Get().Down.Listen(d.fingerDown)
 	timer.Get().Changed.Listen(func(struct{}) { d.ringLights() })
@@ -492,6 +519,14 @@ func build() *Display {
 		d.mu.Unlock()
 		d.wake()
 	})
+	media.Get().OnStop.Listen(func(struct{}) {
+		if !home.Get().StationClaiming() {
+			d.mu.Lock()
+			d.radioCue = time.Time{}
+			d.mu.Unlock()
+		}
+		d.wake()
+	})
 	btaudio.Get().Changed.Listen(func(btaudio.State) { d.wake() })
 	houseword.Get().Changed.Listen(func(struct{}) { d.wake() })
 	d.listenDashboard()
@@ -519,24 +554,26 @@ func (d *Display) timerStyleSel() *esphome.Select { return nil }
 func (d *Display) skinSel() *esphome.Select { return d.skinSl }
 
 func (d *Display) Entities() []esphome.Entity {
-	return []esphome.Entity{d.light, d.power, d.roomSw, d.auto, d.clock, d.clockStyleSel, d.clockPos, d.camTime, d.answerTime, d.turnStyle, d.skinSl, d.callBtn, d.saverBtn, d.saverHideBtn, d.weatherFx, d.muteRing, d.camDot, d.idleRing, d.lang, d.styleSwipeSw, d.volumeSwipeSw, d.clockTap, d.fontSel, d.textSizeSel,
+	return []esphome.Entity{d.light, d.power, d.roomSw, d.auto, d.clock, d.clockStyleSel, d.clockPos, d.camTime, d.answerTime, d.turnStyle, d.skinSl, d.callBtn, d.micOffSw, d.saverBtn, d.saverHideBtn, d.weatherFx, d.muteRing, d.camDot, d.idleRing, d.lang, d.styleSwipeSw, d.volumeSwipeSw, d.clockTap, d.fontSel, d.textSizeSel,
 		d.nightHours, d.nightStart, d.nightEnd, d.weekendStart, d.weekendEnd, d.nightMode, d.atNight, d.nightStyle, d.glowLevel, d.nightInfoSw}
 }
 
 // Restore lights the panel the way it was left.
 func (d *Display) Restore(c config.Config) {
 	setClockFormat(d.clock, c.Screen.Clock24, c.Screen.NoAMPM)
+	setScreenLang(d.lang, c.Screen.Language)
 	d.roomSw.Set(c.Screen.IgnoreRoomLights)
 	d.describeScreen()
 	d.clockStyleSel.Set(clockStyles[clockStyleIndex()].label)
 	d.clockPos.Set(clockPositions[clockPositionIndex()].label)
-	d.fontSel.Set(fonts.Names()[fontIndex()])
+	d.restoreFonts()
 	d.textSizeSel.Set(textSizeOptions()[textSizeIndex()])
 	d.camTime.Set(cameraTimes[cameraTimeIndex()].label)
 	d.answerTime.Set(answerTimes[answerTimeIndex()].label)
-	d.turnStyle.Set(turnStyles[turnStyleIndex()].label)
+	d.turnStyle.Set(currentTurnStyle().label)
 	d.skinSl.Set(skins[skinIndex()].label)
 	setCallButton(d.callBtn, c.Screen.CallButton)
+	setMicOffPill(d.micOffSw, !c.Screen.NoMicOffPill)
 	d.styleSwipeSw.Set(!c.Screen.NoStyleSwipe)
 	d.clockTap.Set(clockTapChoices()[clockTapIndex()].label)
 	d.volumeSwipeSw.Set(!c.Screen.NoVolumeSwipe)
@@ -580,7 +617,9 @@ func (d *Display) apply(on bool, pct int, save bool) {
 	d.mu.Unlock()
 	d.relight(true)
 
-	d.light.Set(esphome.LightState{On: on, Brightness: float32(pct) / 100, ColorMode: esphome.ColorModeBrightness})
+	if d.light != nil {
+		d.light.Set(esphome.LightState{On: on, Brightness: float32(pct) / 100, ColorMode: esphome.ColorModeBrightness})
+	}
 	if d.power != nil {
 		d.power.Set(on)
 	}
@@ -695,7 +734,8 @@ func (d *Display) lux(float64) {
 func (d *Display) changed(s voice.State) {
 	d.mu.Lock()
 	newHeard := s.Heard != "" && s.Heard != d.view.Heard
-	if (s.Phase == "listening" && d.view.Phase != "listening") || s.Failed != "" {
+	newTurn := s.Phase == "listening" && d.view.Phase != "listening"
+	if newTurn || s.Failed != "" {
 		// A request that failed is said whatever was put away before it: it is a new thing to say.
 		d.quiet = false
 	}
@@ -741,12 +781,15 @@ func (d *Display) changed(s voice.State) {
 		}
 	}
 	d.mu.Unlock()
+	if newTurn {
+		resetAddonTurnPhase()
+	}
 	d.wake()
 }
 
 func (d *Display) volumeMoved(step int) {
 	d.mu.Lock()
-	d.volume, d.volAt = step, time.Now()
+	d.volume, d.volAt, d.volFollowed = step, time.Now(), false
 	d.mu.Unlock()
 	d.wake()
 }
@@ -754,6 +797,9 @@ func (d *Display) volumeMoved(step int) {
 // gesture is a finger on the panel. It runs on the touch reader's goroutine: it records, acts and
 // wakes the loop, and never draws.
 func (d *Display) gesture(g touch.Gesture) {
+	if d.panelActive() {
+		return
+	}
 	d.mu.Lock()
 	on, open := d.on, d.menuOpen
 	d.touchedAt = time.Now()
@@ -784,7 +830,7 @@ func (d *Display) gesture(g touch.Gesture) {
 			}
 			byNight := d.darkByNight()
 			d.apply(true, d.ceilingOrDefault(), true)
-			if byNight && g.Kind == touch.Hold && !held && !ringingNow(time.Now()).any() {
+			if byNight && g.Kind == touch.Hold && !held && !addonHoldingNow() && !ringingNow(time.Now()).any() {
 				d.mu.Lock()
 				d.openMenu(modeMain, itemTalk)
 				d.spinning, d.spinAngle = true, fingerAngle(g.X, g.Y)
@@ -814,7 +860,7 @@ func (d *Display) gesture(g touch.Gesture) {
 			d.wake()
 			return
 		}
-		if n, up := notify.Get().Card(); up && g.Kind == touch.Tap && nightInfoOn() {
+		if n, up := notify.Get().Card(); up && (!addonHoldingNow() || keptOverHeld(n)) && g.Kind == touch.Tap && nightInfoOn() {
 			// Night clock shows Next up and notifications: the card on the night clock is tapped away,
 			// and the night light stays. One with buttons is not drawn there (gateNotice), so this is a
 			// tap on the card alone.
@@ -826,7 +872,7 @@ func (d *Display) gesture(g touch.Gesture) {
 		case touch.Tap, touch.Hold, touch.SwipeUp, touch.SwipeDown, touch.SwipeLeft, touch.SwipeRight:
 			d.liftNight()
 		}
-		if g.Kind == touch.Hold {
+		if g.Kind == touch.Hold && !addonHoldingNow() {
 			d.mu.Lock()
 			d.openMenu(modeMain, itemTalk)
 			d.spinning, d.spinAngle = true, fingerAngle(g.X, g.Y)
@@ -867,6 +913,53 @@ func (d *Display) gesture(g touch.Gesture) {
 		d.wake()
 		return
 	}
+	// The sign-in page takes every finger while it is up (portal_spot.go).
+	if d.portalGestureSpot(g) {
+		return
+	}
+	// First run still to do takes every finger, as the face it draws is all there is.
+	if d.firstRunActive() {
+		if g.Kind == touch.Tap {
+			d.firstRunTapSpot(g.X, g.Y)
+		}
+		return
+	}
+	// A critical notification takes the face over a reminder and an announcement (render_spot.go), and
+	// the taps with it, unless a camera view is over it: gated as the face is (gateCamera), so a view
+	// held back for the night does not take taps from the card that is showing. With an add-on holding
+	// the face, a notice kept over it (keptOverHeld) takes the face the same way once released.
+	if cam, camera := home.Get().Camera(); addonHoldingNow() || func() bool { _, up := d.gateCamera(cam, camera, nightNow(time.Now())); return !up }() {
+		if n, up := notify.Get().Card(); up && (n.Critical || (addonHoldingNow() && keptOverHeld(n))) {
+			if held {
+				d.releaseHeld()
+				d.wake()
+				return
+			}
+			if g.Kind == touch.Tap && d.r != nil {
+				d.r.tapNotifyFace(n, image.Pt(g.X, g.Y))
+			}
+			d.wake()
+			return
+		}
+	}
+	// An add-on holding the face takes every finger below a call, a ring, the setup page's let-in, a
+	// network sign-in, first run and a critical notification, including a long press that would otherwise
+	// open the ring menu.
+	if d.addonPageHeld() {
+		if held {
+			d.releaseHeld()
+			d.wake()
+			return
+		}
+		if d.captionsTap(g) {
+			return
+		}
+		if g.Kind != touch.Hold {
+			d.addonGesture(g)
+		}
+		d.wake()
+		return
+	}
 	// A DLNA video asking to be shown, the same way; then the video face, which takes every finger.
 	if _, _, _, asking := video.Get().Asking(); asking {
 		if id, ok := d.vask.answerable(time.Now()); ok && g.Kind == touch.Tap {
@@ -881,13 +974,6 @@ func (d *Display) gesture(g touch.Gesture) {
 		d.videoGestureSpot(g)
 		return
 	}
-	// First run still to do takes every finger, as the face it draws is all there is.
-	if d.firstRunActive() {
-		if g.Kind == touch.Tap {
-			d.firstRunTapSpot(g.X, g.Y)
-		}
-		return
-	}
 	// The microphone open for an announcement: its face takes every gesture, because a face nobody
 	// can leave is one you have to wait out. A tap is "that is all of it" and sends what was said; a
 	// hold throws it away.
@@ -900,18 +986,6 @@ func (d *Display) gesture(g touch.Gesture) {
 		}
 		d.wake()
 		return
-	}
-	// A critical notification takes the face over a reminder and an announcement (render_spot.go), and
-	// the taps with it, unless a camera view is over it: gated as the face is (gateCamera), so a view
-	// held back for the night does not take taps from the card that is showing.
-	if cam, camera := home.Get().Camera(); func() bool { _, up := d.gateCamera(cam, camera, nightNow(time.Now())); return !up }() {
-		if n, up := notify.Get().Card(); up && n.Critical {
-			if g.Kind == touch.Tap && d.r != nil {
-				d.r.tapNotifyFace(n, image.Pt(g.X, g.Y))
-			}
-			d.wake()
-			return
-		}
 	}
 	// A reminder takes the face, over an announcement, and every gesture on it is its.
 	if _, showing := remind.Get().Showing(); showing {
@@ -1034,7 +1108,9 @@ func (d *Display) gesture(g touch.Gesture) {
 	if d.musicFaceUp() {
 		switch g.Kind {
 		case touch.Tap:
-			if onDone(g.X, g.Y) {
+			if onSpeaker(g.X, g.Y) {
+				d.locked(func() { d.openMenu(modeMusicVolume, "") })
+			} else if onDone(g.X, g.Y) {
 				go stopMusic()
 			} else if onStar(g.X, g.Y) {
 				go d.favoriteSpot()
@@ -1089,14 +1165,19 @@ func (d *Display) gesture(g touch.Gesture) {
 		d.mu.Lock()
 		idle := pageIdle(d.view.Phase)
 		d.mu.Unlock()
+		// The network wanting a sign-in, its notice put away: the clock brings it back (portal_spot.go).
+		if idle && portalNoticeAgain() {
+			d.wake()
+			return
+		}
 		if idle && d.clockTapTaken() {
 			return
 		}
 		voice.Get().Action()
 	case touch.SwipeUp:
-		swipeVolume(+1)
+		d.pageSwipeVolume(+1)
 	case touch.SwipeDown:
-		swipeVolume(-1)
+		d.pageSwipeVolume(-1)
 	case touch.SwipeLeft, touch.SwipeRight:
 		// Over the screensaver, the next photo or the one before (#502).
 		dir := +1
@@ -1334,6 +1415,8 @@ func (d *Display) jogBy(mode menuMode, steps int) {
 	switch mode {
 	case modeVolume:
 		media.Get().Adjust(steps)
+	case modeMusicVolume:
+		musicVolumeBy(steps)
 	}
 }
 
@@ -1344,6 +1427,8 @@ func (d *Display) finishJog(mode menuMode) {
 	switch mode {
 	case modeVolume:
 		d.openMenu(modeMain, itemVolume)
+	case modeMusicVolume:
+		d.closeMenu() // back to the face it was opened from
 	}
 }
 
@@ -1497,6 +1582,7 @@ func (d *Display) Start(context.Context) error {
 	fw, fh := dev.FrameSize()
 	w, h := dev.Size()
 	addonhost.SetScreenSize(w, h) // what hello tells an add-on
+	d.tellAddonScreen()
 	d.addonStart()
 	video.Get().UseScreen(video.Screen{W: w, H: h, Rotated: dev.Rotated(), PixFmt: dev.PixFmt()}, fw, fh)
 	d.settleScreen(dev)
@@ -1505,6 +1591,13 @@ func (d *Display) Start(context.Context) error {
 }
 
 func (d *Display) Close() error {
+	d.mu.Lock()
+	if d.glowTimer != nil {
+		d.glowTimer.Stop()
+		d.glowTimer = nil
+	}
+	d.glowUntil = time.Time{}
+	d.mu.Unlock()
 	if d.dev == nil {
 		return nil
 	}
@@ -1516,6 +1609,16 @@ func (d *Display) Close() error {
 
 // Run redraws until ctx is canceled: on the second while idle, faster while something moves.
 func (d *Display) Run(ctx context.Context) error {
+	btCtx, stopBT := context.WithCancel(ctx)
+	btDone := make(chan struct{})
+	go func() {
+		defer close(btDone)
+		d.watchBTInputs(btCtx)
+	}()
+	defer func() {
+		stopBT()
+		<-btDone
+	}()
 	go d.settle(ctx)
 	for {
 		wait := d.frame()
@@ -1614,10 +1717,32 @@ func (d *Display) frame() (next time.Duration) {
 		sheetGrid: sheetGrid,
 	}
 	quiet := d.quiet
-	if !d.volAt.IsZero() && now.Sub(d.volAt) < volumeShow {
+	// A followed player's level is the page's: not over the ring menu, whose volume is this device's.
+	volFollowed := d.volFollowed && !d.menuOpen
+	if !d.volAt.IsZero() && now.Sub(d.volAt) < volumeShow && volFollowed == d.volFollowed {
 		s.volume, s.showVolume = d.volume, true
 	}
 	d.mu.Unlock()
+
+	if d.panelFrame(now, view.Phase, phone.Get().Busy() || ringingNow(now).any() || d.firstRunActive()) {
+		if video.Get().State().Active() {
+			video.Get().Covered(true)
+		}
+		for pending := true; pending; {
+			select {
+			case reply := <-d.shots:
+				var img *image.RGBA
+				if d.dev != nil && d.r != nil {
+					img = skinnedCopy(d.dev.Canvas(), false)
+					d.r.hideSecretsSpot(img)
+				}
+				reply <- img
+			default:
+				pending = false
+			}
+		}
+		return 250 * time.Millisecond
+	}
 
 	_, reminding := remind.Get().Showing()
 	vs := video.Get().State()
@@ -1700,6 +1825,8 @@ func (d *Display) frame() (next time.Duration) {
 	if equalizerOn() && (s.phase == "listening" || s.phase == "thinking" || s.phase == "replying" || s.phase == "lingering") {
 		s.eq = eqFor(s.phase, nightNow(now), now)
 		s.eq.wave = waveOn()
+	} else {
+		resetAddonTurnPhase()
 	}
 	s.muted, _ = mute.Get().Muted()
 	s.mutedSubtle = muteRingSubtle.Load()
@@ -1713,6 +1840,9 @@ func (d *Display) frame() (next time.Duration) {
 	// underneath it, is not the room's at all (see media.Player.Carried).
 	s.playing, s.paused = musicState()
 	s.maxVolume = config.VolumeSteps
+	if s.showVolume && volFollowed {
+		s.maxVolume = followedVolumeOf(true)
+	}
 	s.pin = pinNow(now)
 	relockOnClose(s.sheetOpen)
 	if s.sheetOpen {
@@ -1720,6 +1850,10 @@ func (d *Display) frame() (next time.Duration) {
 	}
 	if !s.showVolume {
 		s.volume = media.Get().Volume()
+	}
+	if s.menuOpen && s.menuMode == modeMusicVolume {
+		s.volTarget = nowPlayingVolume()
+		s.volume, s.maxVolume = musicVolumeShown(s.volTarget)
 	}
 	for _, t := range timer.Get().List(now) {
 		if t.Active {
@@ -1773,6 +1907,7 @@ func (d *Display) frame() (next time.Duration) {
 			s.radar = v
 		} else {
 			s.sky = skyNow(weatherNow(s.weather, s.forecast, s.now))
+			s.sunRise, s.sunSet, s.sunOK, s.sunPlaced = d.sun.get(s.now)
 		}
 	}
 	music := d.showsNowPlaying()
@@ -1827,6 +1962,9 @@ func (d *Display) frame() (next time.Duration) {
 		s.takes = takes.Get().Card()
 		s.setupAsking = s.takes.Up()
 	}
+	// A hotel's or guest network wanting a sign-in, and the hotspot a phone signs in through: under the
+	// above, over first run and everything else (portal_spot.go).
+	d.portalSceneSpot(&s, now)
 	// First run still to do takes the face (firstrun_spot.go), under all of the above.
 	if s.firstRunUp = d.firstRunActive(); s.firstRunUp {
 		s.firstRun = d.firstRunView(now)
@@ -1915,15 +2053,18 @@ func (d *Display) frame() (next time.Duration) {
 	d.dashSceneSpot(&s)
 	s.callButton = callButton.Load()
 	d.videoSceneSpot(&s, now)
-	if s.showVideo && s.addonPage != nil {
+	if s.addonPage != nil && s.addonPage.held {
+		s.showVideo, s.showVideoAsk = false, false
+	} else if s.showVideo && s.addonPage != nil {
 		s.addonPage = nil
 		d.mu.Lock()
 		d.addon.framePage = addonShown{}
 		d.mu.Unlock()
 	}
 	d.addonCardSceneSpot(&s)
+	holding := addonHoldingNow()
 	d.mu.Lock()
-	if s.showDash && d.dashHeld {
+	if !holding && s.showDash && d.dashHeld {
 		// A dashboard Home Assistant put up is shown over the night, as on the Show: somebody set it up
 		// to be seen.
 		s.redClock = false
@@ -1969,7 +2110,9 @@ func (d *Display) frame() (next time.Duration) {
 	for pending := true; pending; {
 		select {
 		case reply := <-d.shots:
-			reply <- skinnedCopy(d.dev.Canvas(), plain)
+			img := skinnedCopy(d.dev.Canvas(), plain)
+			d.r.hideSecretsSpot(img)
+			reply <- img
 		default:
 			pending = false
 		}
@@ -1979,6 +2122,10 @@ func (d *Display) frame() (next time.Duration) {
 		// The cue's rim breathes and runs over whatever face is up; a face that moves faster keeps
 		// its own pace.
 		defer func() { next = min(next, cueFrame) }()
+	}
+	if every, ok := d.r.packOverEvery(s); ok {
+		// An add-on's pictures over the face, as fast as their frames play (render_pack_over_spot.go).
+		defer func() { next = min(next, every) }()
 	}
 	switch {
 	case turning || (s.menuOpen && d.isSpinning()):
@@ -1991,7 +2138,10 @@ func (d *Display) frame() (next time.Duration) {
 	case s.menuOpen && s.menuMode == modeWeather && s.radarOn:
 		return radarStep
 	case s.menuOpen && s.menuMode == modeWeather && s.sky != fxNone:
-		return fxFrame
+		if wait := fxPace(s.sky, now); wait > 0 && wait < idleFrame {
+			return wait
+		}
+		return time.Until(now.Truncate(idleFrame).Add(idleFrame))
 	case s.sheetOpen:
 		return dialFrame // a finger dragging the page is followed smoothly
 	case s.notifyPulse > 0 && s.showNotification && !s.menuOpen:
@@ -2004,7 +2154,10 @@ func (d *Display) frame() (next time.Duration) {
 		return artFxFrame // rain or snow is falling over the weather art on the screen
 	case s.eq != nil && !s.showVolume && !s.menuOpen && !s.sheetOpen && !s.showCamera && s.call.Phase == phone.Idle &&
 		!s.ringing.any() && !s.setupAsking && !s.announceRecording && !s.showReminder && !s.showAnnouncement && !s.showNotification &&
-		!s.showAlert && !(s.phase == "lingering" && s.eq.quiet && faceSettled(s.eq)):
+		!s.showAlert && !(s.phase == "lingering" && s.eq.quiet && faceSettled(s.eq) && turnPackSettled(s.eq, s.failed != "", s.now)):
+		if every, ok := turnPackEvery(s.eq.style); ok {
+			return every // an add-on's look, as fast as its frames play
+		}
 		if s.eq.wave || s.eq.style == "orb" || s.eq.style == "face" {
 			return waveFrame // ten a second: the orb and the face are soft and need no more
 		}

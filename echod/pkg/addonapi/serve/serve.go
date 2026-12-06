@@ -73,6 +73,15 @@ type Grant struct {
 	// it may play.
 	Files  []string
 	BinDir string
+	// HARead is what it reads from Home Assistant (entity ids, and entity:attribute), and HACall the
+	// actions it may ask Home Assistant to run, as its addon.json lists them and the owner agreed.
+	HARead []string
+	HACall []string
+	// Libraries are the folders the add-on's addon.json asks for with library.read.
+	Libraries []addonapi.LibraryUse
+	// Levels are the API levels its listing requires (device1 and the rest). Some events go only to an
+	// add-on listed as using them: the turn and near_miss events need device1 beside voice.events.
+	Levels []string
 }
 
 // Has is whether the grant includes the capability.
@@ -112,10 +121,16 @@ type Device interface {
 	// about the add-on's own media only, never what else plays. The device tells the server when it may
 	// have changed (MediaChanged) and when it ends (MediaEnded).
 	MediaStatus(id string) addonapi.MediaState
+	// The voice is not asked: the device tells the server each state of its voice as it changes (Voice).
 }
 
 // Server serves every running add-on's socket.
 type Server struct {
+	libChangeMu sync.Mutex // serializes LibraryChanged
+	// alarmsMu and alarmsLast are the alarms last sent (AlarmsChanged), so a change the device says
+	// twice (an alarm's and a timer's listeners both, say) is sent once.
+	alarmsMu   sync.Mutex
+	alarmsLast []byte
 	// Dir is where each add-on's folder is made (DefaultDir).
 	Dir    string
 	Device Device
@@ -132,11 +147,28 @@ type Server struct {
 	// within ctx: the device's fetches only from the LAN and Home Assistant, through a dialer that
 	// refuses the device itself, loopback and link-local. nil shows no image by address.
 	FetchImage func(ctx context.Context, url string) ([]byte, error)
+	// HA is Home Assistant as add-ons with ha.read and ha.call reach it, through the device: nil answers
+	// their ops unavailable.
+	HA HA
+	// NoTurnScreen is a device with a light ring and no screen (a Dot): an add-on's turn frames are
+	// taken and let go, so one add-on serves every device, and only its pack's ring look is kept.
+	NoTurnScreen bool
 
-	mu     sync.Mutex
-	addons map[string]*addon
-	holds  int    // keep-awake holds alive, every add-on's
-	screen Screen // the display's side of the add-on screen; nil without one (SetScreen)
+	mu                sync.Mutex
+	addons            map[string]*addon
+	holds             int     // keep-awake holds alive, every add-on's
+	screen            Screen  // the display's side of the add-on screen; nil without one (SetScreen)
+	panel             Panel   // direct panel handoff; nil without one (SetPanel)
+	turn              Turn    // the display's side of add-on turn styles; nil without one (SetTurn)
+	panelTaking       string  // add-on id currently inside Panel.Take
+	panelReleasing    int     // count of Panel.Release calls currently in flight
+	panelCancelReason string  // preemption recorded while panelTaking was in flight
+	library           Library // network libraries; nil without one (SetLibrary)
+	voice             voiceFeed
+	device            deviceFeed
+
+	awakeMu   sync.Mutex
+	awakeSent bool
 
 	logs logLimit
 }
@@ -183,8 +215,13 @@ type addon struct {
 	media mediaWatch
 
 	screen  screenState
+	panel   panelState
 	sceneMu sync.Mutex // held across reading a scene and keeping the next, so a patch cannot be lost
 	images  imageStore // under mu
+	turn    turnStore  // under mu
+
+	ha  haWatch      // ha.state events waiting their turn, and calls waiting for Home Assistant; under mu
+	lib libraryState // open library handles and data socket; under mu
 }
 
 // pending is a call waiting for the add-on's reply: a command's, or a settings test's, which is
@@ -210,17 +247,19 @@ func (s *Server) Open(g Grant) (string, error) {
 	}
 	_ = os.Chmod(s.Dir, 0o755)
 	dir := filepath.Join(s.Dir, g.ID)
-	_ = os.RemoveAll(dir)
-	// The folder stays root's, 0711: the add-on can reach its socket through it and can put nothing in
-	// it, so it cannot fill /run, which is RAM and has no quota of its own.
-	if err := os.Mkdir(dir, 0o711); err != nil {
+	// The folder stays root's, 0711: the add-on can reach its socket (and its tmpfs at tmp/, when
+	// mounted) through it and can put nothing in dir itself, so it cannot fill /run.
+	if err := os.MkdirAll(dir, 0o711); err != nil {
 		return "", err
 	}
 	_ = os.Chmod(dir, 0o711)
 	path := filepath.Join(dir, SocketName)
+	_ = os.Remove(path)
+	_ = os.Remove(filepath.Join(dir, AudioSocketName))
+	_ = os.Remove(filepath.Join(dir, addonapi.LibrarySocketName))
 	ln, err := net.Listen("unix", path)
 	if err != nil {
-		_ = os.RemoveAll(dir)
+		_ = os.Remove(dir)
 		return "", err
 	}
 	// The socket is the add-on's user's alone, mode 0600: nobody else but root can connect to it, and
@@ -231,8 +270,19 @@ func (s *Server) Open(g Grant) (string, error) {
 	}
 	if err != nil {
 		ln.Close()
-		_ = os.RemoveAll(dir)
+		_ = os.Remove(path)
+		_ = os.Remove(dir)
 		return "", fmt.Errorf("serve: giving the socket to the add-on's user: %w", err)
+	}
+	var libLn net.Listener
+	if g.Has(addonapi.CapLibraryRead) {
+		libLn, err = s.openLibrarySocket(dir, g.UID)
+		if err != nil {
+			ln.Close()
+			_ = os.Remove(path)
+			_ = os.Remove(dir)
+			return "", fmt.Errorf("serve: making the library data socket: %w", err)
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &addon{grant: g, ln: ln, dir: dir, conns: map[*conn]bool{}, ctx: ctx, cancel: cancel,
@@ -241,6 +291,8 @@ func (s *Server) Open(g Grant) (string, error) {
 		timerOp: bucket{rate: 1 / addonapi.TimerOpEvery.Seconds(), burst: addonapi.TimerOpBurst},
 		plays:   bucket{rate: 1 / addonapi.MediaPlayEvery.Seconds(), burst: addonapi.MediaPlayBurst},
 		screen:  screenState{opens: bucket{rate: 1 / addonapi.ScreenOpenEvery.Seconds(), burst: addonapi.ScreenOpenBurst}},
+		ha:      haWatch{calls: bucket{rate: 1 / addonapi.HACallEvery.Seconds(), burst: addonapi.HACallBurst}},
+		lib:     libraryState{ln: libLn},
 		sets:    map[string]*bucket{}, shown: map[string]string{}, holds: map[string]*hold{}, calls: map[uint64]*pending{}}
 	s.mu.Lock()
 	if s.addons == nil {
@@ -249,6 +301,9 @@ func (s *Server) Open(g Grant) (string, error) {
 	s.addons[g.ID] = a
 	s.mu.Unlock()
 	go s.accept(a)
+	if libLn != nil {
+		go s.acceptLibrary(a, libLn)
+	}
 	return path, nil
 }
 
@@ -277,8 +332,15 @@ func (s *Server) Close(id string) {
 		c.close()
 	}
 	s.releaseAll(a)
+	s.panelDrop(a, true)
 	s.screenDrop(a)
-	_ = os.RemoveAll(a.dir)
+	s.turnDrop(a)
+	s.haClose(a)
+	s.libraryClose(a)
+	_ = os.Remove(filepath.Join(a.dir, SocketName))
+	_ = os.Remove(filepath.Join(a.dir, AudioSocketName))
+	_ = os.Remove(filepath.Join(a.dir, addonapi.LibrarySocketName))
+	_ = os.Remove(a.dir)
 }
 
 // Grant is what an open add-on was granted.
@@ -449,7 +511,10 @@ func (c *conn) close() {
 		c.s.mu.Unlock()
 		c.s.releaseConn(c)
 		if last {
+			c.s.panelDrop(c.a, false)
 			c.s.screenDrop(c.a)
+			c.s.turnDrop(c.a)
+			c.s.libraryDrop(c.a)
 		}
 	})
 }
@@ -500,7 +565,8 @@ func (c *conn) reader() {
 		// The request's token is taken here, before anything of it is read or parsed: a flood of
 		// messages that never parse costs the add-on its rate as much as one of good ones.
 		allowed := c.tokens.take(c.s.Now())
-		big := n > addonapi.MaxMessage && n <= addonapi.MaxImageMessage && c.a.grant.Has(addonapi.CapScreen)
+		big := n > addonapi.MaxMessage && n <= addonapi.MaxImageMessage &&
+			(c.a.grant.Has(addonapi.CapScreen) || c.a.grant.Has(addonapi.CapTurnStyle))
 		if big {
 			// One at a time: wait for the last to be answered before reading this one.
 			_ = c.nc.SetReadDeadline(time.Time{})
@@ -548,9 +614,9 @@ func (c *conn) reader() {
 		}
 		var req addonapi.Request
 		err = addonapi.Unmarshal(b, &req)
-		if big && (err != nil || req.Op != addonapi.OpImagePut) {
+		if big && (err != nil || (req.Op != addonapi.OpImagePut && req.Op != addonapi.OpTurnFrame)) {
 			done()
-			c.refuse(req.ID, addonapi.Errorf(addonapi.CodeTooLarge, "a message is at most %d bytes; only image.put may be longer", addonapi.MaxMessage))
+			c.refuse(req.ID, addonapi.Errorf(addonapi.CodeTooLarge, "a message is at most %d bytes; only image.put and turn.frame may be longer", addonapi.MaxMessage))
 			c.s.strike(c.a)
 			continue
 		}
@@ -627,4 +693,10 @@ func (b *bucket) take(now time.Time) bool {
 	}
 	b.tokens--
 	return true
+}
+
+func (b *bucket) give() {
+	if b.started {
+		b.tokens = min(b.burst, b.tokens+1)
+	}
 }

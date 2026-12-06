@@ -506,3 +506,103 @@ func TestATemplateCardsColorMayBeATemplate(t *testing.T) {
 		t.Errorf("after the reading changed: %v, want red", got)
 	}
 }
+
+// A card that hides its state (a tile's hide_state, a button's show_state: false) shows the name and
+// the icon only, the icon still lit by the state; one that doesn't keeps its value (#821).
+func TestHiddenState(t *testing.T) {
+	var cards []any
+	if err := json.Unmarshal([]byte(`[
+	  {"type": "tile", "entity": "light.hidden", "hide_state": true},
+	  {"type": "button", "entity": "light.button", "show_state": false},
+	  {"type": "tile", "entity": "light.shown"}
+	]`), &cards); err != nil {
+		t.Fatal(err)
+	}
+	c := &compiler{seen: map[string]bool{}, need: needs{graphs: map[string]int{}}}
+	l := &lovelaceSource{sects: [][]node{c.cards(cards)}}
+	on := func(id string) hass.LiveEntity {
+		return hass.LiveEntity{ID: id, State: "on", Attrs: map[string]any{"friendly_name": id}}
+	}
+	lk := look{states: map[string]hass.LiveEntity{"light.hidden": on("light.hidden"), "light.button": on("light.button"),
+		"light.shown": on("light.shown")}, width: 960}
+	got := map[string]Tile{}
+	for _, s := range l.sections(lk) {
+		for _, b := range s.Blocks {
+			for _, tl := range b.Tiles {
+				got[tl.Name] = tl
+			}
+		}
+	}
+	for _, id := range []string{"light.hidden", "light.button"} {
+		if tl, ok := got[id]; !ok || tl.Value != "" || !tl.On {
+			t.Errorf("%s: %+v, want no value and still on", id, tl)
+		}
+	}
+	if tl := got["light.shown"]; tl.Value == "" {
+		t.Errorf("light.shown lost its value: %+v", tl)
+	}
+}
+
+// Sensor and history-graph cards read grid_options.rows (capped at four) and color the same way tiles
+// do. In a history-graph card each entity entry may set its own color, falling back to the card's
+// color and then to the theme's accent (zero color), and the card's rows are shared across its graphs.
+func TestGraphGridOptionsAndColor(t *testing.T) {
+	var cards []any
+	if err := json.Unmarshal([]byte(`[
+	  {"type": "sensor", "entity": "sensor.room", "name": "Room", "color": "teal", "grid_options": {"rows": 2}},
+	  {"type": "sensor", "entity": "sensor.attic", "name": "Attic", "color": "#22aa66", "grid_options": {"rows": 9}},
+	  {"type": "sensor", "entity": "sensor.plain", "name": "Plain"},
+	  {"type": "history-graph", "color": "amber", "grid_options": {"rows": 3}, "entities": [
+	    {"entity": "sensor.room", "name": "Custom", "color": "blue"},
+	    {"entity": "sensor.attic", "name": "Inherited"},
+	    "sensor.plain"
+	  ]},
+	  {"type": "history-graph", "grid_options": {"rows": 4}, "entities": [
+	    {"entity": "sensor.room", "name": "Pair A"},
+	    {"entity": "sensor.attic", "name": "Pair B"}
+	  ]},
+	  {"type": "history-graph", "entities": ["sensor.plain"]}
+	]`), &cards); err != nil {
+		t.Fatal(err)
+	}
+	c := &compiler{seen: map[string]bool{}, need: needs{graphs: map[string]int{}}}
+	l := &lovelaceSource{sects: [][]node{c.cards(cards)}}
+	states := map[string]hass.LiveEntity{
+		"sensor.room":  {ID: "sensor.room", State: "72", Attrs: map[string]any{"friendly_name": "Room", "unit_of_measurement": "°F"}},
+		"sensor.attic": {ID: "sensor.attic", State: "85", Attrs: map[string]any{"friendly_name": "Attic", "unit_of_measurement": "°F"}},
+		"sensor.plain": {ID: "sensor.plain", State: "45", Attrs: map[string]any{"friendly_name": "Plain", "unit_of_measurement": "%"}},
+	}
+	var graphs []Graph
+	for _, s := range l.sections(look{states: states}) {
+		for _, b := range s.Blocks {
+			if b.Graph != nil {
+				graphs = append(graphs, *b.Graph)
+			}
+		}
+	}
+	if len(graphs) != 9 {
+		t.Fatalf("got %d graphs, want 9", len(graphs))
+	}
+	want := []struct {
+		name  string
+		high  int
+		color color.RGBA
+	}{
+		{"Room", 2, haColors["teal"]},
+		{"Attic", 4, color.RGBA{0x22, 0xaa, 0x66, 255}},
+		{"Plain", 0, color.RGBA{}},
+		{"Custom", 1, haColors["blue"]},
+		{"Inherited", 1, haColors["amber"]},
+		{"Plain", 1, haColors["amber"]},
+		{"Pair A", 2, color.RGBA{}},
+		{"Pair B", 2, color.RGBA{}},
+		{"Plain", 0, color.RGBA{}},
+	}
+	for i, w := range want {
+		g := graphs[i]
+		if g.Name != w.name || g.High != w.high || g.Color != w.color {
+			t.Errorf("graph %d (%s): high %d color %v, want name %s high %d color %v",
+				i, g.Name, g.High, g.Color, w.name, w.high, w.color)
+		}
+	}
+}

@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/netguard"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/useragent"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 )
 
@@ -49,9 +51,31 @@ func TestImageFetchRefuses(t *testing.T) {
 // it resolves to, so long as that is not the device itself.
 func TestImageFetchServes(t *testing.T) {
 	savedLAN, savedRefused, savedHA := imageLAN, netguard.Refused, haAddress
-	t.Cleanup(func() { imageLAN, netguard.Refused, haAddress = savedLAN, savedRefused, savedHA })
+	// The test fetches through a transport of its own, a copy of imageTransport whose dials are counted,
+	// so the shared transport is never written: a dial the transport queued for an earlier fetch ("localhost"
+	// is two addresses, and the one that lost the race may still be dialing) reads only the copy.
+	tr := imageTransport.Clone()
+	var dials sync.WaitGroup
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dials.Add(1)
+		defer dials.Done()
+		return imageDial(ctx, network, addr)
+	}
+	savedClient := imageClient
+	client := *imageClient
+	client.Transport = useragent.Transport(tr)
+	imageClient = &client
+	t.Cleanup(func() {
+		dials.Wait()
+		tr.CloseIdleConnections()
+		imageClient = savedClient
+		imageLAN, netguard.Refused, haAddress = savedLAN, savedRefused, savedHA
+	})
 	png := []byte("\x89PNG\r\n\x1a\n....")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Accept"); !strings.Contains(got, "image/webp") {
+			t.Errorf("Accept = %q, want image/webp", got)
+		}
 		switch r.URL.Path {
 		case "/big.png":
 			w.Write(make([]byte, addonapi.MaxImage+1))

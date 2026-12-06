@@ -61,6 +61,9 @@ for k in protected_symlinks:1 protected_hardlinks:1 protected_fifos:2 protected_
 	[ -w "$f" ] && echo "${k##*:}" > "$f" 2>/dev/null
 done
 [ -w /proc/sys/kernel/dmesg_restrict ] && echo 1 > /proc/sys/kernel/dmesg_restrict
+# Paired Bluetooth keyboards must never trigger a VT Ctrl+Alt+Del reboot or Magic SysRq.
+[ -w /proc/sys/kernel/ctrl-alt-del ] && echo 0 > /proc/sys/kernel/ctrl-alt-del
+[ -w /proc/sys/kernel/sysrq ] && echo 0 > /proc/sys/kernel/sysrq
 mountpoint -q /sys || mount -t sysfs sysfs /sys
 if ! mountpoint -q /dev; then
 	mount -t tmpfs -o mode=0755 tmpfs /dev
@@ -83,9 +86,10 @@ mount -o remount,size=32m,mode=1777 /tmp 2>/dev/null || log "tmp: could not boun
 # devtmpfs make no /dev/shm, and without it the daemon keeps the classic receiver.
 mkdir -p /dev/shm
 mountpoint -q /dev/shm || mount -t tmpfs -o mode=1777,size=1m tmpfs /dev/shm
-# commit=60 to spare the eMMC (techo5-lib.sh, t5_data_commit), and the old options if it is refused.
-mountpoint -q /data || mount -t ext4 -o noatime,commit=60 $DATA_DEV /data 2>/dev/null ||
-	mount -t ext4 -o noatime $DATA_DEV /data
+# Check userdata before mounting (or unmount and repair an already-mounted /data when ext4 recorded
+# errors or a next-boot check was asked for: techo5-lib.sh, t5_data_fsck), and mount with commit=60 to
+# spare the eMMC (t5_data_commit), falling back to the old options if commit=60 is refused.
+t5_data_fsck "$LOGDIR"
 t5_data_commit
 # A board with no store (STORE_DEV=none: the Surface RT) skips it: mounting a name that is no block
 # device leaves "Can't lookup blockdev" in the kernel log.
@@ -185,7 +189,7 @@ echo /sbin/mdev > /proc/sys/kernel/hotplug
 mdev -s
 # mdev, with no rules, makes every node root's alone (0660), these too, which every program may use
 # (the video decoder's user among them).
-chmod 666 /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty 2>/dev/null
+chmod 666 /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/ptmx 2>/dev/null
 mkdir -p /dev/graphics
 [ -e /dev/fb0 ] && ln -sf /dev/fb0 /dev/graphics/fb0
 # The 2nd gen Show 5 on mainline (mtk-cpufreq, schedutil): let schedutil change the CPU frequency at
@@ -307,14 +311,56 @@ for m in ${WIFI_PRE_MODULES:-}; do
 	n=$(basename "$m" .ko | tr - _)
 	grep -q "^$n " /proc/modules || insmod "$m" 2>"$(t5_tmp)/insmod.err" || log "wifi: insmod $m failed: $(cat "$(t5_tmp)/insmod.err")"
 done
+# The Wi-Fi driver's own settings (WIFI_DRIVER_CONF, device.conf: the Echo Spot): its line in config.txt
+# beside its NVRAM in the vendor tree, which Broadcom's bcmdhd reads as it loads. The Spot's is
+# disable_proptx=1: without it the driver turns its packet flow control on whenever an access point is
+# up, and the Spot's own packets on the sign-in hotspot (feature/portal) stall the Wi-Fi link. Written
+# into the store's tree and the booted slot's before the driver loads, so it holds from this boot on.
+if [ -n "${WIFI_DRIVER_CONF:-}" ]; then
+	stale=
+	for d in /store/vendor "/store/slots/$(cat /run/techo5/slot 2>/dev/null)/vendor"; do
+		[ -d "$d/firmware" ] && ! grep -qxF "$WIFI_DRIVER_CONF" "$d/firmware/config.txt" 2>/dev/null && stale="$stale $d"
+	done
+	if [ -z "$stale" ]; then
+		:
+	elif mount -o remount,rw /store; then
+		for d in $stale; do
+			# Its own line only: any other line the file already had stays as it was.
+			f="$d/firmware/config.txt"
+			{ grep -v "^${WIFI_DRIVER_CONF%%=*}=" "$f" 2>/dev/null; printf '%s\n' "$WIFI_DRIVER_CONF"; } > "$f.new" && mv "$f.new" "$f" || log "wifi: driver settings not written in $d"
+		done
+		sync
+		mount -o remount,ro /store || log "wifi: the store stayed writable"
+		log "wifi: driver settings written in$stale"
+	else
+		log "wifi: the store could not be made writable for the driver settings"
+	fi
+fi
+# The screen is the daemon's, which starts only once this script ends, so the boot gives Wi-Fi a short
+# while here: 20 s to join, 10 for a lease. A network that takes longer is waited for by the supplicant
+# and the DHCP client, which go on in the background, and the keeper below sets the clock once the
+# address comes; the daemon takes an address that comes late as it takes one from a join on the screen.
+# The full 60 and 30 kept the logo up for a minute and a half when the router gave no lease at all.
+WIFI_WAIT=20 WIFI_LEASE_WAIT=10
 t5_wifi_up $WIFI_MODULE $LOGDIR/wpa_supplicant.conf
+unset WIFI_WAIT WIFI_LEASE_WAIT
+# The sign-in hotspot is offered on such a unit only once the driver has said it took the setting, its
+# own "key = value" line as it loads, never on the file alone (feature/portal, here_spot.go).
+if [ -n "${WIFI_DRIVER_CONF:-}" ] && dmesg | grep -qF "${WIFI_DRIVER_CONF%%=*} = ${WIFI_DRIVER_CONF#*=}"; then
+	: > /run/techo5/wifi-ap-ready
+	log "wifi: driver settings in effect ($WIFI_DRIVER_CONF)"
+fi
 # Networks written into the file by hand reach a supplicant that started without any
 # (WIFI_CONF_WATCH, device.conf: athena).
 [ "${WIFI_CONF_WATCH:-}" = 1 ] && t5_wifi_watch $LOGDIR/wpa_supplicant.conf
 
 # SSH is echod's (feature/security): off unless switched on, and only with a key on userdata.
 if [ -n "$IP" ]; then
+	# 15 s, not the 40 later tries get: a network that wants a sign-in on a web page lets no time
+	# server through until somebody signs in, and the ntpd started next sets the clock when it can.
+	NTP_WAIT=15
 	t5_ntp
+	unset NTP_WAIT
 	ntpd -S /etc/techo5/ntp-event.sh $(t5_ntp_peers) > /dev/null 2>&1
 fi
 
@@ -345,7 +391,7 @@ t5_bt_up "$BT_MODULE" /var/log
 					/usr/local/sbin/techo5-net renew
 				else
 					killall udhcpc 2>/dev/null
-					udhcpc -i wlan0 -b -R -t 10 -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > "$(t5_tmp)/udhcpc.log" 2>&1
+					udhcpc -i wlan0 -B -b -R -t 10 -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > "$(t5_tmp)/udhcpc.log" 2>&1
 				fi
 			fi
 			# The clock is set once there is an address. When Wi-Fi takes longer than the boot

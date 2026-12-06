@@ -15,6 +15,7 @@ import (
 	"golang.org/x/image/font"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/tessera"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/locale"
 )
 
 // A Tessera plugin's tile: on a Tessera board the plugin is code built into the firmware that draws it; here
@@ -55,10 +56,10 @@ var wcDigits atomic.Bool
 // world_clock.cpp draws it: up to three places side by side, each its name, its clock (a dial, classic or
 // calm, or the time in digits) and how far it is from the screen's time. The clock takes the largest
 // size its column leaves; the offset line stays only where it costs the clock nothing, else the offset
-// follows the name. Its words are its translations' (English: the plugin has no Spanish).
+// follows the name. Day and offset words follow the screen's language; city names follow the plugin's table.
 var wcWords = map[string]string{
-	"offset": "%s h", "same": "Same time", "tomorrow": "Tomorrow", "yesterday": "Yesterday",
-	"z_local": "Here", "z_pacific_honolulu": "Honolulu", "z_america_anchorage": "Anchorage",
+	"offset":             "%s h",
+	"z_pacific_honolulu": "Honolulu", "z_america_anchorage": "Anchorage",
 	"z_america_los_angeles": "Los Angeles", "z_america_denver": "Denver", "z_america_chicago": "Chicago",
 	"z_america_mexico_city": "Mexico City", "z_america_new_york": "New York", "z_america_toronto": "Toronto",
 	"z_america_bogota": "Bogotá", "z_america_lima": "Lima", "z_america_santiago": "Santiago",
@@ -125,7 +126,11 @@ func wcPlaces(o map[string]any) []wcPlace {
 		}
 		p.name, _ = o[fmt.Sprintf("name_%d", i+1)].(string)
 		if p.name = strings.TrimSpace(p.name); p.name == "" {
-			p.name = wcWords[wcZoneKey(id)]
+			if p.here {
+				p.name = locale.Here(screenLang())
+			} else {
+				p.name = wcWords[wcZoneKey(id)]
+			}
 		}
 		if p.name == "" {
 			p.name = id
@@ -138,7 +143,8 @@ func wcPlaces(o map[string]any) []wcPlace {
 // wcAway is how far a place is from the screen's time: "-6 h", "+5:30 h", "Same time", and with
 // days "Tomorrow · +8 h".
 func wcAway(diff time.Duration, days int) string {
-	text := wcWords["same"]
+	lang := screenLang()
+	text := tr("wc_same_time")
 	if diff != 0 {
 		sign, m := "+", int(diff.Abs()/time.Minute)
 		if diff < 0 {
@@ -152,9 +158,9 @@ func wcAway(diff time.Duration, days int) string {
 	}
 	switch {
 	case days > 0:
-		return wcWords["tomorrow"] + " · " + text
+		return locale.Tomorrow(lang) + " · " + text
 	case days < 0:
-		return wcWords["yesterday"] + " · " + text
+		return locale.Yesterday(lang) + " · " + text
 	}
 	return text
 }

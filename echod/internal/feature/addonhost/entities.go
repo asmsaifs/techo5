@@ -3,6 +3,7 @@ package addonhost
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	esphome "github.com/ygelfand/go-esphome-device"
@@ -20,9 +21,57 @@ import (
 
 // addonEntities is one add-on's entities.
 type addonEntities struct {
-	version string // the manifest's they were made from
-	list    []esphome.Entity
-	byID    map[string]esphome.Entity // the declared ones, by their id in addon.json
+	spec entitySpec // what they were made from; kept across version bumps that change none of it
+	list []esphome.Entity
+	byID map[string]esphome.Entity // the declared ones, by their id in addon.json
+}
+
+// entitySpec is everything build reads from an add-on's grant and name. When an update leaves this
+// unchanged, the live *esphome.Entity pointers Home Assistant already subscribed to stay in place so
+// entity.set and commands keep working without a reconnect.
+type entitySpec struct {
+	name     string
+	hasCmds  bool
+	hasEnts  bool
+	commands []string
+	entities []addonapi.Entity
+}
+
+func specOf(g addons.APIGrant, name string) entitySpec {
+	caps := g.Capabilities()
+	sp := entitySpec{
+		name:    name,
+		hasCmds: has(caps, addonapi.CapCommands),
+		hasEnts: has(caps, addonapi.CapEntities),
+	}
+	if sp.hasCmds {
+		for _, c := range g.Man.Commands {
+			if c.NeedsNothing() {
+				sp.commands = append(sp.commands, c.Name)
+			}
+		}
+	}
+	if sp.hasEnts {
+		sp.entities = make([]addonapi.Entity, len(g.Man.Entities))
+		for i, e := range g.Man.Entities {
+			e.Options = slices.Clone(e.Options)
+			sp.entities[i] = e
+		}
+	}
+	return sp
+}
+
+func (a entitySpec) equal(b entitySpec) bool {
+	if a.name != b.name || a.hasCmds != b.hasCmds || a.hasEnts != b.hasEnts || !slices.Equal(a.commands, b.commands) {
+		return false
+	}
+	return slices.EqualFunc(a.entities, b.entities, sameEntity)
+}
+
+func sameEntity(a, b addonapi.Entity) bool {
+	return a.Domain == b.Domain && a.ID == b.ID && a.Name == b.Name && a.Icon == b.Icon &&
+		a.Unit == b.Unit && a.Text == b.Text && a.Min == b.Min && a.Max == b.Max && a.Step == b.Step &&
+		slices.Equal(a.Options, b.Options)
 }
 
 // entitiesOf is an add-on's entities, as Home Assistant was last given them.
@@ -53,6 +102,27 @@ func (a *addonEntities) set(id string, state any) error {
 	return nil
 }
 
+// ensureEntities makes g's entities before its socket opens, so an entity.set sent right after hello
+// lands on the entities Home Assistant is about to list rather than failing before Entities runs.
+func (h *Host) ensureEntities(g addons.APIGrant) {
+	if !addons.Supported() {
+		return
+	}
+	name := g.Name
+	if name == "" {
+		name = h.names()[g.ID]
+	}
+	if name == "" {
+		name = g.ID
+	}
+	spec := specOf(g, name)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ae := h.entities[g.ID]; ae == nil || !ae.spec.equal(spec) {
+		h.entities[g.ID] = h.build(g, name, spec)
+	}
+}
+
 // Entities is every installed add-on's that speaks the API and was granted them.
 func (h *Host) Entities() []esphome.Entity {
 	if !addons.Supported() {
@@ -60,19 +130,24 @@ func (h *Host) Entities() []esphome.Entity {
 	}
 	names := h.names()
 	grants := h.grants()
+	h.follow(grants)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	keep := map[string]bool{}
 	var out []esphome.Entity
 	for _, g := range grants {
 		keep[g.ID] = true
+		name := g.Name
+		if name == "" {
+			name = names[g.ID]
+		}
+		if name == "" {
+			name = g.ID
+		}
+		spec := specOf(g, name)
 		ae := h.entities[g.ID]
-		if ae == nil || ae.version != g.Man.Version {
-			name := names[g.ID]
-			if name == "" {
-				name = g.ID
-			}
-			ae = h.build(g, name)
+		if ae == nil || !ae.spec.equal(spec) {
+			ae = h.build(g, name, spec)
 			h.entities[g.ID] = ae
 		}
 		out = append(out, ae.list...)
@@ -89,16 +164,11 @@ func (h *Host) Entities() []esphome.Entity {
 func words(s string) string { return strings.ReplaceAll(s, "_", " ") }
 
 // build makes an add-on's entities from its grant.
-func (h *Host) build(g addons.APIGrant, name string) *addonEntities {
+func (h *Host) build(g addons.APIGrant, name string, spec entitySpec) *addonEntities {
 	id, prefix := g.ID, addons.ObjectPrefix(g.ID)
-	caps := g.Capabilities()
-	ae := &addonEntities{version: g.Man.Version, byID: map[string]esphome.Entity{}}
-	if has(caps, addonapi.CapCommands) {
-		for _, c := range g.Man.Commands {
-			if !c.NeedsNothing() {
-				continue
-			}
-			cmd := c.Name
+	ae := &addonEntities{spec: spec, byID: map[string]esphome.Entity{}}
+	if spec.hasCmds {
+		for _, cmd := range spec.commands {
 			ae.list = append(ae.list, &esphome.Button{
 				Base: esphome.Base{ObjectID: prefix + cmd, Name: name + " " + words(cmd), Icon: "mdi:puzzle"},
 				// It runs on Home Assistant's connection: the command is sent and not waited for.
@@ -110,7 +180,7 @@ func (h *Host) build(g addons.APIGrant, name string) *addonEntities {
 			})
 		}
 	}
-	if !has(caps, addonapi.CapEntities) {
+	if !spec.hasEnts {
 		return ae
 	}
 	for _, e := range g.Man.Entities {
@@ -120,7 +190,7 @@ func (h *Host) build(g addons.APIGrant, name string) *addonEntities {
 		// A command from Home Assistant is the add-on's to carry out: it is told, and sets the state
 		// itself once it has, so the entity never says what did not happen.
 		tell := func(state any) {
-			h.srv.Emit(id, addonapi.EventEntityCommand, addonapi.EntityCommand{ID: eid, State: state})
+			h.srv.EntityCommand(id, addonapi.EntityCommand{ID: eid, State: state})
 		}
 		var ent esphome.Entity
 		switch e.Domain {
@@ -141,7 +211,7 @@ func (h *Host) build(g addons.APIGrant, name string) *addonEntities {
 				OnCommand: func(v float32) { tell(float64(v)) }}
 		case addonapi.DomainButton:
 			ent = &esphome.Button{Base: base(), OnPress: func() {
-				h.srv.Emit(id, addonapi.EventEntityCommand, addonapi.EntityCommand{ID: eid, Press: true})
+				h.srv.EntityCommand(id, addonapi.EntityCommand{ID: eid, Press: true})
 			}}
 		default:
 			continue

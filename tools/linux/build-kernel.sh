@@ -83,16 +83,24 @@ export TZ=UTC # the build date in the version string, without the builder's zone
 export ARCH=arm64 CROSS_COMPILE
 mkdir -p "$KOUT"
 make -s O="$KOUT" "$DEFCONFIG"
-# Bluetooth core + BR/EDR + LE, RFCOMM (serial profiles), the virtual HCI
-# driver btbridge feeds, and HCI UART/H4 as the alternative transport.
+# Bluetooth core + BR/EDR + LE, RFCOMM (serial profiles), HIDP + UHID +
+# Nintendo and Sony controllers (Bluetooth gamepads; on 4.9 hid-generic will
+# not take a DualShock 4, so without HID_SONY one gets no input node), the
+# virtual HCI driver btbridge feeds, and HCI UART/H4 as the alternative transport.
 scripts/config --file "$KOUT/.config" \
-	-e BT -e BT_BREDR -e BT_LE -e BT_RFCOMM -e BT_RFCOMM_TTY \
+	-e BT -e BT_BREDR -e BT_LE -e BT_RFCOMM -e BT_RFCOMM_TTY -e BT_HIDP \
+	-e UHID -e HID_NINTENDO -e INPUT_FF_MEMLESS -e HID_SONY -e SONY_FF \
 	-e BT_HCIVHCI -e BT_HCIUART -e BT_HCIUART_H4 -d BT_DEBUGFS
 if [ -n "${KPATCHED:-}" ]; then
 	scripts/config --file "$KOUT/.config" -d LOCALVERSION_AUTO --set-str LOCALVERSION "-g$KCOMMIT"
 fi
 make -s O="$KOUT" olddefconfig
-grep -E "^CONFIG_(BT|BT_HCIVHCI|LOCALVERSION_AUTO)=" "$KOUT/.config"
+for want in CONFIG_BT=y CONFIG_BT_BREDR=y CONFIG_BT_LE=y CONFIG_BT_RFCOMM=y CONFIG_BT_RFCOMM_TTY=y \
+		CONFIG_BT_HIDP=y CONFIG_UHID=y CONFIG_HID_NINTENDO=y CONFIG_INPUT_FF_MEMLESS=y CONFIG_HID_SONY=y \
+		CONFIG_SONY_FF=y CONFIG_BT_HCIVHCI=y; do
+	grep -qxF "$want" "$KOUT/.config" || { echo "config check failed: $want" >&2; exit 1; }
+done
+echo "config ok: BT, BT_HIDP, UHID, HID_NINTENDO, HID_SONY, BT_HCIVHCI"
 make -j"$(nproc)" O="$KOUT" Image.gz-dtb
 echo "release: $(cat "$KOUT/include/config/kernel.release")"
 ls -la "$KOUT/arch/arm64/boot/Image.gz-dtb"

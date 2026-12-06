@@ -32,6 +32,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/tessera"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
+	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/locale"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/rainbow"
@@ -78,6 +79,10 @@ type scene struct {
 	// volume is shown while it moves: the step out of media.VolumeSteps.
 	volume     int
 	showVolume bool
+	// volumeOf is the top of volume: this device's steps, or 100 for a followed player's percentage.
+	volumeOf int
+	// volSlider is the volume slider over Now Playing (volume_slider_show.go).
+	volSlider volumeSliderView
 
 	// update is the native firmware update dialog, shown above the current page.
 	updateActive   bool
@@ -149,6 +154,10 @@ type scene struct {
 
 	// qrscan is the QR scan while it is up (qrscan_page.go), over everything but a call.
 	qrscan *qrScanView
+
+	// portal is the sign-in page of a hotel's or guest network while it is up (portal_page.go), over
+	// everything but a call, a ring, the PIN pad and the setup page's questions.
+	portal *portalView
 
 	// radio feeds the drawer's Radio side and the now-playing screen; weather is on the clock when known.
 	radio   home.Radio
@@ -256,8 +265,13 @@ type scene struct {
 	// todo are the lists the drawer's To-do tab shows (todo.go).
 	todo []todoSection
 
-	// sky is the forecast page's weather moving (weatherfx.go), fxNone for a still one.
-	sky skyFx
+	// sky is the forecast page's weather moving (weatherfx.go), fxNone for a still one; sunRise,
+	// sunSet, sunOK and sunPlaced are today's sun times and whether home's place is known, for its
+	// warm sunrise and sunset tint.
+	sky             skyFx
+	sunRise, sunSet time.Time
+	sunOK           bool
+	sunPlaced       bool
 
 	// slideshow is Background mode's current photo, drawn under the idle clock in place of the
 	// flat background; nil off that mode or before a first photo arrives.
@@ -382,6 +396,10 @@ type scene struct {
 // renderer draws scenes onto one canvas. Faces are made once: parsing a font is cheap, but
 // building a face at each size is not something to do per frame.
 type renderer struct {
+	// sheetFrames counts the settings screens drawn, under zmu, for a held stepper to tell a frame
+	// drawn since its step from one that was under way already (zoneFrameAt). The Show's alone: the
+	// Spot's settings have no held stepper.
+	sheetFrames uint64
 	// appsDrawn is whether the last frame drew a panel's apps list (apps_pop.go): only then do fingers go
 	// to it, since a page drawn instead of it (a camera, an alert, a turn) is what they are for. It is
 	// the last finished frame's, published as the frame ends: a tap while the next frame is still being
@@ -394,7 +412,14 @@ type renderer struct {
 	paint                    // the canvas, its size, and the settings screen's tap zones
 	climateParts             // the thermostat sheet's, where it was last drawn (climate_sheet.go)
 	fanParts                 // the fan sheet's, where it was last drawn (fan_sheet.go)
-	libParts                 // the music library's, where it was last drawn (library_sheet.go)
+
+	// portalPill is where the header's pill said the network wants a sign-in, in the last frame that drew
+	// it (portal_page.go): a tap there brings the notice back.
+	portalPillMu sync.Mutex
+	portalPill   image.Rectangle
+	// secrets is where the last frame showed the hotspot's password and code, covered in screenshots.
+	secrets  []image.Rectangle
+	libParts // the music library's, where it was last drawn (library_sheet.go)
 	// glow is the Glow style's images, kept between frames (glow.go).
 	glow glowBuffers
 	// nixie is the Nixie style's tubes, kept between frames (nixie.go).
@@ -478,6 +503,10 @@ type renderer struct {
 	rainbowPageOK bool
 	rainbowReused bool
 
+	// packPreview is an add-on's look drawn over the page in place of the chosen one's, for a preview
+	// (renderTurnPackOver).
+	packPreview *turnPackView
+
 	// customCache is each custom screen's own state between frames, by its id (customCache): a page
 	// kept while it does not change, so a frame draws only what moved.
 	customCache map[string]any
@@ -534,6 +563,7 @@ type renderer struct {
 	alertMax int             // how far the alert page could scroll in the frame last drawn
 	shapes   alertOverlay    // the alert shapes drawn over the rain map, kept while they stay the same
 	dateAt   image.Rectangle // the date under the clock, the same way: a tap there opens the calendar
+	timersAt image.Rectangle // the running timers on the clock, the same way: a tap there opens Alarms & Timers
 	nextAt   image.Rectangle // the Dashboard's next events, the same way: a tap there opens the agenda
 	popupAt  image.Rectangle // an event's pop-up, the same way: a tap on it takes it down
 	noteAt   image.Rectangle // a phone's notification, the same way
@@ -555,10 +585,20 @@ type renderer struct {
 	nextCardAt  image.Rectangle
 	nextCardDay time.Time
 
-	// weatherKept is the forecast page as last drawn, and weatherKey what it showed: while the sky
-	// moves the page is drawn twelve times a second, and the page itself changes once a minute.
-	weatherKept []byte
-	weatherKey  string
+	// weatherKept is the forecast page as last drawn, and weatherKey/weatherDays what it showed:
+	// while the sky moves the page is drawn several times a second, and the page itself changes once
+	// a minute. When a cloudy sky drifts behind the forecast, weatherBg holds the static background,
+	// weatherSky each row's base sky color before the faded sun or moon, weatherTrans the foreground's
+	// per-pixel transmittance, and weatherCloud the cached cloud shape. All are dropped when the page
+	// closes so they do not hold several megabytes between visits.
+	weatherKept     []byte
+	weatherBg       []byte
+	weatherSky      []color.RGBA
+	weatherTrans    []uint8
+	weatherCloud    *image.Alpha
+	weatherCloudKey weatherCloudKey
+	weatherKey      weatherCacheKey
+	weatherDays     []hass.Day
 
 	clock font.Face // the big time
 	big   font.Face // a large reading, like today's temperature
@@ -576,6 +616,12 @@ type renderer struct {
 	// ringClock and ringAmpm are the ringing page's time at 100% whatever the text size: it already
 	// fills the band between the title and the buttons.
 	ringClock, ringAmpm font.Face
+	// cornerTime and cornerWords are the compact clock's time and its date and AM/PM in a corner on a
+	// Show 8 (show8Corner): larger than the Show 5's, whose sizes looked lost on its taller panel (#873).
+	cornerTime, cornerWords font.Face
+	// show8Corner is the clock page's compact clock being drawn in a corner with them (bigClock), not
+	// the slideshow's.
+	show8Corner bool
 
 	// base keeps the settings screen's unchanging part.
 	base    *image.RGBA
@@ -653,6 +699,7 @@ func (r *renderer) makeFaces(k fontKey) {
 	r.ampm = head(true, 56)
 	at100 := fontKey{k.name, k.gen, 0}
 	r.ringClock, r.ringAmpm = at100.face(true, float64(r.s(230))), at100.face(true, float64(r.s(56)))
+	r.cornerTime, r.cornerWords = head(true, 140), face(false, 44)
 	r.title = head(true, 48)
 	r.body = face(false, 42)
 	r.small = face(false, 34)
@@ -714,6 +761,9 @@ func (r *renderer) draw(s scene) {
 	if !s.showRadar {
 		r.shapes = alertOverlay{} // the alert shapes' picture is the page's size: kept only while the rain map is up
 	}
+	if !s.showWeather {
+		r.dropWeather()
+	}
 	r.videoOver = image.Rectangle{}
 	r.setCaptionsAt(image.Rectangle{}) // until a frame draws them (render_cue.go)
 	// A video is over everything it is not covered by (video.go decides which), the night clock
@@ -744,6 +794,7 @@ func (r *renderer) draw(s scene) {
 	r.setWeatherAt(image.Rectangle{})
 	r.setTempAt(image.Rectangle{})
 	r.setDateAt(image.Rectangle{})
+	r.setTimersAt(image.Rectangle{})
 	r.setNextAt(image.Rectangle{})
 	r.setNextCard(image.Rectangle{}, time.Time{})
 	// The camera page's controls are tappable only in a frame that draws them, from when it is done.
@@ -752,6 +803,8 @@ func (r *renderer) draw(s scene) {
 	r.setPopupAt(image.Rectangle{})
 	r.setNoteAt(image.Rectangle{})
 	r.clearAlertTaps()
+	r.setPortalPill(image.Rectangle{})
+	r.clearSecrets()
 	// The red night clock is the whole screen: nothing else, not even the header, is drawn over it.
 	// An alarm or a timer ringing puts the ringing page in its place, in the night's red, with its
 	// Stop and Snooze buttons (nightRingingPage). A call has lifted
@@ -798,6 +851,12 @@ func (r *renderer) draw(s scene) {
 	// A DLNA video asking to be shown, the same way: an answer from somebody at the device.
 	if s.showVideoAsk {
 		r.videoAskPage(s)
+		return
+	}
+	// The sign-in page of a hotel's or guest network: its notice, and the hotspot a phone signs in
+	// through. Over the Wi-Fi page and the settings, where it is opened from as often as from the clock.
+	if s.portal != nil {
+		r.portalPage(s)
 		return
 	}
 	if s.bt.Pairing {
@@ -968,6 +1027,8 @@ func (r *renderer) draw(s scene) {
 			r.turnVisual(s)
 		case s.eq.style == "face":
 			r.faceTurn(s)
+		case addonTurnReady(s.eq.style):
+			r.packTurn(s)
 		default:
 			r.equalizer(s)
 		}
@@ -1049,6 +1110,9 @@ func (r *renderer) draw(s scene) {
 	if s.appsPop {
 		r.appsPopup(s)
 	}
+	if s.volSlider.open {
+		r.volumeSlider(s)
+	}
 	if s.showVolume {
 		r.volumeBar(s)
 	}
@@ -1063,14 +1127,23 @@ func (r *renderer) volumeBar(s scene) {
 	full := r.w - 2*r.margin
 	y0, thick := top+r.s(56), r.s(14)
 	draw.Draw(r.dst, image.Rect(r.margin, y0, r.margin+full, y0+thick), image.NewUniform(ember), image.Point{}, draw.Src)
-	fill := full * min(max(s.volume, 0), media.VolumeSteps) / media.VolumeSteps
+	of := s.volumeOf
+	if of <= 0 {
+		of = media.VolumeSteps
+	}
+	fill := full * min(max(s.volume, 0), of) / of
 	draw.Draw(r.dst, image.Rect(r.margin, y0, r.margin+fill, y0+thick), image.NewUniform(amber), image.Point{}, draw.Src)
-	pct := fmt.Sprintf("%d%%", s.volume*100/media.VolumeSteps)
+	pct := fmt.Sprintf("%d%%", s.volume*100/of)
 	r.text(r.small, pct, r.w-r.margin-r.width(r.small, pct), top+r.s(38), cream)
 }
 
 // volumeBarH is how tall the volume bar along the foot is, in the Show 5's pixels.
 const volumeBarH = 110
+
+// show8Clock is whether this is a Show 8, whose clock in a bottom corner takes larger faces (#873).
+// Other screens of its shape (a Panel's tablet, the Skylight) keep the sizes they had. A variable, so
+// the previews and goldens can draw a Show 8 by its size.
+var show8Clock = layout.Show8
 
 // timeAndDate draws the hour, AM/PM and date centered, with the hour's baseline at base and an
 // optional suffix appended to the date line (an alarm note, on the ordinary idle page). Shared by
@@ -1086,8 +1159,22 @@ func (r *renderer) timeAndDate(now time.Time, base int, dateSuffix string) image
 // not 0, is as high as the digits may stand: the foot of what is over them (clockFaces).
 func (r *renderer) timeAndDateAt(now time.Time, base int, dateSuffix string, align, left int, compact bool, roof int) image.Rectangle {
 	clock, ampmFace, dateGap := r.clock, r.ampm, r.s(70)
+	dateFace, dateRoom := r.small, r.w*cornerPct/100
 	if compact {
 		clock, ampmFace, dateGap = r.big, r.small, r.s(48)
+		if r.show8Corner {
+			// The gap follows the text size as the faces do (up to 125%, as the time does), so the date
+			// stays close under the time at 70% too.
+			pct := r.textSize
+			if pct <= 0 {
+				pct = 100
+			}
+			gap := r.s(64) * min(pct, headlineMost) / 100
+			clock, ampmFace, dateFace, dateGap, dateRoom = r.cornerTime, r.cornerWords, r.cornerWords, gap, r.w*64/100
+			// The date's line is lower and taller: the time goes up by as much, so the date's foot keeps
+			// the margin it had.
+			base -= gap - r.s(48) + r.s(10)
+		}
 	}
 	hour := clockHM(now)
 	ampm := clockSuffix(now)
@@ -1126,14 +1213,14 @@ func (r *renderer) timeAndDateAt(now time.Time, base int, dateSuffix string, ali
 	r.text(ampmFace, ampm, x+hw+gap, base, r.ampmInk())
 
 	date := locale.LongDate(now, screenLang()) + dateSuffix
-	if room := r.w * cornerPct / 100; compact && r.width(r.small, date) > room {
+	if room := dateRoom; compact && r.width(dateFace, date) > room {
 		// At the foot, as wide as the other styles' corner box at most (styleDateIn): the day and month
 		// short first, so the alarm still fits, and cut only if that is not enough.
-		date = r.clipTo(r.small, locale.ShortDate(now, screenLang())+dateSuffix, room)
+		date = r.clipTo(dateFace, locale.ShortDate(now, screenLang())+dateSuffix, room)
 	}
-	x = across(r.width(r.small, date)) + drift.X
-	r.text(r.small, date, x, base+dateGap, dateColor(dim))
-	return image.Rect(x, base+dateGap-r.s(30), x+r.width(r.small, date), base+dateGap+r.s(10))
+	x = across(r.width(dateFace, date)) + drift.X
+	r.text(dateFace, date, x, base+dateGap, dateColor(dim))
+	return image.Rect(x, base+dateGap-r.s(30), x+r.width(dateFace, date), base+dateGap+r.s(10))
 }
 
 // clockFaces are the classic clock's digits and AM/PM for hour and ampm, as large as the text size
@@ -1274,7 +1361,9 @@ func (r *renderer) bigClock(s scene) {
 	if s.callButton && foot && align < 0 {
 		left = r.callButtonRect().Max.X + r.s(24)
 	}
+	r.show8Corner = foot && align != 0 && show8Clock()
 	r.setDateAt(r.timeAndDateAt(s.now, base, suffix, align, left, foot, r.clockRoof(s)).Inset(-r.s(16)))
+	r.show8Corner = false
 	if timers {
 		r.timersFoot(s, base+timersAt)
 	}
@@ -1377,6 +1466,22 @@ func (r *renderer) dateTapped(p image.Point) bool {
 	r.weatherMu.Lock()
 	defer r.weatherMu.Unlock()
 	return !r.dateAt.Empty() && p.In(r.dateAt)
+}
+
+// setTimersAt is where the running timers were drawn on the clock, whatever the timer style. A tap there
+// opens the Alarms & Timers card, which lists every one of them: the clock shows at most three and "+n"
+// for the rest, and a tap on them used to open nothing (D#850).
+func (r *renderer) setTimersAt(b image.Rectangle) {
+	r.weatherMu.Lock()
+	r.timersAt = b
+	r.weatherMu.Unlock()
+}
+
+// timersTapped is whether a tap at p landed on the clock's running timers, as last drawn.
+func (r *renderer) timersTapped(p image.Point) bool {
+	r.weatherMu.Lock()
+	defer r.weatherMu.Unlock()
+	return !r.timersAt.Empty() && p.In(r.timersAt)
 }
 
 func (r *renderer) setNextAt(b image.Rectangle) {
@@ -1511,11 +1616,12 @@ func (r *renderer) wordsIn(heard, reply string, said float64, top int, ink color
 	maxW := r.w - 2*r.margin
 	bottom := r.h - r.s(70)
 	if heard != "" {
+		heardRTL := isRTLText(heard)
 		for _, line := range r.wrap(r.small, "“"+heard+"”", maxW) {
 			if y+r.s(40) > bottom {
 				break
 			}
-			r.text(r.small, line, r.margin, y+r.s(30), dim)
+			r.text(r.small, line, r.lineStartXDir(r.small, line, heardRTL), y+r.s(30), dim)
 			y += r.s(42)
 		}
 		y += r.s(18)
@@ -1523,6 +1629,7 @@ func (r *renderer) wordsIn(heard, reply string, said float64, top int, ink color
 	if reply == "" {
 		return
 	}
+	replyRTL := isRTLText(reply)
 	face, lineH := r.body, r.s(52)
 	lines := r.wrap(face, reply, maxW)
 	if len(lines)*lineH > bottom-y {
@@ -1535,7 +1642,7 @@ func (r *renderer) wordsIn(heard, reply string, said float64, top int, ink color
 		lines = r.wrap(face, reply, maxW-r.width(face, " …"))
 	}
 	for _, line := range replyPage(lines, fit, said) {
-		r.text(face, line, r.margin, y+lineH-r.s(12), ink)
+		r.text(face, line, r.lineStartXDir(face, line, replyRTL), y+lineH-r.s(12), ink)
 		y += lineH
 	}
 }
@@ -1591,8 +1698,12 @@ func (r *renderer) headerAt(s scene, y int) {
 		// it), so this never lights a dark bedroom.
 		fill, ink = muteRed, color.RGBA{0, 0, 0, 0xff}
 	}
-	r.roundButton(image.Rect(x-pad, y, x+w+pad, y+r.s(28)), float64(r.s(14)), fill)
+	pill := image.Rect(x-pad, y, x+w+pad, y+r.s(28))
+	r.roundButton(pill, float64(r.s(14)), fill)
 	r.text(r.tiny, line, x, y+r.s(21), ink)
+	if s.linkDown == linkPortal {
+		r.setPortalPill(pill)
+	}
 	r.marked = true
 }
 

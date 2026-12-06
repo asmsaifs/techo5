@@ -117,8 +117,8 @@ func (a *API) serverFor(k *esphome.PSK) *esphome.Server {
 	// Home Assistant adding the device after that finds the device in it.
 	info := a.info
 	info.SuggestedArea = config.Get().Home.Area
-	// What the voice satellite can do likewise: a reply player chosen on the setup page takes the
-	// speaker out of it (voice.FeaturesFor), and the page reconnects for the change.
+	// What the voice satellite can do likewise: the speaker is offered only once a reply could not be
+	// fetched from its url (voice.Offer), and the device reconnects for the change.
 	info.VoiceFeatures = voiceFeatures()
 	return &esphome.Server{
 		Addr:         a.addr,
@@ -169,7 +169,9 @@ func (a *API) call(c component.Call) {
 	srv := a.server()
 	if srv == nil || a.clients.Load() == 0 {
 		// Nobody to send it to: Broadcast would send it to no one and say nothing.
-		slog.Info("home assistant action not called: Home Assistant is not connected", "service", c.Service)
+		if !c.Quiet {
+			slog.Info("home assistant action not called: Home Assistant is not connected", "service", c.Service)
+		}
 		if c.Unheard != nil {
 			c.Unheard()
 		}
@@ -182,9 +184,11 @@ func (a *API) call(c component.Call) {
 		}
 		return out
 	}
-	req := &api.HomeassistantActionRequest{Service: c.Service, Data: pairs(c.Data), DataTemplate: pairs(c.Templates)}
+	req := &api.HomeassistantActionRequest{Service: c.Service, Data: pairs(c.Data), DataTemplate: pairs(c.Templates), CallId: c.CallID}
 	if err := srv.Broadcast(req); err != nil {
 		slog.Warn("calling a home assistant action failed", "service", c.Service, "err", err)
+	} else if c.Quiet {
+		slog.Debug("home assistant action called", "service", c.Service)
 	} else {
 		slog.Info("home assistant action called", "service", c.Service, "data", c.Data, "templates", c.Templates)
 	}

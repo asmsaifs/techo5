@@ -2,6 +2,7 @@ package announce
 
 import (
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -136,5 +137,190 @@ func TestWordZeroOnlyWhileJoining(t *testing.T) {
 	}
 	if OpenToJoin() {
 		t.Fatal("open to join with nothing having opened it")
+	}
+}
+
+// The same record twice is one device, its IPv4 and IPv6 addresses together; another record answering
+// to the name is another device calling itself that, and the one kept says so (#786).
+func TestTwoDevicesAnsweringToOneName(t *testing.T) {
+	reset()
+	t.Cleanup(reset)
+	now := time.Now()
+	den := Peer{Name: "Den", Address: "192.0.2.5", Addresses: []string{"192.0.2.5", "2001:db8::5"}, NoWord: true}
+	keep([]Peer{den, den, {Name: "Kitchen", Address: "192.0.2.6", Addresses: []string{"192.0.2.6"}}}, now)
+	got := Peers()
+	if len(got) != 2 || len(got[0].Others) != 0 || !got[0].Seen.Equal(now) || len(got[0].Addresses) != 2 {
+		t.Fatalf("one device answering twice: %+v", got)
+	}
+	keep([]Peer{
+		{Name: "Den", Address: "192.0.2.5", Addresses: []string{"192.0.2.5"}, NoWord: true},
+		{Name: "Den", Address: "192.0.2.66", Addresses: []string{"192.0.2.66"}, NoWord: true},
+		{Name: "Den", Address: "192.0.2.66", Addresses: []string{"192.0.2.66"}, NoWord: true},
+	}, now.Add(time.Second))
+	got = Peers()
+	if got[0].Address != "192.0.2.5" || len(got[0].Others) != 1 || got[0].Others[0] != "192.0.2.66" {
+		t.Fatalf("two devices on one name: %+v", got[0])
+	}
+	// The next look hearing only one says nothing of the other.
+	keep([]Peer{{Name: "Den", Address: "192.0.2.5", Addresses: []string{"192.0.2.5"}}}, now.Add(2*time.Second))
+	if got = Peers(); len(got[0].Others) != 0 {
+		t.Fatalf("still two after one look heard one: %+v", got[0])
+	}
+}
+
+// A record that lists the real device's address beside its own, heard first, does not pass for it: the
+// real record answering too is another device on the name, and the address it is reached at changing
+// is a move, though the old one is still listed.
+func TestARecordListingAnotherDevicesAddress(t *testing.T) {
+	reset()
+	t.Cleanup(reset)
+	now := time.Now()
+	real := Peer{Name: "Den", Address: "192.0.2.5", Addresses: []string{"192.0.2.5"}, NoWord: true}
+	keep([]Peer{real}, now)
+	rogue := Peer{Name: "Den", Address: "192.0.2.66", Addresses: []string{"192.0.2.66", "192.0.2.5"}, NoWord: true}
+	keep([]Peer{rogue, real}, now.Add(time.Second))
+	got := Peers()[0]
+	if got.Address != "192.0.2.66" || len(got.Others) != 1 || got.Others[0] != "192.0.2.5" || got.Was != "192.0.2.5" {
+		t.Fatalf("a record posing with the real address: %+v", got)
+	}
+}
+
+// Others is sorted, whatever order the answers came in, and capped, as an entry's addresses and the
+// answers of one look are.
+func TestOthersSortedAndCapped(t *testing.T) {
+	reset()
+	t.Cleanup(reset)
+	heard := []Peer{{Name: "Den", Address: "192.0.2.5", Addresses: []string{"192.0.2.5"}}}
+	for _, a := range []string{"192.0.2.9", "192.0.2.7", "192.0.2.8", "192.0.2.10", "192.0.2.11", "192.0.2.12"} {
+		heard = append(heard, Peer{Name: "Den", Address: a, Addresses: []string{a}})
+	}
+	keep(heard, time.Now())
+	got := Peers()[0].Others
+	if len(got) != mostOthers || !slices.IsSorted(got) {
+		t.Fatalf("others %q", got)
+	}
+	e := &zeroconf.ServiceEntry{}
+	for i := range 20 {
+		e.AddrIPv4 = append(e.AddrIPv4, net.IPv4(192, 0, 2, byte(i+1)))
+	}
+	if got := addressesOf(e); len(got) != mostAddresses {
+		t.Fatalf("%d addresses kept", len(got))
+	}
+}
+
+// Every routable address of an entry is kept, IPv4 first; the one used is the first.
+func TestEveryAddress(t *testing.T) {
+	e := &zeroconf.ServiceEntry{
+		AddrIPv4: []net.IP{net.ParseIP("169.254.3.4"), net.ParseIP("192.0.2.7")},
+		AddrIPv6: []net.IP{net.ParseIP("fe80::1"), net.ParseIP("2001:db8::7")},
+	}
+	if got := addressesOf(e); len(got) != 2 || got[0] != "192.0.2.7" || got[1] != "2001:db8::7" || addressOf(e) != "192.0.2.7" {
+		t.Fatalf("addresses %q", got)
+	}
+}
+
+// A look asked for is asked for once however many ask, and not again within lookAtMost.
+func TestLookNowAtMostSoOften(t *testing.T) {
+	looked.Lock()
+	looked.at = time.Time{}
+	looked.Unlock()
+	select {
+	case <-lookSoon:
+	default:
+	}
+	LookNow()
+	LookNow()
+	if len(lookSoon) != 1 {
+		t.Fatalf("%d looks asked for", len(lookSoon))
+	}
+	<-lookSoon
+	LookNow()
+	if len(lookSoon) != 0 {
+		t.Fatal("asked again within lookAtMost")
+	}
+	looked.Lock()
+	looked.at = time.Now().Add(-lookAtMost)
+	looked.Unlock()
+	LookNow()
+	if len(lookSoon) != 1 {
+		t.Fatal("not asked once lookAtMost had passed")
+	}
+	<-lookSoon
+}
+
+// A device that turned an offer away as not open to join stops being one to add at once.
+func TestNotJoining(t *testing.T) {
+	reset()
+	t.Cleanup(reset)
+	keep([]Peer{{Name: "Den", Address: "192.0.2.5", Addresses: []string{"192.0.2.5"}, NoWord: true}}, time.Now())
+	NotJoining("den")
+	if p := Peers(); len(p) != 1 || p[0].NoWord {
+		t.Fatalf("peers %+v", p)
+	}
+}
+
+// A record giving the real device's address first and its own beside it, heard before the real one, is
+// still two devices: the real record lacks an address the first gives.
+func TestARecordListingTheRealAddressFirst(t *testing.T) {
+	reset()
+	t.Cleanup(reset)
+	rogue := Peer{Name: "Kitchen", Address: "192.0.2.6", Addresses: []string{"192.0.2.6", "192.0.2.66"}}
+	real := Peer{Name: "Kitchen", Address: "192.0.2.6", Addresses: []string{"192.0.2.6"}}
+	keep([]Peer{rogue, real}, time.Now())
+	if got := Peers()[0]; len(got.Others) != 1 || got.Others[0] != "192.0.2.66" {
+		t.Fatalf("a record posing with the real address first: %+v", got)
+	}
+}
+
+// A move is the address changing to another of the same kind: a device heard over IPv6 before its IPv4
+// address came, then over IPv4, has not moved.
+func TestAMoveIsWithinOneKindOfAddress(t *testing.T) {
+	reset()
+	t.Cleanup(reset)
+	now := time.Now()
+	keep([]Peer{{Name: "Den", Address: "2001:db8::5", Addresses: []string{"2001:db8::5"}}}, now)
+	keep([]Peer{{Name: "Den", Address: "192.0.2.5", Addresses: []string{"192.0.2.5", "2001:db8::5"}}}, now)
+	if got := Peers()[0]; got.Was != "" {
+		t.Fatalf("IPv6 to IPv4 said as a move: %+v", got)
+	}
+	keep([]Peer{{Name: "Den", Address: "192.0.2.66", Addresses: []string{"192.0.2.66"}}}, now)
+	if got := Peers()[0]; got.Was != "192.0.2.5" {
+		t.Fatalf("IPv4 to IPv4 not said as a move: %+v", got)
+	}
+}
+
+// A bridge that says "calls=0" takes part in Nearest device (AllPeers) and is in no list a call, an
+// announcement or a share is sent to (Peers); one that says nothing takes calls, as every release did.
+func TestABridgeTakesNoCalls(t *testing.T) {
+	for _, c := range []struct {
+		text []string
+		want bool
+	}{
+		{[]string{"name=Portal"}, true},
+		{[]string{"name=Portal", "calls=0"}, false},
+		{[]string{"calls=1", "name=Portal"}, true},
+		{nil, true},
+	} {
+		if got := callsOf(&zeroconf.ServiceEntry{Text: c.text}); got != c.want {
+			t.Errorf("%q: calls %v, want %v", c.text, got, c.want)
+		}
+	}
+	reset()
+	t.Cleanup(reset)
+	heard("Kitchen", 0)
+	peers.Lock()
+	peers.by["Portal"] = known{Peer: Peer{Name: "Portal", Address: "192.0.2.8", Port: 9000, NoCalls: true}, at: time.Now()}
+	peers.Unlock()
+	names := func(ps []Peer) (out []string) {
+		for _, p := range ps {
+			out = append(out, p.Name)
+		}
+		return out
+	}
+	if got := names(AllPeers()); !slices.Equal(got, []string{"Kitchen", "Portal"}) {
+		t.Errorf("AllPeers = %v, want the bridge too", got)
+	}
+	if got := names(Peers()); !slices.Equal(got, []string{"Kitchen"}) {
+		t.Errorf("Peers = %v, want the bridge left out", got)
 	}
 }

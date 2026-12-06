@@ -11,8 +11,9 @@ type log >/dev/null 2>&1 || log() { echo "<14>techo5: $*" > /dev/kmsg; }
 # writes over. boot.sh turns the kernel's protection against that on as well (protected_symlinks); this
 # does not lean on it, since the initramfs and older kernels run these functions too.
 t5_tmp() {
-	[ -d /run/techo5 ] || mkdir -p -m 0700 /run/techo5 2>/dev/null
-	echo /run/techo5
+	_t5_r=${T5_RUN:-/run/techo5}
+	[ -d "$_t5_r" ] || mkdir -p -m 0700 "$_t5_r" 2>/dev/null
+	echo "$_t5_r"
 }
 
 # t5_private_logs dir name...: the named logs in dir, made root's alone (0600) before anything is
@@ -95,7 +96,10 @@ t5_usb_acm() {
 	else
 		log "usb: no UDC; gadget not started"
 	fi
-	[ -e /dev/ttyGS0 ] || mdev -s
+	[ -e /dev/ttyGS0 ] || {
+		mdev -s
+		chmod 666 /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/ptmx 2>/dev/null
+	}
 }
 
 # t5_usb_net: when USB_RNDIS is set (device.conf; the address, e.g. 172.16.42.1), give the RNDIS
@@ -285,7 +289,7 @@ t5_wifi_watch() {
 				log "wifi: $conf holds $want networks, the supplicant had $have; reconfigured"
 				# The lease client started with no network is still asking; one that gave up is
 				# started again.
-				pidof udhcpc >/dev/null || udhcpc -i wlan0 -b -R -p /run/udhcpc.pid \
+				pidof udhcpc >/dev/null || udhcpc -i wlan0 -B -b -R -p /run/udhcpc.pid \
 					-s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > $(t5_tmp)/udhcpc.log 2>&1
 			else
 				log "wifi: reconfigure after a change to $conf failed"
@@ -355,7 +359,7 @@ t5_wifi_mac() {
 # t5_wifi_up <module.ko> <wpa.conf>: load the vendor driver if wlan0 is not
 # there yet, associate, and take a DHCP lease (udhcpc stays running to renew
 # it). Sets IP. The vendor driver's first full scan alone takes several
-# seconds; association is allowed WIFI_WAIT seconds (60).
+# seconds; association is allowed WIFI_WAIT seconds (60), and the lease WIFI_LEASE_WAIT (30).
 t5_wifi_up() {
 	mod=$1; conf=$2; IP=
 	# Loopback first: nothing brought it up before (the kernel leaves it down and no init script of
@@ -408,7 +412,7 @@ t5_wifi_up() {
 	# The lease client is started too, in the background: a network joined from the screen asks it for
 	# an address (lib/wifi renews it), and it keeps trying until there is one.
 	if ! grep -q '^network={' "$conf"; then
-		pidof udhcpc >/dev/null || udhcpc -i wlan0 -b -R -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > $(t5_tmp)/udhcpc.log 2>&1
+		pidof udhcpc >/dev/null || udhcpc -i wlan0 -B -b -R -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > $(t5_tmp)/udhcpc.log 2>&1
 		log "wifi: no network saved yet"
 		return 1
 	fi
@@ -418,6 +422,9 @@ t5_wifi_up() {
 	done
 	if ! wpa_cli -p /run/wpa -i wlan0 status 2>/dev/null | grep -q '^wpa_state=COMPLETED'; then
 		log "wifi: not associated ($(wpa_cli -p /run/wpa -i wlan0 status 2>/dev/null | grep wpa_state))"
+		# The supplicant goes on joining; the lease client is started now so the join, when it comes, gets
+		# an address without waiting for the keeper. techo5-net stops it for a fixed address once joined.
+		pidof udhcpc >/dev/null || udhcpc -i wlan0 -B -b -R -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > $(t5_tmp)/udhcpc.log 2>&1
 		return 1
 	fi
 	# A mainline kernel's radio starts on the world domain (country 00), where 5 GHz is passive scan only
@@ -429,9 +436,9 @@ t5_wifi_up() {
 	if [ -x /usr/local/sbin/techo5-net ]; then
 		/usr/local/sbin/techo5-net up
 	elif ! pidof udhcpc >/dev/null; then
-		udhcpc -i wlan0 -b -R -t 10 -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > $(t5_tmp)/udhcpc.log 2>&1
+		udhcpc -i wlan0 -B -b -R -t 10 -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > $(t5_tmp)/udhcpc.log 2>&1
 	fi
-	n=0; while [ $n -lt 30 ]; do
+	n=0; while [ $n -lt ${WIFI_LEASE_WAIT:-30} ]; do
 		IP=$(ip -4 addr show wlan0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)
 		[ -n "$IP" ] && break
 		sleep 1; n=$((n+1))
@@ -533,7 +540,10 @@ t5_wifi_unpin() {
 # at -70 dBm, took 70 s to get a lease and ran at 20-40 Mbit/s, next to a -34 dBm 2.4 GHz radio.
 #
 # Called by the keeper every minute. A 5 GHz radio at T5_5G_MIN dBm or better is strong: the link moves
-# to the strongest one when it is on 2.4 GHz or on a weak 5 GHz radio. With no strong 5 GHz radio, a
+# to the strongest one when it is on 2.4 GHz or on a weak 5 GHz radio, and from a strong one to another
+# on another channel that is T5_STEP dB (8) stronger still. On a network with no strong 5 GHz radio, a
+# 2.4 GHz link moves to the network's strongest 2.4 GHz radio on another channel when that is T5_STEP
+# dB stronger. Only by channel: a stronger radio on the link's own channel is left to the supplicant. With no strong 5 GHz radio, a
 # weak 5 GHz link moves to 2.4 GHz when that is T5_2G_GAIN dB stronger and at T5_2G_MIN or better. Until
 # the link is on a strong 5 GHz radio it keeps scanning, every five minutes, so a 5 GHz radio that comes
 # back (or was never listed: a connected supplicant stops scanning) is found. A move pins the running
@@ -569,13 +579,17 @@ t5_wifi_prefer5() {
 			: > $pin.miss
 		fi
 	fi
+	# Never while the sign-in hotspot runs (feature/portal: its leases are there only then): where the
+	# hotspot shares the link's channel (the Spot, the Show 8 2nd gen), a move would take it down.
+	[ -e /run/techo5/portal/leases ] && return 0
 	link=$(iw dev wlan0 link 2>/dev/null)
 	freq=$(echo "$link" | sed -n 's/.*freq: \([0-9]*\).*/\1/p'); freq=${freq%%.*}
 	sig=$(echo "$link" | sed -n 's/.*signal: \(-*[0-9]*\).*/\1/p')
 	[ -n "$freq" ] && [ -n "$sig" ] || return 0
 	strong=${T5_5G_MIN:--65}
-	# On a strong 5 GHz radio already: nothing to look for.
-	[ "$freq" -gt 4000 ] && [ "$sig" -ge "$strong" ] && return 0
+	step=${T5_STEP:-8}
+	onstrong=0
+	[ "$freq" -gt 4000 ] && [ "$sig" -ge "$strong" ] && onstrong=1
 	now=$(cut -d. -f1 /proc/uptime)
 	mkdir -p /run/techo5
 	[ "$now" -ge "$(cat /run/techo5/prefer5-after 2>/dev/null || echo 0)" ] || return 0
@@ -589,20 +603,28 @@ t5_wifi_prefer5() {
 	sig5=${best5%% *}; f5=${best5##* }
 	sig2=${best2%% *}; f2=${best2##* }
 
-	# Keep looking: the list ages out, and radios come and go.
-	if [ "$now" -ge "$(cat /run/techo5/prefer5-scan 2>/dev/null || echo 0)" ]; then
+	# Keep looking: the list ages out, and radios come and go. Not on a strong 5 GHz radio, where a scan
+	# would cost the link for nothing most of the time; what the list still has is looked at all the same.
+	if [ $onstrong = 0 ] && [ "$now" -ge "$(cat /run/techo5/prefer5-scan 2>/dev/null || echo 0)" ]; then
 		$w scan >/dev/null 2>&1
 		echo $((now + 300)) > /run/techo5/prefer5-scan
 	fi
 
 	target=
-	if [ -n "$sig5" ] && [ "$sig5" -ge "$strong" ] && [ "$f5" != "$freq" ]; then
+	if [ -n "$sig5" ] && [ "$sig5" -ge "$strong" ] && [ "$f5" != "$freq" ] &&
+		{ [ $onstrong = 0 ] || [ $((sig5 - sig)) -ge "$step" ]; }; then
 		target=$f5
 		log "wifi: on $freq MHz at $sig dBm while '$ssid' has 5 GHz at $sig5 dBm; moving to $f5 MHz"
-	elif [ "$freq" -gt 4000 ] && [ -n "$sig2" ] && [ "$sig2" -ge "${T5_2G_MIN:--60}" ] &&
+	elif [ $onstrong = 0 ] && [ "$freq" -gt 4000 ] && [ -n "$sig2" ] && [ "$sig2" -ge "${T5_2G_MIN:--60}" ] &&
 		[ $((sig2 - sig)) -ge "${T5_2G_GAIN:-20}" ]; then
 		target=$f2
 		log "wifi: on a weak 5 GHz radio ($sig dBm) while '$ssid' has 2.4 GHz at $sig2 dBm; moving to $f2 MHz"
+	elif [ "$freq" -lt 4000 ] && [ -n "$sig2" ] && [ "$f2" != "$freq" ] && [ $((sig2 - sig)) -ge "$step" ]; then
+		# A network on 2.4 GHz alone (a hotel's or guest network often is): the strongest of its radios
+		# there, when it is clearly stronger. The supplicant took one 8 dB weaker beside it, an outdoor
+		# radio that heard the device at -86 dBm while the device heard it at -50 (2026-11-30).
+		target=$f2
+		log "wifi: on $freq MHz at $sig dBm while '$ssid' has $f2 MHz at $sig2 dBm; moving to $f2 MHz"
 	fi
 	[ -n "$target" ] || return 0
 
@@ -835,14 +857,26 @@ t5_bt_stack() {
 			fi
 		fi
 	fi
+	# On the 4.9 Shows (Echo Show 5, Echo Show 8 1st gen) hid-core keeps a DualShock 4, and
+	# pads that say they are one (an 8BitDo Pro 2 in A mode), for the Sony driver, which first asks the
+	# pad for its calibration; a third-party pad never answers ("HIDP GET_REPORT request timed out") and
+	# got no input. Newer kernels have no such list and hand the pad to hid-generic, as this does. It
+	# counts when a device is added, so it is set before bluetoothd can hand a pad over. Keyboards and
+	# mice with drivers of their own (Apple, Logitech) then run as plain HID devices here too. Not on the
+	# Echo Spot (no board here; game controllers are not offered there).
+	_t5_hsd=/sys/module/hid/parameters/ignore_special_drivers
+	case $(t5_board) in checkers | crown | cronos) [ -w "$_t5_hsd" ] && echo 1 > "$_t5_hsd" ;; esac
 	bd=$(command -v bluetoothd || echo /usr/lib/bluetooth/bluetoothd)
-	# Only what audio needs, as on the Dot: no HID or HID over GATT (a paired device could otherwise
-	# present itself as a keyboard), no PAN networking, no SIM access.
-	[ -x "$bd" ] && "$bd" -n --noplugin=input,hog,network,sap >> "$logdir/bluetoothd.log" 2>&1 &
+	# Audio plus input and hog for controllers and keyboards explicitly paired on this device (the
+	# daemon's BlueZ agent refuses HID profiles for phones and unapproved peers); no PAN networking,
+	# no SIM access.
+	[ -x "$bd" ] && "$bd" -n --noplugin=network,sap >> "$logdir/bluetoothd.log" 2>&1 &
 	# Seen on the bench: after the first power-on the controller answers commands but never
 	# reports an inquiry result or an advertisement until it has been powered off and on once.
 	n=0; while [ $n -lt 10 ] && ! t5_btmgmt 3 info 2>/dev/null | grep -q "current settings: powered"; do sleep 1; n=$((n+1)); done
 	t5_btmgmt 5 power off >/dev/null 2>&1; sleep 1; t5_btmgmt 5 power on >/dev/null 2>&1
+	t5_btmgmt 5 pairable off >/dev/null 2>&1
+	t5_btmgmt 5 discov off >/dev/null 2>&1
 	# BT_SC=off (device.conf: athena on mainline): no Secure Connections on BR/EDR, so a phone pairs
 	# with a P-192 key. It does what btbridge's -p192-keys does on the other Shows (#105), without a
 	# bridge to rewrite the key on its way: a MediaTek controller that makes a P-256 key but encrypts
@@ -904,11 +938,243 @@ t5_bt_again_pass() {
 		sleep 5
 		n=$((n+1))
 	done
+	t5_btmgmt 5 pairable off >/dev/null 2>&1
 	t5_btmgmt 5 discov off >/dev/null 2>&1
 	sleep 5
 	[ "$(cat /run/techo5-bt-again 2>/dev/null)" = "$g" ] || return 0
 	t5_bt_class
+	t5_btmgmt 5 pairable off >/dev/null 2>&1
 	t5_btmgmt 5 discov off >/dev/null 2>&1
+}
+
+# t5_ext4_sb_errors <dev>: whether an unmounted ext4 superblock on <dev> already records errors
+# (EXT2_ERROR_FS in s_state at offset 58, or a non-zero s_error_count at offset 404). e2fsck -p skips
+# a filesystem whose state bit is clean even when s_error_count > 0, which would leave errors_count
+# non-zero on every mount; reading the superblock sector directly needs neither dumpe2fs nor tune2fs.
+t5_ext4_sb_errors() {
+	_t5_sb="$(t5_tmp)/ext4.sb"
+	dd if="$1" bs=512 skip=2 count=1 of="$_t5_sb" 2>/dev/null || { rm -f "$_t5_sb"; return 1; }
+	set -- $(od -An -tu1 -j 56 -N 3 "$_t5_sb" 2>/dev/null)
+	if [ $# -ne 3 ] || [ "$1" != 83 ] || [ "$2" != 239 ]; then
+		rm -f "$_t5_sb"
+		return 1
+	fi
+	if [ $(( $3 & 2 )) -ne 0 ]; then
+		rm -f "$_t5_sb"
+		return 0
+	fi
+	set -- $(od -An -tu1 -j 404 -N 4 "$_t5_sb" 2>/dev/null)
+	rm -f "$_t5_sb"
+	[ $# -eq 4 ] && [ "$1$2$3$4" != "0000" ]
+}
+
+# _t5_e2fsck <args...>: e2fsck bounded to T5_FSCK_TIMEOUT seconds (default 90, inside the boot layer's
+# 120 s kernel watchdog window) where timeout is available.
+_t5_e2fsck() {
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "${T5_FSCK_TIMEOUT:-90}" e2fsck "$@"
+	else
+		e2fsck "$@"
+	fi
+}
+
+_t5_is_mounted() {
+	_t5_mf=${T5_MOUNTS:-/proc/mounts}
+	[ -r "$_t5_mf" ] || return 1
+	_t5_real=$(readlink -f "$1" 2>/dev/null || echo "$1")
+	while read -r _t5_src _t5_rest; do
+		if [ "$_t5_src" = "$1" ] || [ "$_t5_src" = "$_t5_real" ]; then
+			return 0
+		fi
+		# A source mounted through a link (by-name/userdata) is the same device under another name.
+		case "$_t5_src" in /dev/*)
+			[ "$(readlink -f "$_t5_src" 2>/dev/null)" = "$_t5_real" ] && return 0 ;;
+		esac
+	done < "$_t5_mf"
+	return 1
+}
+
+# t5_fsck_dev <dev> [force]: check an unmounted ext4 userdata device before mounting it. A clean
+# superblock gets e2fsck -p (superblock read only, no flash writes); a superblock with errors, a
+# scheduled full check ("force"), or uncorrected errors under -p (exit bit 4: deleted inode, bogus
+# i_mode) gets e2fsck -fy. Output is staged in /run/techo5/fsck.out only when something was repaired,
+# forced or failed, so routine clean boots write nothing to flash.
+t5_fsck_dev() {
+	[ -n "${1:-}" ] || return 0
+	[ -b "$1" ] || { [ -n "${T5_FSCK_ALLOW_FILE:-}" ] && [ -f "$1" ]; } || return 0
+	command -v e2fsck >/dev/null 2>&1 || return 0
+	_t5_is_mounted "$1" && return 0
+	_t5_d=$1
+	_t5_force=${2:-}
+	_t5_run=$(t5_tmp)
+	_t5_body="$_t5_run/fsck.body"
+	_t5_why=
+	_t5_keep=0
+	_t5_rc=0
+	if [ "$_t5_force" = force ]; then
+		_t5_why="scheduled check"
+		_t5_keep=1
+		_t5_e2fsck -fy "$_t5_d" > "$_t5_body" 2>&1 || _t5_rc=$?
+	elif [ "$_t5_force" = errors ]; then
+		_t5_why="mounted with errors"
+		_t5_keep=1
+		_t5_e2fsck -fy "$_t5_d" > "$_t5_body" 2>&1 || _t5_rc=$?
+	elif t5_ext4_sb_errors "$_t5_d"; then
+		_t5_why="superblock has errors"
+		_t5_keep=1
+		_t5_e2fsck -fy "$_t5_d" > "$_t5_body" 2>&1 || _t5_rc=$?
+	else
+		_t5_e2fsck -p "$_t5_d" > "$_t5_body" 2>&1 || _t5_rc=$?
+		if [ $_t5_rc -ne 0 ]; then
+			_t5_keep=1
+		fi
+		if [ $_t5_rc -lt 64 ] && [ $(( $_t5_rc & 8 )) -eq 0 ] && [ $(( $_t5_rc & 4 )) -ne 0 ]; then
+			_t5_why="preen left uncorrected errors (rc=$_t5_rc)"
+			_t5_keep=1
+			_t5_rc=0
+			_t5_e2fsck -fy "$_t5_d" >> "$_t5_body" 2>&1 || _t5_rc=$?
+		fi
+	fi
+	case $_t5_rc in
+	0)
+		case $_t5_why in
+		"superblock has errors"|"mounted with errors") _t5_st=repaired ;;
+		*) if [ "$_t5_keep" = 1 ]; then _t5_st=checked; else _t5_st=clean; fi ;;
+		esac
+		;;
+	1|2|3)
+		_t5_st=repaired
+		_t5_keep=1
+		;;
+	*)
+		_t5_st="failed (rc=$_t5_rc)"
+		_t5_keep=1
+		;;
+	esac
+	printf '%s\n' "$_t5_st" > "$_t5_run/fsck-status"
+	: > "$_t5_run/fsck-ran"
+	: > "$_t5_run/fsck-capable"
+	if [ "$_t5_keep" = 1 ]; then
+		_t5_up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
+		{
+			printf '=== boot fsck %s: %s%s (rc=%d, uptime=%ss) ===\n' \
+				"$_t5_d" "$_t5_st" "${_t5_why:+, $_t5_why}" "$_t5_rc" "$_t5_up"
+			tail -c 32768 "$_t5_body" 2>/dev/null
+		} >> "$_t5_run/fsck.out"
+		log "data: fsck $_t5_d: $_t5_st${_t5_why:+ ($_t5_why)} (rc=$_t5_rc)"
+	fi
+	rm -f "$_t5_body"
+	case $_t5_rc in 0|1|2|3) return 0 ;; *) return 1 ;; esac
+}
+
+# t5_fsck_flush_log [<logdir>]: append any staged /run/techo5/fsck.out to <logdir>/fsck.log (root-only
+# 0600, rotating past 64 KiB to fsck.log.1, never following symlinks).
+t5_fsck_flush_log() {
+	_t5_ld=${1:-/data/techo5-linux}
+	_t5_run=$(t5_tmp)
+	[ -s "$_t5_run/fsck.out" ] || return 0
+	if [ -L "$_t5_ld" ]; then
+		return 0
+	fi
+	mkdir -p -m 0700 "$_t5_ld" 2>/dev/null || return 0
+	for _t5_f in "$_t5_ld/fsck.log" "$_t5_ld/fsck.log.1"; do
+		if [ -L "$_t5_f" ]; then
+			rm -f "$_t5_f"
+		fi
+	done
+	if [ -f "$_t5_ld/fsck.log" ]; then
+		_t5_sz=$(wc -c < "$_t5_ld/fsck.log" 2>/dev/null | tr -d ' ')
+		if [ "${_t5_sz:-0}" -gt 65536 ] 2>/dev/null; then
+			mv -f "$_t5_ld/fsck.log" "$_t5_ld/fsck.log.1" 2>/dev/null || true
+		fi
+	fi
+	if (umask 077; cat "$_t5_run/fsck.out" >> "$_t5_ld/fsck.log" 2>/dev/null); then
+		rm -f "$_t5_run/fsck.out"
+	fi
+	chmod 600 "$_t5_ld/fsck.log" 2>/dev/null || true
+	if [ -f "$_t5_ld/fsck.log.1" ]; then
+		chmod 600 "$_t5_ld/fsck.log.1" 2>/dev/null || true
+	fi
+}
+
+# t5_data_fsck [<logdir>]: check userdata and ensure /data is mounted. When /data is not mounted yet,
+# t5_fsck_dev runs before mounting. When an older boot image or store init already mounted /data before
+# handing over to the slot, nothing holds files open on /data yet at the start of boot.sh: if ext4
+# reports errors in /sys/fs/ext4/<bdev>/errors_count or <logdir>/fsck-next-boot asks for a check, /data
+# (and /store/userdata on boards that bind /data from it) is unmounted, repaired with e2fsck -fy, and
+# mounted back with its flags preserved. Clean boots without a marker touch nothing.
+t5_data_fsck() {
+	_t5_ld=${1:-/data/techo5-linux}
+	_t5_mounts=${T5_MOUNTS:-/proc/mounts}
+	_t5_sys=${T5_EXT4_SYS:-/sys/fs/ext4}
+	_t5_run=$(t5_tmp)
+	if ! mountpoint -q /data && [ -n "${DATA_DEV:-}" ]; then
+		t5_fsck_dev "$DATA_DEV" || true
+		mount -t ext4 -o noatime,commit=60 "$DATA_DEV" /data 2>/dev/null ||
+			mount -t ext4 -o noatime "$DATA_DEV" /data || true
+	fi
+	mountpoint -q /data || return 0
+	if command -v e2fsck >/dev/null 2>&1; then
+		: > "$_t5_run/fsck-capable"
+	fi
+	t5_fsck_flush_log "$_t5_ld"
+	if [ -L "$_t5_ld/fsck-next-boot" ]; then
+		rm -f "$_t5_ld/fsck-next-boot"
+	fi
+	_t5_asked=
+	if [ -f "$_t5_ld/fsck-next-boot" ]; then
+		_t5_asked=1
+	fi
+	_t5_line=$(awk '$2 == "/data" && $3 == "ext4" { d = $1; o = $4 } END { if (d != "") print d " " o }' "$_t5_mounts" 2>/dev/null)
+	[ -n "$_t5_line" ] || return 0
+	_t5_dev=${_t5_line%% *}
+	_t5_do=${_t5_line#* }
+	_t5_real=$(readlink -f "$_t5_dev" 2>/dev/null || true)
+	[ -n "$_t5_real" ] || _t5_real=$_t5_dev
+	_t5_bdev=${_t5_real##*/}
+	_t5_errs=$(cat "$_t5_sys/$_t5_bdev/errors_count" 2>/dev/null | tr -d ' \n')
+	case $_t5_errs in ''|*[!0-9]*) _t5_errs=0 ;; esac
+	if [ -z "$_t5_asked" ]; then
+		[ "$_t5_errs" -gt 0 ] 2>/dev/null || return 0
+		[ ! -e "$_t5_run/fsck-ran" ] || return 0
+	fi
+	command -v e2fsck >/dev/null 2>&1 || return 0
+	if ! awk -v d="$_t5_dev" '$1 == d && $2 != "/data" && $2 != "/store/userdata" { bad = 1 } END { exit bad }' "$_t5_mounts" 2>/dev/null; then
+		log "data: $_t5_dev is mounted outside /data; skipping live unmount fsck"
+		return 0
+	fi
+	_t5_uo=$(awk -v d="$_t5_dev" '$1 == d && $2 == "/store/userdata" && $3 == "ext4" { o = $4 } END { print o }' "$_t5_mounts" 2>/dev/null)
+	sync
+	if ! umount /data 2>/dev/null; then
+		log "data: could not unmount /data for fsck (errors=$_t5_errs)"
+		return 0
+	fi
+	if [ -n "$_t5_uo" ] && ! umount /store/userdata 2>/dev/null; then
+		mount --bind /store/userdata/techo5 /data 2>/dev/null || true
+		log "data: could not unmount /store/userdata for fsck (errors=$_t5_errs)"
+		return 0
+	fi
+	_t5_mode=errors
+	if [ -n "$_t5_asked" ]; then
+		_t5_mode=force
+	fi
+	t5_fsck_dev "$_t5_dev" "$_t5_mode" || true
+	if [ -n "$_t5_uo" ]; then
+		_t5_uf=$(echo "$_t5_uo" | tr , '\n' | grep -xE 'noatime|nodiratime|relatime|nosuid|nodev|noexec' | tr '\n' , || true)
+		{ mount -t ext4 -o "rw,${_t5_uf}commit=60" "$_t5_dev" /store/userdata 2>/dev/null ||
+			mount -t ext4 -o "rw${_t5_uf:+,${_t5_uf%,}}" "$_t5_dev" /store/userdata; } &&
+			mkdir -p /store/userdata/techo5 && mount --bind /store/userdata/techo5 /data || true
+	else
+		_t5_df=$(echo "$_t5_do" | tr , '\n' | grep -xE 'noatime|nodiratime|relatime|nosuid|nodev|noexec' | tr '\n' , || true)
+		mount -t ext4 -o "rw,${_t5_df}commit=60" "$_t5_dev" /data 2>/dev/null ||
+			mount -t ext4 -o "rw${_t5_df:+,${_t5_df%,}}" "$_t5_dev" /data || true
+	fi
+	if mountpoint -q /data; then
+		if [ -n "$_t5_asked" ]; then
+			rm -f "$_t5_ld/fsck-next-boot" 2>/dev/null || true
+		fi
+		t5_fsck_flush_log "$_t5_ld"
+	fi
 }
 
 # Userdata is mounted with commit=60: ext4 commits its journal every 60 s rather than every 5 s. eMMC

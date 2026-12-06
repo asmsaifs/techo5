@@ -25,7 +25,7 @@ import (
 // be let in, an offer of the house word to be allowed, or a recording of takes to be started or stopped.
 // The screen stays up and lit for it.
 func asksAtDevice() bool {
-	return setup.Get().Waiting() || houseword.Get().Asking().Up() || takes.Get().Card().Up()
+	return setup.Get().Waiting() || houseword.Get().Asking().Up() || takes.Get().Card().Up() || signInUp()
 }
 
 // pageAsk: the yes of each of the setup page's askings is in the same place (Allow, Start, Stop), so
@@ -63,7 +63,7 @@ func answerJoin(allow bool, id string) {
 	case !allow:
 		houseword.Get().Decline(id)
 	case security.Locked():
-		openPIN(tr("ui_house_word"), func() {
+		openPINAsk(tr("ui_house_word"), func() {
 			houseword.Get().Allow(id)
 			security.Relock()
 		})
@@ -96,7 +96,7 @@ func answerTakes(start bool, id uint64) {
 		return
 	}
 	if security.Locked() {
-		openPIN(tr("record_takes_of_a_word"), func() {
+		openPINAsk(tr("record_takes_of_a_word"), func() {
 			takes.Get().Begin(id)
 			security.Relock()
 		})

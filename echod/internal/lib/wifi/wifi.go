@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
@@ -51,6 +52,7 @@ type Status struct {
 	Connected bool // associated and authenticated
 	Address   string
 	State     string // the supplicant's word for it
+	Freq      int    // the link's frequency in MHz, 0 when the supplicant does not say
 }
 
 // Available reports whether this device has a supplicant to talk to.
@@ -107,6 +109,8 @@ func Current(ctx context.Context) Status {
 		case "wpa_state":
 			st.State = strings.ToLower(v)
 			st.Connected = v == "COMPLETED"
+		case "freq":
+			st.Freq, _ = strconv.Atoi(v)
 		}
 	}
 	st.Address = address()
@@ -318,7 +322,17 @@ func renewLease() {
 	if err != nil {
 		return
 	}
+	// Released first, then asked again. A renewal alone asks the network now joined for the address
+	// the last one gave, and coming back from another network that is an address from the wrong one:
+	// an Omada gateway refused it and then answered none of the device's requests for an address that
+	// followed, for an hour and more, while the device kept using the other network's address where
+	// nothing could reach it (2026-11-29 and 11-30, after visits to a guest network). Released, the
+	// address is off the interface at once, the old network's server is told it is free, and the
+	// renewal that follows starts over with a discover, which any network answers. Every caller has just
+	// joined a network, or has no address to lose.
 	if proc, err := os.FindProcess(p); err == nil {
+		_ = proc.Signal(sigRelease)
+		time.Sleep(300 * time.Millisecond)
 		_ = proc.Signal(sigRenew)
 	}
 }
@@ -411,10 +425,38 @@ func oneLine(s string) bool {
 }
 
 // SettingUp marks, or clears, the setup in progress for the boot scripts.
-func SettingUp(on bool) {
+func SettingUp(on bool) { Hold("setup", on) }
+
+// setupFlag is SetupFlag, a variable so that a test can put it somewhere harmless.
+var setupFlag = SetupFlag
+
+// setupHolds is who holds SetupFlag now: the screen's or the setup page's setup ("setup", SettingUp),
+// and the sign-in hotspot ("portal", feature/portal). The flag stays while any of them holds it, so the
+// Wi-Fi page closing in the middle of a sign-in does not let the keeper restart the supplicant under it.
+var setupHolds = struct {
+	sync.Mutex
+	by map[string]bool
+}{by: map[string]bool{}}
+
+// Held is whether anyone holds SetupFlag now: a setup, or the sign-in hotspot.
+func Held() bool {
+	setupHolds.Lock()
+	defer setupHolds.Unlock()
+	return len(setupHolds.by) > 0
+}
+
+// Hold marks, or clears, one holder's part in SetupFlag: the file is there while anyone holds it.
+func Hold(who string, on bool) {
+	setupHolds.Lock()
+	defer setupHolds.Unlock()
 	if on {
-		_ = os.WriteFile(SetupFlag, []byte("1"), 0o644)
+		setupHolds.by[who] = true
+	} else {
+		delete(setupHolds.by, who)
+	}
+	if len(setupHolds.by) > 0 {
+		_ = os.WriteFile(setupFlag, []byte("1"), 0o644)
 		return
 	}
-	_ = os.Remove(SetupFlag)
+	_ = os.Remove(setupFlag)
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/hook"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 )
@@ -87,6 +88,11 @@ type Engine struct {
 	// ring's hush, the wake clips) was tuned for NearMiss and keeps it.
 	OnNearMiss func(slot int, peak float64)
 
+	// OnFaintMiss runs, off the audio path, for a near miss under NearMiss that its slot's own floor let
+	// through (NearMissFloor), with the peak. Only the ring's hush acts on one: the stop word said over
+	// this device's own ring (nearmiss.go, #852).
+	OnFaintMiss func(slot int, peak float64)
+
 	// NearMissFloor is the lowest peak worth a near miss line for a slot, asked when the utterance peaks,
 	// with the cutoff then in force; nil, or a slot it has no opinion on, is NearMiss. It only ever
 	// matters under NearMiss: see OnNearMiss. A line for a peak under NearMiss gives that cutoff, not the
@@ -135,6 +141,11 @@ type Engine struct {
 	// because an engine that came back empty would leave the device deaf while claiming otherwise.
 	// Which words those are depends on what the user last chose, which is not this package's business.
 	Load func() error
+	// lostSeen is the microphone's count of frames lost to this loop (mic.Source.Dropped) as of the
+	// frame before, and lostSaid when settling after a gap was last logged (settleGap).
+	lostSeen   uint64
+	lostPrimed bool
+	lostSaid   time.Time
 }
 
 // slot is one wake word and how its scores are being read. The tracking is per slot: two wake words
@@ -584,6 +595,15 @@ func (e *Engine) score(frame []int16, source *mic.Source) {
 	if e.OnFrame != nil {
 		e.OnFrame(frame)
 	}
+	if lost := framesLost(source); !e.lostPrimed {
+		// What the microphone lost before this engine's first frame is no hole in what it scores.
+		e.lostSeen, e.lostPrimed = lost, true
+	} else if lost != e.lostSeen {
+		if lost > e.lostSeen {
+			e.settleGap(lost-e.lostSeen, time.Now())
+		}
+		e.lostSeen = lost
+	}
 
 	// Always feed. These are streaming models: a gap in the input is a gap in their history, and the
 	// next utterance gets scored from a cold state. The refractory below suppresses reporting, not
@@ -716,9 +736,17 @@ func (e *Engine) judge(n int, s *slot, score float64, now time.Time, source *mic
 				"cutoff", against, "dropped", source.Dropped()}, floor...)...)
 			e.board.event(wakeword.ScoreEvent{At: now, Slot: n + 1, What: "near miss", ID: s.model.ID, Peak: s.peak,
 				Cutoff: against})
+			// A wake word's, never the stop word's or a command word's, for the add-ons (addonhost).
+			if isWakeSlot(n) && NearMissed.Listeners() > 0 {
+				miss := NearMissLine{ID: s.model.ID, Phrase: s.model.Phrase, Peak: s.peak, Cutoff: against}
+				safe.Go("wake near miss line", func() { NearMissed.Emit(miss) })
+			}
 			if e.OnNearMiss != nil && s.peak >= NearMiss {
 				i, peak := n, s.peak
 				safe.Go("wake near miss", func() { e.OnNearMiss(i, peak) })
+			} else if e.OnFaintMiss != nil && s.peak < NearMiss {
+				i, peak := n, s.peak
+				safe.Go("wake faint miss", func() { e.OnFaintMiss(i, peak) })
 			}
 		}
 		// A peak that settled under its floor is let go of as well. With the one floor every slot used to
@@ -792,6 +820,37 @@ func (e *Engine) candidate(n int, s *slot, score, cutoff float64, now time.Time)
 		Cutoff: cutoff})
 	if e.OnCandidate != nil {
 		safe.Go("wake candidate", func() { e.OnCandidate(n, peak) })
+	}
+}
+
+// gapSettle is how long the wake words hold their detections back after frames were lost to the loop:
+// as long as a microWakeWord model takes to hear the word whole again, so whatever crosses its threshold
+// was heard in audio with no hole in it.
+const gapSettle = 1500 * time.Millisecond
+
+// framesLost is the microphone's count of frames this loop lost, its own listener's and no other's; a
+// variable for the tests.
+var framesLost = func(s *mic.Source) uint64 { return s.DroppedBy("wake") }
+
+// settleGap holds every wake word but the stop word back for gapSettle after n frames were lost before
+// this one (mic.go's "listener behind"). The models' history has a hole in it then, and audio joined
+// across the hole is not what was said: on an Echo Dot 2nd gen or an Echo 2nd gen on Amazon's kernel,
+// scoring near its time budget, a gap of a few frames was followed by detections at 0.99 in a silent
+// room, which Home Assistant then answered (techo5-dot#72). Scoring goes on, so the models fill their
+// history again; the stop word stays free, since it has to stop a ring when told. Held with mu.
+func (e *Engine) settleGap(n uint64, now time.Time) {
+	until := now.Add(gapSettle)
+	for i := range e.slots {
+		if i == StopSlot || !e.slots[i].loaded {
+			continue
+		}
+		if e.slots[i].quiet.Before(until) {
+			e.slots[i].quiet = until
+		}
+	}
+	if now.Sub(e.lostSaid) >= time.Minute {
+		e.lostSaid = now
+		slog.Info("wake words settling after lost frames", "frames", n, "for", gapSettle)
 	}
 }
 
@@ -872,3 +931,17 @@ func (e *Engine) Quiet(on bool) {
 	}
 	slog.Info("wake words listening again", "active", back)
 }
+
+// NearMissLine is a wake word's "wake near miss" line, numbers only: the word's id, its peak, and the
+// cutoff it fell short of.
+type NearMissLine struct {
+	// ID is the model's id, and Phrase what it hears, as the turn's wake word names it.
+	ID     string
+	Phrase string
+	Peak   float64
+	Cutoff float64
+}
+
+// NearMissed is told each wake word near miss the log has a line for, off the audio path. The stop word's
+// and the command words' are left out.
+var NearMissed hook.Hook[NearMissLine]

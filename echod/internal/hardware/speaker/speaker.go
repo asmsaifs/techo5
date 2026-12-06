@@ -157,6 +157,10 @@ type Player struct {
 	// Reverse logical L/R on internal speakers, never on the headphone-only path.
 	swapLR bool
 	chains []*asp.Chain
+	// linked is the tuning over L and R together where the vendor mixes a single driver only after
+	// it (asp.Tuning.MixAfter, the Echo Dot 5th gen): in mono the lanes then carry L and R through it
+	// and the driver gets their mix. Nil elsewhere.
+	linked *asp.Linked
 	lanes  [][]float32
 	// heat is how hard the unit's thermal policy says to throttle the speaker, as the kernel's
 	// audio_cooler state, 0 to 3 (heat_cannoli.go); the write loop hands it to the chains.
@@ -189,6 +193,15 @@ type Player struct {
 
 	// fed is whether the last block had anything in it, and belongs to the write loop alone.
 	fed bool
+
+	// ramp is the levels the last period ended at, the write loop's alone.
+	ramp rampLevels
+
+	// tuneDelay is how late the tuning lets its input out; tuneLate is that while the tuning plays and
+	// upLate the upsampler's, both in nanoseconds (lateBy).
+	tuneDelay time.Duration
+	tuneLate  atomic.Int64
+	upLate    atomic.Int64
 
 	// playing is whether the card is taking the stream's periods (unmuteAfter), which is when an
 	// amplifier mute (MuteSwitch) may be let go.
@@ -312,18 +325,24 @@ type ringReading struct {
 	at      time.Time
 }
 
-// OutputExtra is what the path adds after the ring: the tuning's limiter looks 2 ms ahead (lib/asp
-// mbcl.go), and the AFE's FIFO and the codec's DAC filters about another. Estimated from the parts,
-// not measured; a room that still sits a few milliseconds off another is where to look first.
-const OutputExtra = 3 * time.Millisecond
+// OutputExtra is what the card adds after the ring: the AFE's FIFO and the codec's DAC filters, about
+// a millisecond. Estimated from the parts, not measured; a room that still sits a few milliseconds off
+// another is where to look first. The tuning's own delay and the upsampler's come on top (lateBy).
+const OutputExtra = time.Millisecond
 
 // DefaultLatency is Latency when the card will not say: a full ring, which is what the write loop
-// keeps it at, and the path after it.
+// keeps it at, and the card after it; the tuning's and the upsampler's delay come on top.
 const DefaultLatency = time.Duration(period*periods)*time.Second/Rate + OutputExtra
+
+// lateBy is what the path adds after the ring now: OutputExtra, the tuning's delay while it plays (its
+// limiters' look-ahead, asp.Chain.Delay) and the upsampler's, where the card runs faster than Rate.
+func (p *Player) lateBy() time.Duration {
+	return OutputExtra + time.Duration(p.tuneLate.Load()+p.upLate.Load())
+}
 
 // Latency is how long a frame rendered now waits before it is heard: the frames the card still had
 // in its ring after the last write, less what it has played since it said so, and the path after the
-// ring. This is the output latency a synchronized stream has to lead by. It is not HardwareTail,
+// ring (lateBy). This is the output latency a synchronized stream has to lead by. It is not HardwareTail,
 // which is a margin for deciding the room has gone quiet and is deliberately generous.
 //
 // The reading is taken in the write loop and used from the network goroutine, up to a period later
@@ -346,10 +365,10 @@ func (p *Player) Latency() time.Duration {
 func (p *Player) Position() (written uint64, latency time.Duration) {
 	r := p.ring.Load()
 	if r == nil {
-		return p.written.Load(), DefaultLatency
+		return p.written.Load(), DefaultLatency + time.Duration(p.tuneLate.Load()+p.upLate.Load())
 	}
 	left := time.Duration(r.frames)*time.Second/Rate - time.Since(r.at)
-	return r.written, max(left, 0) + OutputExtra
+	return r.written, max(left, 0) + p.lateBy()
 }
 
 // stereoInternalSpeakers permits stereo only on athena after explicit opt-in.
@@ -391,23 +410,56 @@ func New() *Player {
 		slog.Error("the driver tuning is not available, playing untuned", "err", err)
 		return p
 	}
+	p.attachTuning(t)
+	return p
+}
+
+// attachTuning builds what plays t: a chain per lane, or one over both where the set mixes its driver
+// after the tuning, and the curves in front of it.
+func (p *Player) attachTuning(t *asp.Tuning) {
 	lanes := 1
 	if p.canStereo {
 		lanes = Channels
 	}
+	if t.MixAfter() && !p.canStereo {
+		if l, err := t.Linked(period, Channels); err != nil {
+			slog.Warn("the tuning's channels will be mixed before it", "err", err)
+		} else {
+			p.linked = l
+			lanes = Channels
+		}
+	}
 	for range lanes {
+		p.lanes = append(p.lanes, make([]float32, period))
+		if p.linked != nil {
+			continue // the lanes go through linked alone
+		}
 		c, err := t.Chain(period)
 		if err != nil {
 			slog.Error("the driver tuning will not run, playing untuned", "err", err)
 			p.chains, p.lanes = nil, nil
-			return p
+			return
 		}
 		p.chains = append(p.chains, c)
-		p.lanes = append(p.lanes, make([]float32, period))
 	}
 	p.tuning = t
+	if f := t.DriverFile(); f != "" {
+		// Which vendor's driver EQ a unit took (lib/asp readSpeakerVendor) is otherwise nowhere to be read.
+		slog.Info("the driver tuning", "driver_eq", f)
+	}
+	if p.linked != nil {
+		p.tuneDelay = time.Duration(p.linked.Delay()) * time.Second / Rate
+	} else {
+		p.tuneDelay = time.Duration(p.chains[0].Delay()) * time.Second / Rate
+	}
+	// Bass and Treble go through the vendor's own user EQ where the tuning has one (lib/asp usereq.go,
+	// the Echo 2nd gen), through TECHO5's shelves otherwise; say which, and why not where it failed.
+	if own, err := t.UserEQ(); own {
+		slog.Info("speaker tone is the tuning's own user EQ", "tuning", t.Name())
+	} else if err != nil {
+		slog.Warn("speaker tone falls back to TECHO5's shelves", "tuning", t.Name(), "err", err)
+	}
 	// No curve in front of the tuning on this fork (reverted): the volume attenuates what the tuning produced.
-	return p
 }
 
 var (
@@ -735,10 +787,36 @@ func (p *Player) applyAll(seq []kctl) bool {
 	return applyTo(mixer, seq)
 }
 
+type kctl struct {
+	name  string
+	value string
+	level int32
+	blob  []byte
+	// ifPresent writes the control only on a unit that has it: a part that differs between units of
+	// the same model, rather than one that should always be there.
+	ifPresent bool
+	// whenPresent, if non-empty, skips the control unless this companion control exists on the mixer.
+	// Used where two codecs expose the same control name with different semantics.
+	whenPresent string
+}
+
+type kctlMixer interface {
+	Find(name string) (alsa.Control, error)
+	SetEnum(name, item string) error
+	SetBytes(name string, data []byte) error
+	SetInt(name string, v uint32) error
+}
+
 // applyTo is apply on a mixer that is not held yet, reporting whether every write was made.
-func applyTo(mixer *alsa.Mixer, seq []kctl) bool {
+func applyTo(mixer kctlMixer, seq []kctl) bool {
 	ok := true
 	for _, c := range seq {
+		if c.whenPresent != "" {
+			if _, err := mixer.Find(c.whenPresent); err != nil {
+				slog.Debug("mixer guard control not on this unit", "control", c.name, "guard", c.whenPresent)
+				continue
+			}
+		}
 		if c.ifPresent {
 			if _, err := mixer.Find(c.name); err != nil {
 				slog.Debug("mixer control not on this unit", "control", c.name)
@@ -813,8 +891,11 @@ func (p *Player) Run(ctx context.Context) error {
 	var hw, wide []byte
 	upFor := func(f cardFormat) {
 		up, hw = nil, nil
+		p.upLate.Store(0)
 		if f.rate != Rate || hwTrimDB != 0 {
 			up = audio.NewUpsampler(f.rate/Rate, upsampleTaps, Channels, math.Pow(10, hwTrimDB/20))
+			// Its filter is linear phase: half its length late, at the card's rate.
+			p.upLate.Store(int64(float64(f.rate/Rate*upsampleTaps-1) / 2 / float64(f.rate) * float64(time.Second)))
 			hw = make([]byte, 0, len(buf)*f.rate/Rate)
 			slog.Info("playback at the card's own rate", "rate", f.rate, "trim_db", hwTrimDB)
 		}
@@ -891,8 +972,9 @@ func (p *Player) Run(ctx context.Context) error {
 		if err == nil && d >= 0 {
 			p.ring.Store(&ringReading{written: w, frames: int64(d), at: at})
 			if softRef && echoref.InUse() {
-				// The period's last frame is the card's newest: heard once the ring ahead of it plays.
-				echoref.Push(sent, Rate, at.Add(time.Duration(d)*time.Second/Rate+OutputExtra))
+				// sent is post-tuning: only the upsampler, the ring ahead of it, and OutputExtra sit
+				// between sent and the speaker.
+				echoref.Push(sent, Rate, at.Add(time.Duration(d)*time.Second/Rate+OutputExtra+time.Duration(p.upLate.Load())))
 			}
 		} else {
 			p.ring.Store(nil)
@@ -1045,6 +1127,7 @@ func (p *Player) fill(buf []byte) {
 	speaker := (out == OutputSpeaker || out == OutputBoth) && !sinking
 	stereo := p.stereo.Load()
 	mono := speaker && !stereo
+	mixAfter := mono && p.linked != nil
 
 	// The write loop runs whether or not anything is playing, since the amplifier hisses when nothing
 	// drives the DAC, and tuning silence costs what tuning music costs. The block after the audio stops
@@ -1055,7 +1138,15 @@ func (p *Player) fill(buf []byte) {
 
 	// The tuning is for the internal drivers, not a line-out or external sink. In Both mode,
 	// the shared mixer feeds the same tuned output to the speaker and the headphones.
-	tuned := speaker && len(p.chains) > 0 && p.on.Load() && drain
+	// Publish tuneLate whenever the tuning is active on this output (even while idle) so Latency
+	// and Position already include the chain's delay before the first frame of a stream arrives.
+	willTune := speaker && p.hasTuning() && p.on.Load()
+	if willTune {
+		p.tuneLate.Store(int64(p.tuneDelay))
+	} else {
+		p.tuneLate.Store(0)
+	}
+	tuned := willTune && drain
 
 	// There is one gain after the tuning, so two levels are made from it: the output goes at the
 	// louder of the two, and whichever lane is quieter is scaled down by the difference before the
@@ -1120,6 +1211,15 @@ func (p *Player) fill(buf []byte) {
 	if tuned && curve != nil {
 		pre, post = gain*firstRatio(curve, out, step), 1
 	}
+	// A change of level ramps across the period rather than stepping at its start, from where the
+	// last period ended; a change between tuned and untuned, or in laneBalance's lane weights,
+	// steps so the lane factor and output gain stay paired across the boundary.
+	curK := [nLanes]float32{mediaK, queueK, underK, bellK}
+	from, to := p.ramp, rampLevels{set: true, tuned: tuned, pre: pre, post: post, gain: gain, lanes: curK}
+	if !from.set || from.tuned != tuned || from.lanes != curK {
+		from = to
+	}
+	p.ramp = to
 
 	// The vendor tunes by volume: each bucket has a filter of its own, and on the Show the quiet ones
 	// carry more bass and treble rather than simply less of everything. Telling the chain where the
@@ -1134,13 +1234,18 @@ func (p *Player) fill(buf []byte) {
 			chain.Volume(share)
 			chain.Throttle(heat)
 		}
-		want, _ := p.tone.Load().(asp.Tone)
-		if p.clearer.Load() && p.speaking.Load() > 0 {
-			want.Speech = asp.SpeechCut
+		if p.linked != nil {
+			p.linked.Volume(share)
+			p.linked.Throttle(heat)
 		}
+		want, _ := p.tone.Load().(asp.Tone)
+		want = toneFor(want, p.tuning.FlatAlerts(), p.speaking.Load() > 0, ringing, p.clearer.Load())
 		if want != p.applied {
 			for _, chain := range p.chains {
 				chain.SetTone(want)
+			}
+			if p.linked != nil {
+				p.linked.SetTone(want)
 			}
 			p.applied = want
 		}
@@ -1196,19 +1301,22 @@ func (p *Player) fill(buf []byte) {
 		if speaker && stereo && p.swapLR {
 			l, r = r, l
 		}
-		if mono {
+		// Where the vendor mixes after its tuning, the tuned lanes take L and R and mixAfter mixes them.
+		if mono && !(tuned && mixAfter) {
 			l = (l + r) / 2
 			r = l
 		}
 		if tuned {
-			p.lanes[0][j] = float32(clamp(l)) / full * pre
-			if stereo {
-				p.lanes[1][j] = float32(clamp(r)) / full * pre
+			k := ramped(from.pre, pre, j)
+			p.lanes[0][j] = float32(clamp(l)) / full * k
+			if stereo || mixAfter {
+				p.lanes[1][j] = float32(clamp(r)) / full * k
 			}
 			continue
 		}
-		binary.LittleEndian.PutUint16(buf[i*2:], uint16(limit(float32(l)*OutputBoost*gain)))
-		binary.LittleEndian.PutUint16(buf[(i+1)*2:], uint16(limit(float32(r)*OutputBoost*gain)))
+		k := ramped(from.gain, gain, j)
+		binary.LittleEndian.PutUint16(buf[i*2:], uint16(limit(float32(l)*OutputBoost*k)))
+		binary.LittleEndian.PutUint16(buf[(i+1)*2:], uint16(limit(float32(r)*OutputBoost*k)))
 	}
 	if !tuned {
 		return
@@ -1221,12 +1329,24 @@ func (p *Player) fill(buf []byte) {
 	// Without a curve of its own, the volume attenuates what the tuning produced: the compressor
 	// then works on full-scale music at every volume. Each driver has independent limiter state;
 	// in mono the second chain, where there is one, waits, and is reset when stereo comes back.
-	for i, chain := range p.chains {
+	if mixAfter {
 		if stale {
-			chain.Reset()
+			p.linked.Reset()
 		}
-		if i == 0 || stereo {
-			chain.Process(p.lanes[i])
+		p.linked.Process(p.lanes[:Channels])
+		// The vendor's ChannelMapper for one driver: half of each.
+		l, r := p.lanes[0][:period], p.lanes[1][:period]
+		for j := range l {
+			l[j] = float32(0.5*l[j]) + float32(0.5*r[j])
+		}
+	} else {
+		for i, chain := range p.chains {
+			if stale {
+				chain.Reset()
+			}
+			if i == 0 || stereo {
+				chain.Process(p.lanes[i])
+			}
 		}
 	}
 	right := p.lanes[0]
@@ -1234,9 +1354,38 @@ func (p *Player) fill(buf []byte) {
 		right = p.lanes[1]
 	}
 	for i, j := 0, 0; i < period*Channels; i, j = i+Channels, j+1 {
-		binary.LittleEndian.PutUint16(buf[i*2:], uint16(clamp16(p.lanes[0][j]*full*post)))
-		binary.LittleEndian.PutUint16(buf[(i+1)*2:], uint16(clamp16(right[j]*full*post)))
+		k := ramped(from.post, post, j)
+		binary.LittleEndian.PutUint16(buf[i*2:], uint16(clamp16(p.lanes[0][j]*full*k)))
+		binary.LittleEndian.PutUint16(buf[(i+1)*2:], uint16(clamp16(right[j]*full*k)))
 	}
+}
+
+// rampLevels are the gains a period went out at (fill).
+type rampLevels struct {
+	set, tuned      bool
+	pre, post, gain float32
+	lanes           [nLanes]float32
+}
+
+// ramped is the gain at sample j of a period that goes from a to b: b at its last sample, and b all
+// along where they are the same.
+func ramped(a, b float32, j int) float32 {
+	if a == b {
+		return b
+	}
+	return a + (b-a)*float32(j+1)/period
+}
+
+// toneFor is the tone the tuning plays: the listener's, flat while words or a ring play where the
+// tuning has it so (asp.Tuning.FlatAlerts), with Clearer speech's cut under words.
+func toneFor(t asp.Tone, flatAlerts, words, ringing, clearer bool) asp.Tone {
+	if flatAlerts && (words || ringing) {
+		t.Bass, t.Treble = 0, 0
+	}
+	if clearer && words {
+		t.Speech = asp.SpeechCut
+	}
+	return t
 }
 
 // render asks the Source for this period. Called only from the write loop, so the buffer is reused.
@@ -1313,6 +1462,41 @@ func (p *Player) PlayVoice(mono []int16) {
 	p.Play(out)
 }
 
+// PlayVoiceAt queues mono speech at rate. Speech at VoiceRate goes through the voice resampler as
+// PlayVoice does. Speech at Rate, the rate everything up to the card is mixed at on every board, is
+// only spread across both channels: a reply Home Assistant made at the card's rate keeps the whole band
+// its engine made, where bringing it to VoiceRate first cut everything above 8 kHz (#858). It is scaled
+// by the same headroom the voice filter carries (voiceHeadroom), so a reply is as loud at one rate as at
+// the other and the lanes stay balanced. Any other rate is brought to Rate first, with no history kept
+// between calls: what Home Assistant converts arrives at one of the two.
+func (p *Player) PlayVoiceAt(mono []int16, rate int) {
+	switch rate {
+	case VoiceRate:
+		p.PlayVoice(mono)
+		return
+	case Rate:
+	default:
+		c := audio.NewConverter(rate, Rate, 1)
+		if c == nil {
+			slog.Warn("speech dropped, no way to its rate", "rate", rate)
+			return
+		}
+		// In int64: len*Rate passes a 32-bit int after about a second of speech on the 32-bit boards.
+		mono = c.Run(mono, make([]int16, 0, int(int64(len(mono))*Rate/int64(max(rate, 1)))+1))
+	}
+	p.Play(FullRateVoice(mono, make([]int16, 0, len(mono)*Channels)))
+}
+
+// FullRateVoice appends mono speech at Rate to out as the interleaved stereo the mix takes, with the
+// voice filter's headroom so it plays at the level the same speech at VoiceRate would.
+func FullRateVoice(mono, out []int16) []int16 {
+	for _, s := range mono {
+		v := int16(float32(s) * voiceHeadroom)
+		out = append(out, v, v)
+	}
+	return out
+}
+
 // Drain discards anything queued but not yet played, for a barge-in. The resampler's history goes
 // with it: whatever comes next is a different utterance.
 func (p *Player) Drain() {
@@ -1350,10 +1534,13 @@ func (p *Player) SetStereo(on bool) bool {
 	return on
 }
 
+// hasTuning is whether the tuning loaded: per lane, or linked over both.
+func (p *Player) hasTuning() bool { return len(p.chains) > 0 || p.linked != nil }
+
 // SetASP turns the driver tuning on or off and reports what it settled on, which is off on a device
 // whose tuning never loaded.
 func (p *Player) SetASP(on bool) bool {
-	on = on && len(p.chains) > 0
+	on = on && p.hasTuning()
 	if on && !p.on.Load() {
 		p.stale.Store(true)
 	}
@@ -1706,6 +1893,15 @@ func (p *Player) Bell(step int, level float64, notes ...Note) {
 	p.bellStep.Store(int32(max(0, min(step, VolumeSteps))))
 	p.mu.Lock()
 	p.bell = mix(p.bell, out)
+	p.mu.Unlock()
+}
+
+// DropBell drops the chime still queued without ending the ring: a hush (feature/ring) wants its gap
+// now, where skipping the next round alone left the round playing sound on, three seconds of it for a
+// recorded timer sound, over the word said into it (#852).
+func (p *Player) DropBell() {
+	p.mu.Lock()
+	p.bell = nil
 	p.mu.Unlock()
 }
 

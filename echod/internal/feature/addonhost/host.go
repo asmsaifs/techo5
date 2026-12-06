@@ -3,7 +3,8 @@
 // add-on from Home Assistant (the addon_command action and a button per command); its words are said
 // by Home Assistant's announce on this device, as a reminder's are; its timers are the device's own;
 // its keep-awake holds keep the screen in use; its settings are drawn on its card on the setup page;
-// its entities are made in Home Assistant under its id; and it can play a video or audio here.
+// its entities are made in Home Assistant under its id; it can play a video or audio here; and it can
+// be told when somebody talks to the device (and, granted transcripts, what was said).
 //
 // Nothing here is a device setting. What an add-on adds comes with it and goes with it.
 package addonhost
@@ -19,7 +20,11 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addons"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/hastate"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/libraries"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/buttons"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi/serve"
 )
@@ -39,6 +44,7 @@ type Host struct {
 	srv      *serve.Server
 	settings *settingsStore
 	dev      *device
+	ha       *haLink
 
 	// grants is the installed add-ons that speak the API (addons.Manager.APIGrants), names their
 	// names, for the entities, and icons the icons their catalog entries give them, for the screen
@@ -46,9 +52,17 @@ type Host struct {
 	grants func() []addons.APIGrant
 	names  func() map[string]string
 	icons  func() map[string]string
+	// noDrawer is the add-ons whose addon.json leaves their tile out of the drawer ("drawer": false).
+	noDrawer func() map[string]bool
 
-	mu       sync.Mutex
-	entities map[string]*addonEntities // by add-on id
+	mu            sync.Mutex
+	entities      map[string]*addonEntities // by add-on id
+	releasedCombo time.Time                 // when the last volume-combo press ended a screen hold
+
+	turnMu     sync.Mutex
+	turnScreen TurnSink // the display's side of add-on looks, where there is a screen (SetTurn)
+
+	watch deviceWatch // stage 4's looks at the device (device1.go)
 }
 
 var (
@@ -78,7 +92,37 @@ func Get() *Host {
 			}
 			return out
 		}
+		shared.noDrawer = func() map[string]bool {
+			out := map[string]bool{}
+			for _, s := range f.Installed() {
+				if s.NoDrawer {
+					out[s.ID] = true
+				}
+			}
+			return out
+		}
 		f.SetAPI(shared)
+		// Add-ons' looks: the ring's side here, the screen's given by the display (SetTurn).
+		shared.startTurn()
+		// Libraries (library1), on the Shows and the Spot: the owner's folders, by add-on and use.
+		if hasScreen() {
+			lib := libraries.Get()
+			// Kept files get a read-only view only the add-on's own group (gid = its uid) can open.
+			lib.SetGIDOf(func(id string) (uint32, bool) {
+				g, ok := f.APIGrantOf(id)
+				return g.UID, ok && g.UID != 0
+			})
+			shared.srv.SetLibrary(lib)
+			lib.SetOnStateChange(func(id string, _ addonapi.LibraryStatus) { shared.srv.LibraryChanged(id) })
+		}
+		// The device's voice, for the add-ons granted voice.events: once, for the one host that serves.
+		voice.Changed.Listen(shared.voiceChanged)
+		// Both volume buttons held together end an add-on's hold on the screen, and a short tap on
+		// Action sends Back to an add-on that owns the panel.
+		buttons.Claim(shared.actionClaimed)
+		buttons.Get().Events.Listen(shared.buttonEvent)
+		// Stage 4: turns, near misses, buttons, the device's state, its alarms, its locale, reboots.
+		shared.startDevice()
 	})
 	return shared
 }
@@ -86,11 +130,15 @@ func Get() *Host {
 func newHost(dir string, root func() string, allowed func(uint32) bool, d *device) *Host {
 	h := &Host{settings: &settingsStore{root: root}, dev: d, entities: map[string]*addonEntities{},
 		grants: func() []addons.APIGrant { return nil }, names: func() map[string]string { return nil },
-		icons: func() map[string]string { return nil }}
+		icons: func() map[string]string { return nil }, noDrawer: func() map[string]bool { return nil }}
 	d.host = h
 	h.srv = serve.New(dir, d, allowed)
 	h.srv.FetchImage = fetchImage
+	h.ha = newHALink()
+	h.srv.HA = h.ha
 	timer.Get().Owned.Listen(h.timerEvent)
+	hastate.Get().Changed.Listen(func(u hastate.Update) { h.srv.HAChanged(u.Entity, u.Attribute, u.Value) })
+	component.Subscribed.Listen(func(struct{}) { h.ha.subscribed() })
 	return h
 }
 
@@ -98,10 +146,18 @@ func (h *Host) Name() string { return "add-on API" }
 
 // The supervisor's half (addons.API).
 
-// Open makes an add-on's socket, granting it what its manifest uses and the owner agreed to.
+// Open makes an add-on's socket, granting it what its manifest uses and the owner agreed to, and
+// prepares its entities first so an entity.set sent right after hello lands on them before Home
+// Assistant reconnects to list them.
 func (h *Host) Open(g addons.APIGrant) (string, error) {
-	return h.srv.Open(serve.Grant{ID: g.ID, UID: g.UID, Caps: g.Capabilities(), Commands: g.Man.Commands,
-		Entities: g.Man.Entities, Settings: g.Man.Settings, Files: g.Man.Files, BinDir: g.BinDir})
+	h.ensureEntities(g)
+	path, err := h.srv.Open(serve.Grant{ID: g.ID, UID: g.UID, Caps: screenCaps(g.Capabilities()), Commands: g.Man.Commands,
+		Entities: g.Man.Entities, Settings: g.Man.Settings, Files: g.Man.Files, BinDir: g.BinDir,
+		HARead: haReads(g), HACall: haCalls(g), Libraries: g.Man.Libraries, Levels: g.Requires})
+	if err == nil && has(g.Capabilities(), addonapi.CapTurnStyle) {
+		h.notifyTurnStyles()
+	}
+	return path, err
 }
 
 // Close takes an add-on's socket away as it stops: its connections and keep-awake holds go with it.
@@ -119,6 +175,13 @@ func (h *Host) Removed(id string) {
 	h.mu.Lock()
 	delete(h.entities, id)
 	h.mu.Unlock()
+	if hasScreen() {
+		// Its folders are the owner's choice for it alone: a later install starts without them.
+		if err := libraries.Get().UnassignAddon(id); err != nil {
+			slog.Warn("addonhost: a removed add-on's library folders could not be let go", "addon", id, "err", err)
+		}
+	}
+	h.notifyTurnStyles()
 }
 
 // timerEvent tells an add-on what became of its timer.

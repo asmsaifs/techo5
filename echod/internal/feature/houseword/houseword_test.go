@@ -3,6 +3,7 @@ package houseword
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,7 +78,8 @@ func (nw *network) device(name, word string) (*Side, *string) {
 	}
 	nw.mu.Lock()
 	nw.at[addr] = s
-	nw.peers = append(nw.peers, announce.Peer{Name: name, Address: strings.ToLower(name), Port: 8181, NoWord: word == ""})
+	nw.peers = append(nw.peers, announce.Peer{Name: name, Address: strings.ToLower(name), Port: 8181, NoWord: word == "",
+		Addresses: []string{strings.ToLower(name)}, Seen: nw.clock})
 	nw.mu.Unlock()
 	if word == "" {
 		s.OpenJoin() // opened at the device; the tests of the window close it again
@@ -131,13 +134,13 @@ func TestHandover(t *testing.T) {
 	var joined []string
 	house.joined = func(n string) { joined = append(joined, n) }
 
-	if got := house.Nearby(); len(got) != 1 || got[0] != "Den" {
+	if got := house.Nearby(); len(got) != 1 || got[0].Name != "Den" || got[0].Address != "den" {
 		t.Fatalf("nearby %q, want Den", got)
 	}
 	if got := den.Nearby(); got != nil {
 		t.Fatalf("a device with no word offers to add %q", got)
 	}
-	code, err := house.Add(context.Background(), "den")
+	code, err := house.Add(context.Background(), "den", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +154,8 @@ func TestHandover(t *testing.T) {
 	if !den.TookPress() {
 		t.Error("a press while asking is not the handover's")
 	}
-	if !den.Press() {
+	nw.wait(pressSettle)
+	if !den.Press() || !den.Offer().Allowed {
 		t.Fatal("the press did not allow it")
 	}
 	if den.Asking().Up() || !den.Offer().Allowed {
@@ -180,7 +184,7 @@ func TestNothingSentBeforeAllow(t *testing.T) {
 	nw := newNetwork()
 	house, _ := nw.device("Kitchen", word)
 	den, denWord := nw.device("Den", "")
-	if _, err := house.Add(context.Background(), "Den"); err != nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := house.Send(context.Background()); !errors.Is(err, ErrNotAllowed) {
@@ -203,7 +207,7 @@ func TestDeclinedSendsNothing(t *testing.T) {
 	nw := newNetwork()
 	house, _ := nw.device("Kitchen", word)
 	den, denWord := nw.device("Den", "")
-	if _, err := house.Add(context.Background(), "Den"); err != nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 		t.Fatal(err)
 	}
 	if den.Allow("not-the-id") {
@@ -225,7 +229,7 @@ func TestCancelOnTheHouseSide(t *testing.T) {
 	nw := newNetwork()
 	house, _ := nw.device("Kitchen", word)
 	den, _ := nw.device("Den", "")
-	if _, err := house.Add(context.Background(), "Den"); err != nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 		t.Fatal(err)
 	}
 	house.CancelAdd(context.Background())
@@ -240,7 +244,7 @@ func TestADeviceWithAWordTakesNone(t *testing.T) {
 	nw := newNetwork()
 	house, _ := nw.device("Kitchen", word)
 	_, attic := nw.device("Attic", "our own word")
-	if _, err := house.Add(context.Background(), "Attic"); err == nil {
+	if _, err := house.Add(context.Background(), "Attic", ""); err == nil {
 		t.Fatal("offered to a device that has a word")
 	}
 	// Its record said it had none (an old record, or a lie): it still refuses.
@@ -249,7 +253,7 @@ func TestADeviceWithAWordTakesNone(t *testing.T) {
 		nw.peers[i].NoWord = true
 	}
 	nw.mu.Unlock()
-	if _, err := house.Add(context.Background(), "Attic"); err == nil {
+	if _, err := house.Add(context.Background(), "Attic", ""); err == nil {
 		t.Fatal("a device with a word took the offer")
 	}
 	if *attic != "our own word" {
@@ -257,7 +261,7 @@ func TestADeviceWithAWordTakesNone(t *testing.T) {
 	}
 
 	den, denWord := nw.device("Den", "")
-	if _, err := house.Add(context.Background(), "Den"); err != nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 		t.Fatal(err)
 	}
 	den.Allow(den.Asking().ID)
@@ -275,7 +279,7 @@ func TestAnOfferRunsOut(t *testing.T) {
 	nw := newNetwork()
 	house, _ := nw.device("Kitchen", word)
 	den, denWord := nw.device("Den", "")
-	if _, err := house.Add(context.Background(), "Den"); err != nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 		t.Fatal(err)
 	}
 	den.Allow(den.Asking().ID)
@@ -299,7 +303,7 @@ func TestReplayRefused(t *testing.T) {
 	nw := newNetwork()
 	house, _ := nw.device("Kitchen", word)
 	den, denWord := nw.device("Den", "")
-	if _, err := house.Add(context.Background(), "Den"); err != nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 		t.Fatal(err)
 	}
 	// The reveal again, on an offer that has had it.
@@ -341,7 +345,7 @@ func TestTamperedWordRefused(t *testing.T) {
 	// ciphertext and one in the tag.
 	for _, at := range []int{0, 14, -1} {
 		den.OpenJoin()
-		if _, err := house.Add(context.Background(), "Den"); err != nil {
+		if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 			t.Fatal(err)
 		}
 		den.Allow(den.Asking().ID)
@@ -412,14 +416,14 @@ func TestMiddleGetsTwoCodes(t *testing.T) {
 		nw.mu.Unlock()
 
 		// Kitchen's offer reaches the middle, which makes its own to Den at once.
-		houseCode, err := house.Add(context.Background(), "Den")
+		houseCode, err := house.Add(context.Background(), "Den", "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		nw.mu.Lock()
 		nw.peers = []announce.Peer{{Name: "Den", Address: "den", Port: 8181, NoWord: true}}
 		nw.mu.Unlock()
-		denCode, err := toDen.Add(context.Background(), "Den")
+		denCode, err := toDen.Add(context.Background(), "Den", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -456,7 +460,7 @@ func TestUnsignedYesSendsNothing(t *testing.T) {
 	nw := newNetwork()
 	house, _ := nw.device("Kitchen", word)
 	den, _ := nw.device("Den", "")
-	if _, err := house.Add(context.Background(), "Den"); err != nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 		t.Fatal(err)
 	}
 	den.Allow(den.Asking().ID)
@@ -484,13 +488,13 @@ func TestTwoSendersEndBoth(t *testing.T) {
 	house, _ := nw.device("Kitchen", word)
 	den, denWord := nw.device("Den", "")
 	other, _ := nw.device("Hall", word)
-	if _, err := house.Add(context.Background(), "Den"); err != nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := house.Add(context.Background(), "Den"); err != nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 		t.Fatalf("the same sender offering again: %v", err)
 	}
-	if _, err := other.Add(context.Background(), "Den"); err == nil {
+	if _, err := other.Add(context.Background(), "Den", ""); err == nil {
 		t.Fatal("a second sender's offer was taken")
 	}
 	if den.Offer().Up() || den.Joining() || !den.Collided() {
@@ -507,7 +511,7 @@ func TestTwoSendersEndBoth(t *testing.T) {
 	if den.Collided() {
 		t.Fatal("still said after opening again")
 	}
-	if _, err := house.Add(context.Background(), "Den"); err != nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 		t.Fatal(err)
 	}
 	den.Allow(den.Asking().ID)
@@ -536,8 +540,8 @@ func TestSourcesBySlash64(t *testing.T) {
 	}
 }
 
-// Offers are limited by where they come from, so one sender flooding the device does not stop a real Add;
-// and the house's side limits its own Adds.
+// Offers are limited by where they come from, so one sender flooding the device before the real Add
+// does not stop it; and the house's side limits its own Adds.
 func TestRealAddWhileFlooded(t *testing.T) {
 	nw := newNetwork()
 	house, _ := nw.device("Kitchen", word)
@@ -556,22 +560,21 @@ func TestRealAddWhileFlooded(t *testing.T) {
 	if codes[fromOneAtMost-1] != http.StatusOK || codes[fromOneAtMost] != http.StatusTooManyRequests {
 		t.Fatalf("a flood from one place was answered %v", codes)
 	}
-	if _, err := house.Add(context.Background(), "Den"); err != nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 		t.Fatalf("the real Add during a flood: %v", err)
-	}
-	// The flood goes on: refused, and the real offer stands.
-	if code := flood(); code != http.StatusTooManyRequests {
-		t.Fatalf("the flood went on: %d", code)
 	}
 	den.Allow(den.Asking().ID)
 	if err := house.Send(context.Background()); err != nil || *denWord != word {
 		t.Fatalf("after the flood: %v, %q", err, *denWord)
 	}
+	// The flood going on while an offer stands ends it, refused for the limits or not: any second
+	// offer is a collision (TestACollisionBeforeTheLimits). That is a join kept from finishing, which
+	// anything on the network can do; typing the word is the way round it.
 	// Adds on the house's side stop at addsAtMost.
 	nw.device("Attic", "")
 	var err error
 	for range addsAtMost {
-		_, err = house.Add(context.Background(), "Attic")
+		_, err = house.Add(context.Background(), "Attic", "")
 	}
 	if err == nil {
 		t.Fatal("no limit on Adds")
@@ -583,7 +586,7 @@ func TestCancelFromElsewhereRefused(t *testing.T) {
 	nw := newNetwork()
 	house, _ := nw.device("Kitchen", word)
 	den, _ := nw.device("Den", "")
-	if _, err := house.Add(context.Background(), "Den"); err != nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := json.Marshal(idMsg{ID: den.Asking().ID})
@@ -607,7 +610,7 @@ func TestOffersOnlyWhileOpenToJoin(t *testing.T) {
 	if den.Joining() || den.serving() {
 		t.Fatal("still open after it was stopped")
 	}
-	if _, err := house.Add(context.Background(), "Den"); err == nil || den.Offer().Up() {
+	if _, err := house.Add(context.Background(), "Den", ""); err == nil || den.Offer().Up() {
 		t.Fatalf("an offer was taken with the device closed: %v", err)
 	}
 	den.OpenJoin()
@@ -618,7 +621,7 @@ func TestOffersOnlyWhileOpenToJoin(t *testing.T) {
 	if den.Joining() {
 		t.Fatal("still open after three minutes")
 	}
-	if _, err := house.Add(context.Background(), "Den"); err == nil {
+	if _, err := house.Add(context.Background(), "Den", ""); err == nil {
 		t.Fatal("an offer was taken after the window ran out")
 	}
 	if *denWord != "" {
@@ -700,5 +703,416 @@ func TestSecretsAreBoundToTheTranscript(t *testing.T) {
 func TestPretty(t *testing.T) {
 	if got := pretty("012345"); got != "012 345" {
 		t.Fatal(got)
+	}
+}
+
+// offerFrom makes an offer to den from that place on the network, as the named device, and shows its
+// key when reveal is set: the codes are up from then.
+func offerFrom(t *testing.T, nw *network, from, as string, reveal bool) (int, offerReply) {
+	t.Helper()
+	key, nonce, _ := newKey()
+	pub := key.PublicKey().Bytes()
+	b, _ := json.Marshal(offerMsg{From: as, To: "Den", Commit: commitment(pub, nonce)})
+	code, body, _ := nw.postFrom(from, "den:8181", path+"offer", b)
+	var r offerReply
+	_ = json.Unmarshal(body, &r)
+	if code != http.StatusOK || !reveal {
+		return code, r
+	}
+	b, _ = json.Marshal(revealMsg{ID: r.ID, Pub: pub, Nonce: nonce})
+	if code, _, _ := nw.postFrom(from, "den:8181", path+"reveal", b); code != http.StatusNoContent {
+		t.Fatalf("reveal: %d", code)
+	}
+	return http.StatusOK, r
+}
+
+// Send is offered only once the new device has said, signed, that it was allowed there: the house's
+// page asks (Check) until it has.
+func TestSendHeldUntilAllowed(t *testing.T) {
+	nw := newNetwork()
+	house, _ := nw.device("Kitchen", word)
+	den, _ := nw.device("Den", "")
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
+		t.Fatal(err)
+	}
+	house.Check(context.Background())
+	if g := house.Giving(); !g.Up() || g.Allowed || g.Address != "den" {
+		t.Fatalf("before allow: %+v", g)
+	}
+	den.Allow(den.Asking().ID)
+	house.Check(context.Background())
+	if !house.Giving().Allowed {
+		t.Fatal("not allowed after the device allowed it")
+	}
+	// Declined there, the page stops showing the handover at the next look.
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
+		t.Fatal(err)
+	}
+	den.Decline(den.Asking().ID)
+	house.Check(context.Background())
+	if house.Giving().Up() {
+		t.Fatal("still adding a device that declined")
+	}
+}
+
+// A yes not signed with the exchange's key does not make Send come up.
+func TestCheckWantsASignedYes(t *testing.T) {
+	nw := newNetwork()
+	house, _ := nw.device("Kitchen", word)
+	nw.device("Den", "")
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
+		t.Fatal(err)
+	}
+	inner := house.post
+	house.post = func(ctx context.Context, addr, p string, body []byte) (int, []byte, error) {
+		if p == path+"ready" {
+			b, _ := json.Marshal(macReply{MAC: make([]byte, 32)})
+			return http.StatusOK, b, nil
+		}
+		return inner(ctx, addr, p, body)
+	}
+	house.Check(context.Background())
+	if house.Giving().Allowed {
+		t.Fatal("an unsigned yes counted")
+	}
+}
+
+// The page lists each device nearby with its address and what the network says that is not right about
+// it; one not heard saying it is open for longer than a window lasts is not listed; and asking has the
+// network looked at.
+func TestNearbySaysWhereAndWarns(t *testing.T) {
+	nw := newNetwork()
+	house, _ := nw.device("Kitchen", word)
+	nw.device("Den", "")
+	looks := 0
+	house.look = func() { looks++ }
+	nw.mu.Lock()
+	nw.peers[1].Others, nw.peers[1].Was = []string{"mallory"}, "old"
+	nw.peers = append(nw.peers, announce.Peer{Name: "Attic", Address: "attic", NoWord: true, Seen: nw.clock.Add(-joinFor)})
+	nw.mu.Unlock()
+	got := house.Nearby()
+	if len(got) != 1 || got[0].Name != "Den" || got[0].Address != "den" || len(got[0].Others) != 1 || got[0].Was != "old" {
+		t.Fatalf("nearby %+v", got)
+	}
+	if looks != 1 {
+		t.Fatalf("%d looks", looks)
+	}
+	if _, err := house.Add(context.Background(), "Den", "den"); err != nil {
+		t.Fatal(err)
+	}
+	if g := house.Giving(); len(g.Others) != 1 || g.Was != "old" {
+		t.Fatalf("giving %+v", g)
+	}
+	// The name answering somewhere else than where the offer went is said too.
+	nw.mu.Lock()
+	nw.peers[1].Others, nw.peers[1].Was, nw.peers[1].Address = nil, "", "elsewhere"
+	nw.mu.Unlock()
+	if g := house.Giving(); len(g.Others) != 1 || g.Others[0] != "elsewhere" {
+		t.Fatalf("giving after the name moved %+v", g)
+	}
+}
+
+// Add goes only to the address the page showed: the name somewhere else now is not offered the word.
+func TestAddHeldToTheAddressShown(t *testing.T) {
+	nw := newNetwork()
+	house, _ := nw.device("Kitchen", word)
+	nw.device("Den", "")
+	if _, err := house.Add(context.Background(), "Den", "mallory"); err == nil {
+		t.Fatal("added a device at another address than shown")
+	}
+	if nw.sentTo("den:8181", "offer") != 0 {
+		t.Fatal("an offer went out")
+	}
+}
+
+// A device whose window has shut turns the offer away, and is not listed again until it says it is open.
+func TestAShutWindowIsNotListed(t *testing.T) {
+	nw := newNetwork()
+	house, _ := nw.device("Kitchen", word)
+	den, _ := nw.device("Den", "")
+	den.CloseJoin()
+	var gone []string
+	house.gone = func(name string) { gone = append(gone, name) }
+	if _, err := house.Add(context.Background(), "Den", ""); err == nil {
+		t.Fatal("added a device not open to join")
+	}
+	if len(gone) != 1 || gone[0] != "Den" {
+		t.Fatalf("gone %q", gone)
+	}
+}
+
+// Once an offer has shown its code, any second offer ends both and shuts the window, even from the same
+// address: a press may have been meant for either. Before it has, its own sender may make it again.
+func TestASecondOfferAfterTheCodeEndsBoth(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		nw := newNetwork()
+		den, _ := nw.device("Den", "")
+		offerFrom(t, nw, "kitchen", "Kitchen", true)
+		if allow {
+			den.Allow(den.Asking().ID)
+		}
+		if code, _ := offerFrom(t, nw, "kitchen", "Kitchen", false); code != http.StatusConflict {
+			t.Fatalf("allowed %v: a second offer from the same address: %d", allow, code)
+		}
+		if den.Offer().Up() || den.Joining() || !den.Collided() {
+			t.Fatalf("allowed %v: the first still stands, or the window is open", allow)
+		}
+	}
+	nw := newNetwork()
+	den, _ := nw.device("Den", "")
+	offerFrom(t, nw, "kitchen", "Kitchen", false)
+	if code, _ := offerFrom(t, nw, "kitchen", "Kitchen", true); code != http.StatusOK || !den.Asking().Up() || den.Collided() {
+		t.Fatalf("made again before its code: %d", code)
+	}
+}
+
+// An offer is held to the exact address it came from: another in the same /64 counts with it against
+// the limits, but cannot show its key or cancel it.
+func TestAnOfferIsHeldToItsAddress(t *testing.T) {
+	nw := newNetwork()
+	den, _ := nw.device("Den", "")
+	key, nonce, _ := newKey()
+	pub := key.PublicKey().Bytes()
+	b, _ := json.Marshal(offerMsg{From: "Kitchen", To: "Den", Commit: commitment(pub, nonce)})
+	code, body, _ := nw.postFrom("[fd00:1:2:3::1]", "den:8181", path+"offer", b)
+	var r offerReply
+	_ = json.Unmarshal(body, &r)
+	if code != http.StatusOK {
+		t.Fatal(code)
+	}
+	b, _ = json.Marshal(revealMsg{ID: r.ID, Pub: pub, Nonce: nonce})
+	if code, _, _ := nw.postFrom("[fd00:1:2:3::2]", "den:8181", path+"reveal", b); code != http.StatusGone {
+		t.Fatalf("a reveal from a neighbor in the /64: %d", code)
+	}
+	if code, _, _ := nw.postFrom("[fd00:1:2:3::1]", "den:8181", path+"reveal", b); code != http.StatusNoContent {
+		t.Fatalf("the reveal from the sender: %d", code)
+	}
+	if a := den.Asking(); a.Address != "fd00:1:2:3::1" {
+		t.Fatalf("shown from %q", a.Address)
+	}
+}
+
+// A press of the button as an offer has only just come is taken, and allows nothing; once it has been up
+// pressSettle, a press allows it. The ring pulses from then (Pressable).
+func TestAPressWaitsForTheOfferToSettle(t *testing.T) {
+	nw := newNetwork()
+	house, _ := nw.device("Kitchen", word)
+	den, _ := nw.device("Den", "")
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
+		t.Fatal(err)
+	}
+	if den.Pressable() {
+		t.Fatal("pressable at once")
+	}
+	if !den.Press() || den.Offer().Allowed {
+		t.Fatal("a press at once was not taken, or allowed it")
+	}
+	nw.wait(pressSettle - time.Millisecond)
+	if den.Pressable() || (den.Press() && den.Offer().Allowed) {
+		t.Fatal("allowed before it settled")
+	}
+	nw.wait(time.Millisecond)
+	if !den.Pressable() || !den.Press() || !den.Offer().Allowed {
+		t.Fatal("a press once settled did not allow it")
+	}
+	if den.Pressable() {
+		t.Fatal("still pressable once allowed")
+	}
+}
+
+// The moments an offer changes at with nobody doing anything are armed when its code is shown: settled,
+// and its end, which tells the ring and the screen it has gone. They are stopped as it ends otherwise.
+func TestAnOfferArmsItsEnd(t *testing.T) {
+	nw := newNetwork()
+	house, _ := nw.device("Kitchen", word)
+	den, _ := nw.device("Den", "")
+	var armed []time.Duration
+	var fire []func()
+	stopped := 0
+	den.after = func(d time.Duration, f func()) func() bool {
+		armed, fire = append(armed, d), append(fire, f)
+		return func() bool { stopped++; return true }
+	}
+	// Counted as listeners run: some are run from goroutines of their own.
+	var changed atomic.Int32
+	den.Changed.Listen(func(struct{}) { changed.Add(1) })
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(armed) != 3 || armed[0] != pressSettle || armed[1] != offerFor || armed[2] != lookHeard {
+		t.Fatalf("armed %v", armed)
+	}
+	nw.wait(offerFor)
+	changed.Store(0)
+	fire[1]()
+	if den.Offer().Up() || changed.Load() == 0 {
+		t.Fatalf("at its end: up %v, changed %d", den.Offer().Up(), changed.Load())
+	}
+	if stopped != 3 {
+		t.Fatalf("%d stopped as it ran out", stopped)
+	}
+	// Declined, what was armed for it is stopped.
+	nw2 := newNetwork()
+	house, _ = nw2.device("Kitchen", word)
+	den, _ = nw2.device("Den", "")
+	stopped = 0
+	den.after = func(d time.Duration, f func()) func() bool { return func() bool { stopped++; return true } }
+	if _, err := house.Add(context.Background(), "Den", ""); err != nil {
+		t.Fatal(err)
+	}
+	den.Decline(den.Asking().ID)
+	if stopped != 3 {
+		t.Fatalf("%d stopped on decline", stopped)
+	}
+}
+
+// The offer says the address it came from, and whether that is where the device of the name it gives is:
+// a name given from elsewhere, or one two devices answer to, is flagged.
+func TestAnOfferFromElsewhereIsFlagged(t *testing.T) {
+	nw := newNetwork()
+	nw.device("Kitchen", word)
+	den, _ := nw.device("Den", "")
+	offerFrom(t, nw, "stranger", "Kitchen", true)
+	if a := den.Asking(); a.Address != "stranger" || !a.Elsewhere {
+		t.Fatalf("from elsewhere: %+v", a)
+	}
+	den.Decline(den.Asking().ID)
+	offerFrom(t, nw, "kitchen", "Kitchen", true)
+	if a := den.Asking(); a.Address != "kitchen" || a.Elsewhere {
+		t.Fatalf("from where it is: %+v", a)
+	}
+	nw.mu.Lock()
+	nw.peers[0].Others = []string{"stranger"}
+	nw.mu.Unlock()
+	if a := den.Asking(); !a.Elsewhere || !a.Doubled {
+		t.Fatal("a name two devices answer to was not flagged as that")
+	}
+}
+
+// An offer turned away makes no key: not one outside the window, and not one over the limits.
+func TestNoKeyForAnOfferTurnedAway(t *testing.T) {
+	made := 0
+	offerKey = func() (*ecdh.PrivateKey, []byte, error) { made++; return newKey() }
+	t.Cleanup(func() { offerKey = newKey })
+	nw := newNetwork()
+	den, _ := nw.device("Den", "")
+	den.CloseJoin()
+	offerFrom(t, nw, "kitchen", "Kitchen", false)
+	den.OpenJoin()
+	for range fromOneAtMost + 2 {
+		offerFrom(t, nw, "kitchen", "Kitchen", false)
+	}
+	if made != fromOneAtMost {
+		t.Fatalf("%d keys made for %d offers taken", made, fromOneAtMost)
+	}
+}
+
+// The house's side follows no redirect: a message goes to the device it was sent to, or nowhere.
+func TestNoRedirectFollowed(t *testing.T) {
+	hit := false
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit = true }))
+	defer elsewhere.Close()
+	there := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer there.Close()
+	code, _, err := postHTTP(context.Background(), strings.TrimPrefix(there.URL, "http://"), path+"ready", []byte("{}"))
+	if err != nil || code != http.StatusTemporaryRedirect || hit {
+		t.Fatalf("answered %d, %v; followed %v", code, err, hit)
+	}
+}
+
+// With the limits used up, an offer standing is still ended by the next one, which is refused: the real
+// Add coming late is not turned away for the limits while something else's offer stands.
+func TestACollisionBeforeTheLimits(t *testing.T) {
+	nw := newNetwork()
+	house, _ := nw.device("Kitchen", word)
+	den, _ := nw.device("Den", "")
+	for i := range offersAtMost - 1 {
+		offerFrom(t, nw, fmt.Sprintf("spent%d", i), "Kitchen", false)
+		nw.wait(revealWithin)
+	}
+	if code, _ := offerFrom(t, nw, "rogue", "Kitchen", true); code != http.StatusOK || !den.Asking().Up() {
+		t.Fatalf("the last offer the limits allow: %d", code)
+	}
+	if _, err := house.Add(context.Background(), "Den", ""); err == nil {
+		t.Fatal("taken")
+	}
+	if den.Asking().Up() || !den.Collided() || den.Joining() {
+		t.Fatal("the standing offer outlived the real Add")
+	}
+}
+
+// Once the look an offer asked for is heard, the screen is told if it now reads otherwise, and only
+// then.
+func TestRelookTellsTheScreen(t *testing.T) {
+	nw := newNetwork()
+	nw.device("Kitchen", word)
+	den, _ := nw.device("Den", "")
+	var relook func()
+	den.after = func(d time.Duration, f func()) func() bool {
+		if d == lookHeard {
+			relook = f
+		}
+		return func() bool { return true }
+	}
+	var changed atomic.Int32
+	den.Changed.Listen(func(struct{}) { changed.Add(1) })
+	offerFrom(t, nw, "kitchen", "Kitchen", true)
+	if den.Asking().Elsewhere || relook == nil {
+		t.Fatal("flagged from where it is, or no relook armed")
+	}
+	changed.Store(0)
+	relook()
+	if changed.Load() != 0 {
+		t.Fatal("told with nothing changed")
+	}
+	nw.mu.Lock()
+	nw.peers[0].Others = []string{"stranger"}
+	nw.mu.Unlock()
+	relook()
+	if changed.Load() != 1 {
+		t.Fatalf("told %d times once it read otherwise", changed.Load())
+	}
+	// From elsewhere already, and then two devices on the name: other words, so told again.
+	den.Decline(den.Asking().ID)
+	nw.mu.Lock()
+	nw.peers[0].Others = nil
+	nw.mu.Unlock()
+	offerFrom(t, nw, "stranger", "Kitchen", true)
+	if a := den.Asking(); !a.Elsewhere || a.Doubled {
+		t.Fatalf("from elsewhere: %+v", a)
+	}
+	nw.mu.Lock()
+	nw.peers[0].Others = []string{"stranger"}
+	nw.mu.Unlock()
+	changed.Store(0)
+	relook()
+	if changed.Load() != 1 {
+		t.Fatalf("told %d times once it was two devices on the name", changed.Load())
+	}
+}
+
+// An IPv4 sender is at its name only from the address the record is reached at, not another IPv4 address
+// the record lists beside it; an IPv6 sender may be at any the record gives. A name that moved lately is
+// at none.
+func TestNamedAtByKindOfAddress(t *testing.T) {
+	n := &Side{peers: func() []announce.Peer {
+		return []announce.Peer{{Name: "Kitchen", Address: "192.0.2.6", Addresses: []string{"192.0.2.6", "192.0.2.66", "2001:db8::6", "2001:db8::7"}},
+			{Name: "Den", Address: "192.0.2.5", Addresses: []string{"192.0.2.5"}, Was: "192.0.2.4"}}
+	}}
+	for _, c := range []struct {
+		name, addr string
+		at         bool
+	}{
+		{"Kitchen", "192.0.2.6", true},
+		{"Kitchen", "192.0.2.66", false},
+		{"Kitchen", "2001:db8::7", true},
+		{"Kitchen", "2001:db8::8", false},
+		{"Den", "192.0.2.5", false},
+	} {
+		if at, doubled := n.namedAt(c.name, c.addr); at != c.at || doubled {
+			t.Errorf("%s at %s: %v %v, want %v", c.name, c.addr, at, doubled, c.at)
+		}
 	}
 }

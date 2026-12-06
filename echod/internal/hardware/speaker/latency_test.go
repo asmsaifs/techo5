@@ -81,3 +81,19 @@ func TestDefaultLatencyIsNotTheQuietMargin(t *testing.T) {
 		t.Fatalf("default latency %v is not below the quiet margin %v", DefaultLatency, HardwareTail)
 	}
 }
+
+// While the tuning plays its delay counts, and the upsampler's where there is one; untuned, only the
+// card's own.
+func TestLatencyCountsTheTuningWhileItPlays(t *testing.T) {
+	p := &Player{}
+	p.ring.Store(&ringReading{frames: 0, at: time.Now()})
+	p.tuneLate.Store(int64(3 * time.Millisecond))
+	p.upLate.Store(int64(500 * time.Microsecond))
+	if got, want := p.Latency(), OutputExtra+3500*time.Microsecond; got != want {
+		t.Fatalf("latency %v, want %v", got, want)
+	}
+	p.ring.Store(nil)
+	if got, want := p.Latency(), DefaultLatency+3500*time.Microsecond; got != want {
+		t.Fatalf("no reading: %v, want %v", got, want)
+	}
+}

@@ -306,3 +306,47 @@ func TestTheLetInNoticeIsInTheScreensLanguage(t *testing.T) {
 		t.Errorf("German, in the device's home: %q", message)
 	}
 }
+
+// Every device exposes Let in from Home Assistant and Setup page asking, even with no Tailscale to
+// offer Remote setup over.
+func TestAllDevicesExposeLetInFromHomeAssistant(t *testing.T) {
+	f, _ := remoteTest(t)
+	var ids []string
+	for _, e := range f.Entities() {
+		ids = append(ids, e.Object())
+	}
+	wantBtn, wantAsking := false, false
+	for _, id := range ids {
+		if id == "setup_let_in" {
+			wantBtn = true
+		}
+		if id == "setup_asking" {
+			wantAsking = true
+		}
+	}
+	if !wantBtn || !wantAsking {
+		t.Fatalf("Entities() = %v, want setup_let_in and setup_asking on every device", ids)
+	}
+	f.Open()
+	c := askFrom(t, f, "192.0.2.20:5000")
+	f.remote.btn.OnPress()
+	if !letIn(f, c) {
+		t.Fatal("setup_let_in button did not let in a browser in the device's home")
+	}
+}
+
+// The notice that Home Assistant let a browser in goes through notify.LetIn so it carries Own +
+// LetInTag and stays over a held add-on page without notify_clear or ordinary notifications wiping it.
+func TestTheLetInNoticeUsesNotifyLetIn(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	wasLetIn := notifyLetIn
+	t.Cleanup(func() { notifyLetIn = wasLetIn })
+	var gotMessage, gotTitle string
+	notifyLetIn = func(message, title string) {
+		gotMessage, gotTitle = message, title
+	}
+	letInNotice("100.64.0.7", true)
+	if gotTitle == "" || !strings.Contains(gotMessage, "100.64.0.7") {
+		t.Fatalf("letInNotice sent title=%q message=%q", gotTitle, gotMessage)
+	}
+}

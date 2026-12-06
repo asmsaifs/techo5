@@ -26,6 +26,8 @@ func (k *sink) note(s string)         { k.mu.Lock(); k.calls = append(k.calls, s
 func (k *sink) PageChanged(id string) { k.note("page " + id) }
 func (k *sink) CardChanged(id string) { k.note("card " + id) }
 func (k *sink) Open(id string)        { k.note("open " + id) }
+func (k *sink) Hold(id string)        { k.note("hold " + id) }
+func (k *sink) Release(id string)     { k.note("release " + id) }
 func (k *sink) Close(id string)       { k.note("close " + id) }
 func (k *sink) Dropped(id string)     { k.note("dropped " + id) }
 
@@ -483,12 +485,13 @@ func TestScenesAreNotWritten(t *testing.T) {
 	}
 	var files []string
 	_ = filepath.WalkDir(r.dir, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && !d.IsDir() {
+		// The sockets are not data: the API's, and the library data socket of an add-on granted it.
+		if err == nil && !d.IsDir() && d.Type()&fs.ModeSocket == 0 {
 			files = append(files, p)
 		}
 		return nil
 	})
-	if len(files) != 1 || files[0] != r.path {
+	if len(files) != 0 {
 		t.Errorf("the server's folder holds %v", files)
 	}
 }
@@ -734,6 +737,59 @@ func TestAStepperChanges(t *testing.T) {
 	}
 }
 
+// A tap on one of page dots reaches the add-on as change, with the dot's number, as a stepper's does:
+// only a dot there is (a whole number from 0, short of the count), only for dots in view, and only off a
+// layout of the block as it is now. The add-on's patch of the dot lit is what a later tap is checked
+// against.
+func TestPageDotsChange(t *testing.T) {
+	r, _, c := screenRig(t)
+	ev := c.WatchScreen()
+	sc := addonapi.Row(addonapi.Button("back", "Back", ""), addonapi.Dots("step", 5, 1), addonapi.Button("next", "Next", ""))
+	if err := c.SetScene(ctx(t), addonapi.OnPage, sc); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := r.s.Scene("meals", addonapi.OnPage)
+	if r.s.Change("meals", addonapi.OnPage, "step", cur.Rev, 3.0) {
+		t.Error("a change on a page out of view")
+	}
+	r.s.Shown("meals", addonapi.OnPage, true)
+	nextScreen(t, ev)
+	if !r.s.Change("meals", addonapi.OnPage, "step", cur.Rev, 3.0) {
+		t.Fatal("a tap on a dot in view")
+	}
+	e := nextScreen(t, ev)
+	if n, ok := e.Change.Number(); e.Event != addonapi.EventChange || !ok || n != 3 || e.Change.ID != "step" || e.Change.On != addonapi.OnPage {
+		t.Errorf("change: %+v", e)
+	}
+	for _, v := range []any{5.0, -1.0, 2.5, true} {
+		if r.s.Change("meals", addonapi.OnPage, "step", cur.Rev, v) {
+			t.Errorf("a tap on dot %v of five was sent", v)
+		}
+	}
+	if touch(r, "meals", addonapi.OnPage, "step") {
+		t.Error("a touch on page dots was sent; they send change")
+	}
+	// The add-on lights the dot itself (a patch): a tap off the layout before is not sent, one off the
+	// layout now is.
+	if err := c.PatchScene(ctx(t), addonapi.OnPage, "step", addonapi.Dots("step", 5, 3)); err != nil {
+		t.Fatal(err)
+	}
+	if r.s.Change("meals", addonapi.OnPage, "step", cur.Rev, 0.0) {
+		t.Error("a tap off the layout before the dots were patched was sent")
+	}
+	now, _ := r.s.Scene("meals", addonapi.OnPage)
+	if !r.s.Change("meals", addonapi.OnPage, "step", now.Rev, 0.0) {
+		t.Error("a tap off the layout as it is now")
+	}
+	if e := nextScreen(t, ev); e.Change.Value != 0.0 {
+		t.Errorf("the first dot is sent as %v", e.Change.Value)
+	}
+	// A patch to a dot past the count is refused, as any scene that does not check is.
+	if err := c.PatchScene(ctx(t), addonapi.OnPage, "step", addonapi.Dots("step", 5, 7)); addonapi.CodeOf(err) != addonapi.CodeBadRequest {
+		t.Errorf("a patch past the count: %v", err)
+	}
+}
+
 // A tap on a toggle reaches the add-on as change, with true or false; a tap on a chip is a touch, and does
 // not select it: that is the add-on's to do, by a patch.
 func TestAToggleChanges(t *testing.T) {
@@ -762,5 +818,244 @@ func TestAToggleChanges(t *testing.T) {
 	nextScreen(t, ev)
 	if now, _ := r.s.Scene("meals", addonapi.OnPage); now.Root.Children[1].Selected {
 		t.Error("a tap selected the chip; that is the add-on's to do")
+	}
+}
+
+// screen.hold brings the page up and holds the screen only within ScreenOpenWindow of Home Assistant
+// calling one of the add-on's commands or switches — never unprompted, never from a tap on the screen,
+// and never from a button entity. While held, swipes and back go nowhere, touches still work, and
+// screen.release, screen.close, a dropped connection or the owner's ReleaseScreen always ends the hold.
+func TestScreenHold(t *testing.T) {
+	r := newRig(t, everything)
+	r.freeze()
+	k := &sink{}
+	r.s.SetScreen(k)
+	c := r.dial()
+	ev := c.WatchScreen()
+
+	// No page set yet: bad_request even after Home Assistant calls a command.
+	if _, err := r.s.Command(ctx(t), "meals", "next", nil, "button", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.HoldScreen(ctx(t)); code(err) != addonapi.CodeBadRequest {
+		t.Fatalf("hold with no page: %v", err)
+	}
+
+	if err := c.SetScene(ctx(t), addonapi.OnPage, page); err != nil {
+		t.Fatal(err)
+	}
+	// Unprompted on boot (previous command's window moved past): busy.
+	r.advance(addonapi.ScreenOpenWindow + time.Second)
+	if err := c.HoldScreen(ctx(t)); code(err) != addonapi.CodeBusy {
+		t.Fatalf("unprompted hold: %v", err)
+	}
+	// A screen tap (Asked) allows screen.open, never screen.hold.
+	r.s.Asked("meals")
+	if err := c.HoldScreen(ctx(t)); code(err) != addonapi.CodeBusy {
+		t.Fatalf("hold from a screen tap: %v", err)
+	}
+	// A button entity is not a switch: refused.
+	r.s.EntityCommand("meals", addonapi.EntityCommand{ID: "go", Press: true})
+	if err := c.HoldScreen(ctx(t)); code(err) != addonapi.CodeBusy {
+		t.Fatalf("hold from a button entity: %v", err)
+	}
+
+	// Home Assistant calls a command: hold succeeds once, brings the page up, and reports held=true.
+	if _, err := r.s.Command(ctx(t), "meals", "next", nil, "button", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.HoldScreen(ctx(t)); err != nil {
+		t.Fatalf("hold after command: %v", err)
+	}
+	if k.count("hold meals") != 1 || r.s.Holding() != "meals" {
+		t.Fatalf("sink=%v holding=%q", k.calls, r.s.Holding())
+	}
+	r.s.Shown("meals", addonapi.OnPage, true)
+	if e := nextScreen(t, ev); e.State != (addonapi.ScreenStateEvent{On: addonapi.OnPage, Shown: true, Held: true}) {
+		t.Fatalf("state when held: %+v", e)
+	}
+	// One command allows one hold.
+	if err := c.HoldScreen(ctx(t)); code(err) != addonapi.CodeBusy {
+		t.Fatalf("second hold on one command: %v", err)
+	}
+
+	// While held: swipes and back go nowhere, touches still reach the add-on.
+	if r.s.Swipe("meals", addonapi.SwipeLeft) || r.s.Back("meals") {
+		t.Error("swipe or back went through while held")
+	}
+	if !touch(r, "meals", addonapi.OnPage, "next") {
+		t.Error("a tap on the held page was refused")
+	}
+	if e := nextScreen(t, ev); e.Event != addonapi.EventTouch || e.Touch.ID != "next" {
+		t.Errorf("touch while held: %+v", e)
+	}
+
+	// Covered by a ring, the hold stays; when the ring ends, it comes back held.
+	r.s.Shown("meals", addonapi.OnPage, false)
+	if e := nextScreen(t, ev); e.State != (addonapi.ScreenStateEvent{On: addonapi.OnPage, Shown: false, Held: true}) {
+		t.Fatalf("state while covered: %+v", e)
+	}
+	r.s.Shown("meals", addonapi.OnPage, true)
+	if e := nextScreen(t, ev); e.State != (addonapi.ScreenStateEvent{On: addonapi.OnPage, Shown: true, Held: true}) {
+		t.Fatalf("state back in view: %+v", e)
+	}
+
+	// screen.release lets go without needing Home Assistant, leaving the page in view with held=false.
+	if err := c.ReleaseScreen(ctx(t)); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if r.s.Holding() != "" || k.count("release meals") != 1 {
+		t.Fatalf("still holding=%q sink=%v", r.s.Holding(), k.calls)
+	}
+	if e := nextScreen(t, ev); e.State != (addonapi.ScreenStateEvent{On: addonapi.OnPage, Shown: true, Held: false}) {
+		t.Fatalf("state after release: %+v", e)
+	}
+	if !r.s.Swipe("meals", addonapi.SwipeRight) {
+		t.Error("swipe still blocked after release")
+	}
+	nextScreen(t, ev)
+
+	// A Home Assistant switch also allows screen.hold, even while the page is already up.
+	r.s.EntityCommand("meals", addonapi.EntityCommand{ID: "lock", State: true})
+	if err := c.HoldScreen(ctx(t)); err != nil {
+		t.Fatalf("hold after switch: %v", err)
+	}
+	if e := nextScreen(t, ev); e.State != (addonapi.ScreenStateEvent{On: addonapi.OnPage, Shown: true, Held: true}) {
+		t.Fatalf("state on re-hold: %+v", e)
+	}
+
+	// Owner escape (volume buttons or setup page) ends the hold, puts the page away, and tells the add-on,
+	// even if a ring was covering the page at that moment.
+	r.s.Shown("meals", addonapi.OnPage, false)
+	nextScreen(t, ev) // shown=false, held=true
+	if got := r.s.ReleaseScreen(""); got != "meals" || r.s.Holding() != "" {
+		t.Fatalf("ReleaseScreen=%q holding=%q", got, r.s.Holding())
+	}
+	if e := nextScreen(t, ev); e.State != (addonapi.ScreenStateEvent{On: addonapi.OnPage, Shown: false, Held: false}) {
+		t.Fatalf("state after owner escape: %+v", e)
+	}
+	if k.count("close meals") != 1 {
+		t.Errorf("owner escape did not close the page: %v", k.calls)
+	}
+
+	// Disconnecting drops any hold so a dead add-on never locks the screen.
+	r.s.EntityCommand("meals", addonapi.EntityCommand{ID: "lock", State: true})
+	if err := c.HoldScreen(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	eventually(t, "the hold to end with the connection", func() bool { return r.s.Holding() == "" })
+}
+
+// Without the screen.hold capability, screen.hold and screen.release are denied even when screen is granted.
+func TestScreenHoldNeedsItsCapability(t *testing.T) {
+	r := newRig(t, func(dir string) Grant {
+		g := everything(dir)
+		g.Caps = slices.DeleteFunc(slices.Clone(g.Caps), func(s string) bool { return s == addonapi.CapScreenHold })
+		return g
+	})
+	r.s.SetScreen(&sink{})
+	c := r.dial()
+	if err := c.SetScene(ctx(t), addonapi.OnPage, page); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.Command(ctx(t), "meals", "next", nil, "button", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.HoldScreen(ctx(t)); code(err) != addonapi.CodeDenied {
+		t.Errorf("hold without screen.hold: %v", err)
+	}
+	if err := c.ReleaseScreen(ctx(t)); code(err) != addonapi.CodeDenied {
+		t.Errorf("release without screen.hold: %v", err)
+	}
+}
+
+// While one add-on holds the screen, another add-on's screen.open is refused as busy; and a successful
+// screen.open consumes homeAskedAt as well as askedAt so one Home Assistant command cannot both open and
+// hold the screen.
+func TestScreenOpenVsScreenHold(t *testing.T) {
+	r := newRig(t, everything)
+	r.freeze()
+	k := &sink{}
+	r.s.SetScreen(k)
+	meals := r.dial()
+
+	otherGrant := everything(r.dir)
+	otherGrant.ID = "kiosk"
+	otherPath, err := r.s.Open(otherGrant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.s.Close("kiosk") })
+	kiosk, err := addonapi.Dial(ctx(t), otherPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { kiosk.Close() })
+
+	if err := meals.SetScene(ctx(t), addonapi.OnPage, page); err != nil {
+		t.Fatal(err)
+	}
+	if err := kiosk.SetScene(ctx(t), addonapi.OnPage, page); err != nil {
+		t.Fatal(err)
+	}
+
+	// One HA command used by screen.open cannot also be used by screen.hold.
+	if _, err := r.s.Command(ctx(t), "meals", "next", nil, "button", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := meals.OpenScreen(ctx(t)); err != nil {
+		t.Fatalf("OpenScreen after command: %v", err)
+	}
+	if err := meals.HoldScreen(ctx(t)); code(err) != addonapi.CodeBusy {
+		t.Fatalf("HoldScreen after OpenScreen consumed the same HA command: %v", err)
+	}
+
+	// Kiosk holds the screen; meals' screen.open is refused with CodeBusy even after a fresh command.
+	if _, err := r.s.Command(ctx(t), "kiosk", "next", nil, "button", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := kiosk.HoldScreen(ctx(t)); err != nil {
+		t.Fatalf("kiosk HoldScreen: %v", err)
+	}
+	if _, err := r.s.Command(ctx(t), "meals", "next", nil, "button", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := meals.OpenScreen(ctx(t)); code(err) != addonapi.CodeBusy {
+		t.Fatalf("meals OpenScreen while kiosk holds: %v", err)
+	}
+}
+
+// A chip in the name bar is tapped as any chip: the add-on is told its id, and a tap read off the layout
+// from before the chip (or the root it is on) was patched is not sent.
+func TestABarChipIsTapped(t *testing.T) {
+	r, _, c := screenRig(t)
+	root := addonapi.Column(addonapi.Text("Milk"))
+	root.Bar = []addonapi.Block{addonapi.Chip("view_shopping", "Shopping", ""), addonapi.Chip("view_plan", "Plan", "")}
+	if err := c.SetScene(ctx(t), addonapi.OnPage, root); err != nil {
+		t.Fatal(err)
+	}
+	r.s.Shown("meals", addonapi.OnPage, true)
+	first, _ := r.s.Scene("meals", addonapi.OnPage)
+	if !r.s.Touch("meals", addonapi.OnPage, "view_plan", first.Rev) {
+		t.Fatal("a tap on a bar chip was not sent")
+	}
+	picked := addonapi.Chip("view_plan", "Plan", "")
+	picked.Selected = true
+	if err := c.PatchScene(ctx(t), addonapi.OnPage, "view_plan", picked); err != nil {
+		t.Fatalf("a patch of a bar chip: %v", err)
+	}
+	if r.s.Touch("meals", addonapi.OnPage, "view_plan", first.Rev) {
+		t.Error("a tap read off the layout before the bar chip was patched was sent")
+	}
+	if !r.s.Touch("meals", addonapi.OnPage, "view_shopping", first.Rev) {
+		t.Error("a tap on the bar chip beside the patched one was not sent")
+	}
+	now, _ := r.s.Scene("meals", addonapi.OnPage)
+	if b, ok := now.Root.Find("view_plan"); !ok || !b.Selected {
+		t.Errorf("the patched bar chip is %+v", b)
+	}
+	if err := c.PatchScene(ctx(t), addonapi.OnPage, "view_plan", addonapi.Button("view_plan", "Plan", "")); code(err) != addonapi.CodeBadRequest {
+		t.Errorf("a bar chip patched into a button: %v", err)
 	}
 }

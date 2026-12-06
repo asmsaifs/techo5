@@ -163,7 +163,13 @@ func TestShowScenesDraw(t *testing.T) {
 		"setup-ask":            {now: at, phase: "idle", weather: sky, setupAsking: true},
 		// Another device offering its house word (#786): the code to compare, and the same two answers.
 		"house-word-ask": {now: at, phase: "idle", weather: sky, setupAsking: true,
-			join: houseword.Ask{ID: "1", From: "Kitchen", Code: "042 917"}},
+			join: houseword.Ask{ID: "1", From: "Kitchen", Address: "192.0.2.7", Code: "042 917"}},
+		// An offer whose sender is not where the device of that name is on the network.
+		"house-word-elsewhere": {now: at, phase: "idle", weather: sky, setupAsking: true,
+			join: houseword.Ask{ID: "1", From: "Kitchen", Address: "192.0.2.99", Code: "042 917", Elsewhere: true}},
+		// An offer whose name two devices on the network answer to.
+		"house-word-doubled": {now: at, phase: "idle", weather: sky, setupAsking: true,
+			join: houseword.Ask{ID: "1", From: "Kitchen", Address: "192.0.2.7", Code: "042 917", Elsewhere: true, Doubled: true}},
 		// Record wake word: asked for on the setup page, a take to say now, and one not heard and asked again.
 		"record-word-armed": {now: at, phase: "idle", weather: sky, setupAsking: true,
 			takes: takes.Card{ID: 2, Phase: takes.Armed, Run: true, Take: 1, Of: 20, Gap: 3 * time.Second}},
@@ -294,6 +300,19 @@ func TestShowScenesDraw(t *testing.T) {
 			sheet: settings{cat: catDisplay, brightness: 70, cardScroll: 420}},
 		"settings-display-end": {now: at, phase: "idle", showSheet: true,
 			sheet: settings{cat: catDisplay, brightness: 70, cardScroll: 2000}},
+		// The volume slider over Now Playing (#825), from the speaker beside forward: here another room's
+		// player followed, so the slider is its volume, named for it; on the strip and the modern page,
+		// this device's own.
+		"nowplaying-volume": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky, libraryWord: "Library", queue: true,
+			radio:     home.Radio{Followed: true, Playing: true, Now: "Kitchen", Title: "Some Jazz", Artist: "The Quartet", Music: true},
+			volSlider: volumeSliderView{open: true, target: volumeTarget{followed: true, name: "Kitchen", level: 0.43}}},
+		"nowplaying-modern-volume": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky,
+			radio:         home.Radio{Now: "Music Assistant", Title: "After the Rain", Artist: "The Glass Hours", Thumb: previewMusicCover()},
+			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1},
+			volSlider:     volumeSliderView{open: true, target: volumeTarget{level: 0.6}}},
+		"clock-music-strip-volume": {now: at, phase: "idle", weather: sky, strip: true, playing: true, libraryWord: "Library", queue: true,
+			radio:     home.Radio{Now: "Music Assistant", Title: "Reason That I Sing", Artist: "Release", Music: true},
+			volSlider: volumeSliderView{open: true, target: volumeTarget{level: 0.2, muted: true}}},
 		"clock-music-strip": {now: at, phase: "idle", weather: sky, strip: true, playing: true,
 			radio: home.Radio{Now: "Music Assistant", Title: "Reason That I Sing", Artist: "Release", Music: true}},
 		// With Music Assistant set up: the Library button after forward, clear of the X.

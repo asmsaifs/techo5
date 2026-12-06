@@ -11,13 +11,16 @@ What it fetches, over HTTPS from Alpine's CDN and GitHub:
   busybox.static                          from Alpine v3.24's busybox-static (armv7)
   apk.static                              apk-tools-static 2.14 (v3.22, x86_64), for the root filesystem build
   models/                                 okay_nabu, hey_jarvis, hey_mycroft, alexa, from esphome/micro-wake-word-models;
-                                           computer, jarvis, hey_friday, glados, hal, terminator, marvin,
+                                           computer, jarvis, hey_friday, glados, hal, marvin,
                                            home_assistant, from fwartner/home-assistant-wakewords-collection
                                            (both from a pinned commit, each file pinned to a sha256)
   show, spot: apks/, apks312/             tools/linux/packages.txt; the wpa_supplicant 2.9 set from Alpine v3.12
   spot:       apks/libgcc                 mkfs.ext4 needs it in the Spot's rescue initramfs
   dot:        apks-dot/, apks-bt-dot/,    techo5-dot's tools/linux/packages-rescue.txt, packages-bt.txt and
               apks-rootfs-dot/            packages-rootfs.txt (the last only unpacked into the root filesystem)
+              apks-hotspot-dot/,          packages-hotspot.txt (the Dots that open the sign-in hotspot) and
+              apks-donut-dot/,            packages-donut.txt (the Echo Dot 3rd gen's image only) and
+              apks-brownie-dot/           packages-brownie.txt (the Echo Dot 4th gen's image only)
 
 A package list names exact versions. Alpine keeps only the newest build of each package, so when a listed
 one is gone the newest is taken and the script says so (docs/building.md, "Package versions"). Nothing is
@@ -63,7 +66,6 @@ EXTRA_MODELS = {
     'hey_friday': ('en/hey_friday/hey_Friday!.tflite', 'Hey Friday'),
     'glados': ('en/glados/glados.tflite', 'GLaDOS'),
     'hal': ('en/hal/hal_v2.tflite', 'HAL'),
-    'terminator': ('en/terminator/Terminator.tflite', 'Terminator'),
     'marvin': ('en/marvin/marvin_v2.tflite', 'Marvin'),
     'home_assistant': ('en/home_assistant/Home_assistant.tflite', 'Home Assistant'),
 }
@@ -89,7 +91,6 @@ MODEL_SHA256 = {
     'hey_friday.tflite': 'eb127d82d884a1ef4167b455ec67682bf362b9de3e232c3f8d544a5e6ab4cb8b',
     'glados.tflite': '7564b95e5deed29cecfd55fd34cac70da5307c0d86108a7f87bfc610c9724dec',
     'hal.tflite': '8ddbdc859eed8fbd648f4b5fe137f82e5e8480c1756fd12257e3ef5645275117',
-    'terminator.tflite': '7feb69397a56a6933d3248ecca3ca6aaca7b6bf2c36f5beb9b63bb3d17647686',
     'marvin.tflite': 'ed91c4d83e28bcc0af1cdebe3ab4f2a4f2d4c9908101ad8476d2e1b9b77f4e0c',
     'home_assistant.tflite': '9f54305884abde30d484f18dbff582ed6e2f1a141b93d6fa5f7feb505a0c94aa',
 }
@@ -205,7 +206,28 @@ def get_apk(filename, dest, branch='v3.24', arch='armv7'):
     fail('%s is in neither main nor community of Alpine %s' % (name, branch))
 
 
-def get_list(path, dest, out_root):
+def keep_apk(keep, path):
+    keep.setdefault(os.path.abspath(os.path.dirname(path)), set()).add(os.path.basename(path))
+    return path
+
+
+def prune_apks(keep):
+    """Remove any .apk in a destination directory that is not in the set fetched for it: an older build
+    of a package left beside a newer one would otherwise be unpacked with it."""
+    for d, want in sorted(keep.items()):
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if f.endswith('.apk') and f not in want:
+                os.remove(os.path.join(d, f))
+                note('removed stale %s from %s' % (f, os.path.basename(d)))
+
+
+def get_list(path, dest, out_root, keep=None):
+    own = keep is None
+    if own:
+        keep = {}
+    keep.setdefault(os.path.abspath(dest), set())
     with open(path) as f:
         for line in f:
             a = line.split('#', 1)[0].strip()
@@ -213,9 +235,11 @@ def get_list(path, dest, out_root):
                 continue
             # The Wi-Fi drivers need wpa_supplicant 2.9, which lives in Alpine 3.12 with its libraries.
             if re.match(r'^(wpa_supplicant-2\.9|libssl1\.1|libcrypto1\.1|libnl3-3\.5)', a):
-                get_apk(a, os.path.join(out_root, 'apks312'), 'v3.12')
+                keep_apk(keep, get_apk(a, os.path.join(out_root, 'apks312'), 'v3.12'))
             else:
-                get_apk(a, dest)
+                keep_apk(keep, get_apk(a, dest))
+    if own:
+        prune_apks(keep)
 
 
 def from_apk(apk, member, out):
@@ -240,7 +264,7 @@ def main():
     step('Alpine base')
     alpine(out)
     step('busybox.static, apk.static')
-    from_apk(get_apk('busybox-static-1.37.0-r31.apk', tmp), 'bin/busybox.static', os.path.join(out, 'busybox.static'))
+    from_apk(get_apk('busybox-static-1.37.0-r32.apk', tmp), 'bin/busybox.static', os.path.join(out, 'busybox.static'))
     from_apk(get_apk('apk-tools-static-2.14.13-r0.apk', tmp, 'v3.22', 'x86_64'), 'sbin/apk.static', os.path.join(out, 'apk.static'))
     step('wake word models')
     os.makedirs(os.path.join(out, 'models'), exist_ok=True)
@@ -255,20 +279,32 @@ def main():
         if not os.path.exists(js):
             with open(js, 'w') as f:
                 json.dump({'wake_word': phrase, 'model': '%s.tflite' % m, 'trained_languages': ['en']}, f, indent=2)
+    keep_models = {'%s.%s' % (m, ext) for m in tuple(MODELS) + tuple(EXTRA_MODELS) for ext in ('tflite', 'json')}
+    for stale in os.listdir(os.path.join(out, 'models')):
+        if stale not in keep_models and stale.endswith(('.tflite', '.json')):
+            os.remove(os.path.join(out, 'models', stale))
     step('packages for the %s' % a.device)
+    keep = {}
     if a.device in ('show', 'spot'):
-        get_list(os.path.join(repo_root(), 'tools', 'linux', 'packages.txt'), os.path.join(out, 'apks'), out)
+        get_list(os.path.join(repo_root(), 'tools', 'linux', 'packages.txt'), os.path.join(out, 'apks'), out, keep)
     if a.device == 'spot':
-        get_apk('libgcc-15.2.0-r5.apk', os.path.join(out, 'apks'))
+        keep_apk(keep, get_apk('libgcc-15.2.0-r5.apk', os.path.join(out, 'apks')))
     if a.device == 'dot':
         lists = os.path.join(a.dot, 'tools', 'linux')
         if not os.path.exists(os.path.join(lists, 'packages-rescue.txt')):
             fail('no techo5-dot checkout at %s: pass --dot' % a.dot)
-        get_list(os.path.join(lists, 'packages-rescue.txt'), os.path.join(out, 'apks-dot'), out)
-        get_list(os.path.join(lists, 'packages-bt.txt'), os.path.join(out, 'apks-bt-dot'), out)
+        get_list(os.path.join(lists, 'packages-rescue.txt'), os.path.join(out, 'apks-dot'), out, keep)
+        get_list(os.path.join(lists, 'packages-bt.txt'), os.path.join(out, 'apks-bt-dot'), out, keep)
         # Kept apart from apks-dot: the rescue initramfs unpacks everything in that directory and is
         # flashed to a partition of a fixed size, so what only the running system needs goes here.
-        get_list(os.path.join(lists, 'packages-rootfs.txt'), os.path.join(out, 'apks-rootfs-dot'), out)
+        get_list(os.path.join(lists, 'packages-rootfs.txt'), os.path.join(out, 'apks-rootfs-dot'), out, keep)
+        # The sign-in hotspot's, in a checkout that has them: dnsmasq for the Dots that open one, and the
+        # Echo Dot 3rd gen's and the Echo Input's hostapd; the Echo Dot 4th gen's UBI tools.
+        for lst, d in (('packages-hotspot.txt', 'apks-hotspot-dot'), ('packages-donut.txt', 'apks-donut-dot'),
+                       ('packages-brownie.txt', 'apks-brownie-dot')):
+            if os.path.exists(os.path.join(lists, lst)):
+                get_list(os.path.join(lists, lst), os.path.join(out, d), out, keep)
+    prune_apks(keep)
     for f in os.listdir(tmp):
         os.remove(os.path.join(tmp, f))
     os.rmdir(tmp)

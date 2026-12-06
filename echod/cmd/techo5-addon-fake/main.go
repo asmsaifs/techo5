@@ -3,10 +3,11 @@
 // peer check, the limits and every capability's refusal are the device's, and logs what each request
 // would have done instead of doing it. From the keyboard it sends the add-on what a device would: a
 // command from Home Assistant, a button press, a timer ringing, new settings, a settings test, what
-// the media it started is doing (media.state), and taps, swipes and the back gesture on its page and
-// card. Its scenes are checked as the device checks them, and said in the log.
+// the media it started is doing (media.state), taps, swipes and the back gesture on its page and card,
+// somebody talking to the device (voice), and the Home Assistant values it reads (ha.state), with its
+// Home Assistant calls logged. Its scenes are checked as the device checks them, and said in the log.
 //
-//	techo5-addon-fake -manifest addon.json [-settings values.json] [-socket path] [-- program args...]
+//	techo5-addon-fake -manifest addon.json [-settings values.json] [-socket path] [-library use=DIR] [-- program args...]
 //
 // With a program after --, it runs it with TECHO5_ADDON_API set, as the device does; without, it
 // prints the export line to run the add-on by hand. Type help for the keyboard's commands.
@@ -41,8 +42,10 @@ func main() {
 	family := flag.String("family", "show", "the device family hello tells: show, spot or dot")
 	pngTo := flag.String("png", "", "draw the add-on's page to this PNG, and its card beside it (page-card.png), each time they change")
 	size := flag.String("size", "", "the screen the PNG is drawn for: show5, show8 or spot (default: show8, or spot with -family spot)")
+	var libs libraryFlags
+	flag.Var(&libs, "library", "serve a local folder as one of the add-on's libraries, as use=DIR (may be repeated)")
 	flag.Parse()
-	if err := run(*manifest, *values, *socket, *family, flag.Args(), os.Stdin, os.Stdout, drawing{to: *pngTo, size: *size}); err != nil {
+	if err := runWith(*manifest, *values, *socket, *family, flag.Args(), os.Stdin, os.Stdout, drawing{to: *pngTo, size: *size}, libs); err != nil {
 		fmt.Fprintln(os.Stderr, "techo5-addon-fake:", err)
 		os.Exit(1)
 	}
@@ -52,12 +55,16 @@ func main() {
 var screens = map[string][2]int{"show": {960, 480}, "spot": {480, 480}, "dot": {0, 0}}
 
 func run(manifest, values, socket, family string, program []string, in io.Reader, out io.Writer, draw drawing) error {
+	return runWith(manifest, values, socket, family, program, in, out, draw, nil)
+}
+
+func runWith(manifest, values, socket, family string, program []string, in io.Reader, out io.Writer, draw drawing, libs map[string]string) error {
 	b, err := os.ReadFile(manifest)
 	if err != nil {
 		return err
 	}
 	// Read as the device reads it: one it would refuse is refused here first.
-	m, err := catalog.ParseManifest(b)
+	m, libUses, err := parseFakeManifest(b)
 	if err != nil {
 		return err
 	}
@@ -76,7 +83,8 @@ func run(manifest, values, socket, family string, program []string, in io.Reader
 	if _, ok := display.AddonScreens[draw.size]; draw.to != "" && !ok {
 		return fmt.Errorf("-size %q: the PNG is drawn for show5, show8 or spot", draw.size)
 	}
-	d := &fake{out: out, family: family, timers: map[string]*fakeTimer{}, settings: map[string]any{}, draw: draw}
+	d := &fake{out: out, family: family, timers: map[string]*fakeTimer{}, settings: map[string]any{}, draw: draw,
+		state: fakeState(family), alarms: []addonapi.DeviceAlarm{}, locale: fakeLocale}
 	if values != "" {
 		vb, err := os.ReadFile(values)
 		if err != nil {
@@ -105,22 +113,42 @@ func run(manifest, values, socket, family string, program []string, in io.Reader
 		d.say("request %s %s: %s", req.Op, string(req.Args), result)
 	}
 	d.srv = s
-	// A dot has no screen, and refuses the screen's ops as a device does.
+	d.ha = newFakeHA(d)
+	s.HA = d.ha
+	// A dot has no screen, and refuses the screen's and libraries' ops as a device does.
 	if family != "dot" {
 		s.SetScreen(fakeScreen{d: d})
+		s.SetPanel(serve.NopPanel{})
+		s.SetLibrary(&fakeLibrary{dirs: libs})
 	}
+	// A dot keeps only a look's ring, as a Dot does.
+	s.NoTurnScreen = family == "dot"
+	s.SetTurn(fakeTurn{d: d})
 	path, err := s.Open(serve.Grant{ID: m.ID, UID: uid, Caps: m.Capabilities, Commands: m.Commands, Entities: m.Entities,
-		Settings: m.Settings, Files: m.Files, BinDir: filepath.Dir(manifest)})
+		Settings: m.Settings, Files: m.Files, BinDir: filepath.Dir(manifest), HARead: m.HARead, HACall: m.HACall,
+		Libraries: libUses, Levels: []string{addonapi.LevelDevice1}}) // as a listing that requires device1 would be
 	if err != nil {
 		return err
 	}
 	defer s.Close(m.ID)
+	var tmpDir string
+	if m.TmpMB > 0 {
+		dir, err := os.MkdirTemp("", "techo5-addon-tmp")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		tmpDir = dir
+	}
 	// The name bar says the name the add-on's catalog entry gives it; the fake has only its id.
 	d.id, d.name = m.ID, m.ID
 	fmt.Fprintf(out, "serving %s on %s\n", m.ID, path)
 	if len(program) > 0 {
 		cmd := exec.Command(program[0], program[1:]...)
 		cmd.Env = append(os.Environ(), addonapi.EnvSocket+"="+path)
+		if tmpDir != "" {
+			cmd.Env = append(cmd.Env, addonapi.EnvTmp+"="+tmpDir)
+		}
 		cmd.Stdout, cmd.Stderr = out, out
 		if err := cmd.Start(); err != nil {
 			return err
@@ -128,6 +156,9 @@ func run(manifest, values, socket, family string, program []string, in io.Reader
 		defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 	} else {
 		fmt.Fprintf(out, "run the add-on with:\n  export %s=%s\n", addonapi.EnvSocket, path)
+		if tmpDir != "" {
+			fmt.Fprintf(out, "  export %s=%s\n", addonapi.EnvTmp, tmpDir)
+		}
 	}
 	return d.keyboard(in, m)
 }
@@ -139,6 +170,8 @@ type fake struct {
 	name   string
 	family string
 	draw   drawing
+	drawMu sync.Mutex
+	ha     *fakeHA
 
 	mu       sync.Mutex
 	out      io.Writer
@@ -152,6 +185,14 @@ type fake struct {
 	media    addonapi.MediaState
 	pos      time.Duration
 	posAt    time.Time
+
+	// What the device's voice is doing, as the keyboard says it: its phase and the turn's words so far.
+	voice addonapi.VoiceEvent
+
+	// Stage 4: the device's state, its alarms and its locale, as the keyboard sets them (device.go).
+	state  addonapi.DeviceState
+	alarms []addonapi.DeviceAlarm
+	locale addonapi.Locale
 }
 
 type fakeTimer struct {
@@ -170,7 +211,11 @@ func (d *fake) say(format string, a ...any) {
 
 func (d *fake) Info() addonapi.Device {
 	s := screens[d.family]
-	return addonapi.Device{Family: d.family, Width: s[0], Height: s[1], Language: "en", Version: "fake"}
+	d.mu.Lock()
+	l := d.locale
+	d.mu.Unlock()
+	return addonapi.Device{Family: d.family, Width: s[0], Height: s[1], Language: "en", Version: "fake",
+		TimeZone: l.TimeZone, Clock24: l.Clock24, Units: l.Units, TextSize: l.TextSize}
 }
 
 func (d *fake) Settings(string) map[string]any {
@@ -286,7 +331,7 @@ func (d *fake) Media(id, op string, p addonapi.MediaPlay) (string, error) {
 		prev := d.endLocked(addonapi.MediaReplaced)
 		d.mediaSeq++
 		media := fmt.Sprint(d.mediaSeq)
-		d.media, d.pos, d.posAt = addonapi.MediaState{Media: media, Kind: p.Kind, State: addonapi.MediaBuffering}, 0, time.Now()
+		d.media, d.pos, d.posAt = addonapi.MediaState{Media: media, Kind: p.Kind, State: addonapi.MediaBuffering}, time.Duration(p.StartMs)*time.Millisecond, time.Now()
 		d.mu.Unlock()
 		if prev != nil {
 			d.srv.MediaEnded(d.id, *prev)
@@ -428,6 +473,52 @@ func (d *fake) mediaKeys(rest string) {
 	d.say("the media is now %s", verb)
 }
 
+// voiceKeys is the keyboard's voice command: what the device's voice does, told to the add-on as a
+// device tells it (serve.Voice): the phases to an add-on granted voice.events, the words too to one
+// granted voice.transcripts.
+func (d *fake) voiceKeys(rest string) {
+	verb, words, _ := strings.Cut(rest, " ")
+	words = strings.TrimSpace(words)
+	var steps []addonapi.VoiceEvent
+	d.mu.Lock()
+	switch verb {
+	case addonapi.VoiceListening:
+		d.voice = addonapi.VoiceEvent{State: verb}
+		steps = append(steps, d.voice)
+	case addonapi.VoiceThinking, addonapi.VoiceReplying, addonapi.VoiceIdle:
+		d.voice.State = verb
+		steps = append(steps, d.voice)
+	case "heard", "reply":
+		if d.voice.State == "" || d.voice.State == addonapi.VoiceIdle {
+			d.mu.Unlock()
+			d.say("no turn is open; voice listening opens one")
+			return
+		}
+		if verb == "heard" {
+			d.voice.Heard = words
+		} else {
+			d.voice.Reply = words
+		}
+		steps = append(steps, d.voice)
+	case "turn":
+		d.voice = addonapi.VoiceEvent{State: addonapi.VoiceIdle, Heard: words, Reply: "Done."}
+		steps = []addonapi.VoiceEvent{{State: addonapi.VoiceListening}, {State: addonapi.VoiceThinking, Heard: words},
+			{State: addonapi.VoiceReplying, Heard: words, Reply: "Done."}, {State: addonapi.VoiceIdle}}
+	default:
+		d.mu.Unlock()
+		d.say("voice takes listening, thinking, replying or idle, heard WORDS, reply WORDS, or turn WORDS")
+		return
+	}
+	d.mu.Unlock()
+	for _, st := range steps {
+		d.srv.Voice(st)
+	}
+	if verb == "turn" {
+		d.turnReport(words != "")
+	}
+	d.say("the voice is %s", steps[len(steps)-1].State)
+}
+
 const help = `the keyboard's commands:
   command NAME [JSON]   call a command from Home Assistant, as addon_command does, and wait for its answer
   press NAME            press a command's button, which waits for nothing
@@ -439,16 +530,32 @@ const help = `the keyboard's commands:
   media STATE [SECONDS] the add-on's media is playing, paused or buffering (at SECONDS in), as media.state says
   media duration SECONDS the add-on's media says how long it is
   media REASON          the add-on's media ends: ended, device (the Stop button), replaced (other media), error
+  voice STATE           the device's voice is listening, thinking, replying or idle (listening starts a turn)
+  voice heard WORDS     the words heard in this turn, for an add-on granted voice.transcripts
+  voice reply WORDS     the reply in this turn, likewise
+  voice turn WORDS      a whole turn: listening, thinking with WORDS heard, replying "Done.", then idle, and its turn event
+  nearmiss WORD PEAK [CUTOFF] a wake word came close (near_miss, to an add-on granted voice.events)
+  button NAME [PRESS]   a button is pressed: action, mute, volume_down or volume_up; press, hold, long_hold,
+                        double_press or triple_press (to an add-on granted buttons)
+  state FIELD VALUE     the device's state changes: muted, night, dnd, quiet or home on|off, volume 0..1,
+                        screen on|dim|off, wifi DBM|off (device.state)
+  alarm HH:MM [DAYS]    an alarm is set on the device, repeating on DAYS (mon tue ...) if given (alarms.read)
+  locale FIELD VALUE    the locale changes: zone NAME, clock24 on|off, units F|C, text PERCENT (to every add-on)
+  shutdown [WHY]        the add-on is told it is about to be stopped: restart, update, reboot, stop or remove
   tile                  tap the add-on's tile under the Add-ons tab: its page comes up
   touch ID [page|card]  tap the button, chip or list item of this id on the page (or the card) in view
-  change ID VALUE [page|card] a tap on a stepper (VALUE, the number it makes it) or a toggle (on or off)
+  change ID VALUE [page|card] a tap on a stepper (VALUE, the number it makes it), a toggle (on or off) or page dots (the dot's number, from 0)
   swipe left|right      swipe across the page in view
   back                  the back gesture on the page in view
   shown page|card on|off the page or the card comes into view, or goes (a ring covering it, say); the add-on
                         is told of its page, and of its card nothing
   dismiss               swipe the card away (the add-on is told dismissed)
-  close                 the name bar's way out: the page goes
+  close                 the name bar's way out: the page goes (absent while the add-on holds the screen)
+  unhold                end the add-on's hold on the screen, as both volume buttons or the setup page do
   scene [page|card]     print the page's (or the card's) scene as it is now
+  ha ENTITY[:ATTR] VALUE Home Assistant sends a state (or an attribute) the add-on reads (ha.state)
+  actions on|off        whether Home Assistant lets the device perform actions (ha.call); on to start
+  calls                 list every action the add-on asked Home Assistant to run
   quit                  stop serving`
 
 // keyboard reads what to send the add-on, a line at a time.
@@ -496,7 +603,7 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 					continue
 				}
 			}
-			d.srv.Emit(d.id, addonapi.EventEntityCommand, ev)
+			d.srv.EntityCommand(d.id, ev)
 		case "settings":
 			var v map[string]any
 			if err := json.Unmarshal([]byte(rest), &v); err != nil {
@@ -528,7 +635,13 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 			}
 		case "media":
 			d.mediaKeys(rest)
-		case "tile", "touch", "change", "swipe", "back", "shown", "dismiss", "close", "scene":
+		case "voice":
+			d.voiceKeys(rest)
+		case "button", "nearmiss", "state", "alarm", "locale", "shutdown":
+			d.deviceKeys(verb, rest)
+		case "ha", "actions", "calls":
+			d.ha.keys(verb, rest, m.HARead)
+		case "tile", "touch", "change", "swipe", "back", "shown", "dismiss", "close", "unhold", "scene":
 			d.screenKeys(verb, rest)
 		case "stop":
 			d.mu.Lock()

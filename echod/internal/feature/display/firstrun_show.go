@@ -149,6 +149,10 @@ func (d *Display) firstRunType(what, now string) {
 func (d *Display) firstRunKey(k string) {
 	d.mu.Lock()
 	fr := &d.firstRun
+	if fr.typing == "" {
+		d.mu.Unlock()
+		return
+	}
 	what, text := fr.typing, fr.text
 	if k != "" {
 		fr.typeErr = ""
@@ -279,6 +283,7 @@ func (d *Display) firstRunLanguage(lang string) {
 	if err := firstrun.SetLanguage(lang); err != nil {
 		slog.Warn("saving the screen language failed", "err", err)
 	}
+	setScreenLang(d.lang, config.Get().Screen.Language)
 	setClockFormat(d.clock, config.Get().Screen.Clock24, config.Get().Screen.NoAMPM)
 	d.wake()
 }

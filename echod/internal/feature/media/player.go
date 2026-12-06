@@ -58,9 +58,14 @@ const (
 
 type Player struct {
 	mp     *esphome.MediaPlayer
+	vol    *esphome.Number
 	jack   *esphome.BinarySensor
 	output *esphome.Select
 	stream *Stream
+
+	// nextTrack and previousTrack are a skip from Home Assistant, which has no media command for one
+	// (skip_buttons.go).
+	nextTrack, previousTrack *esphome.Button
 
 	// resampling is how voice is stretched to the playback rate. A reply arrives at the pipeline's
 	// rate and the speaker runs at the codec's, so something has to bridge them and which filter does
@@ -284,6 +289,14 @@ func build() *Player {
 			SupportsPause:    true,
 			SupportedFormats: Formats,
 		},
+		// Master volume as a number slider on the main device's Controls card: Home Assistant hides a
+		// media_player's volume slider while it is idle, whereas this slider is always reachable and stays
+		// in step with buttons, swipes, Night volume and every media source.
+		vol: &esphome.Number{
+			Base: esphome.Base{ObjectID: "volume", Name: "Volume", Icon: "mdi:volume-high"},
+			Min:  0, Max: VolumeSteps, Step: 1,
+			Mode: esphome.NumberSlider,
+		},
 		jack: &esphome.BinarySensor{
 			Base: esphome.Base{
 				ObjectID: "headphones",
@@ -446,6 +459,7 @@ func build() *Player {
 	}
 
 	p.mp.OnCommand = p.command
+	p.vol.OnCommand = func(v float32) { p.Set(int(math.Round(float64(v)))) }
 	p.output.OnCommand = func(v string) {
 		var mode config.OutputMode
 
@@ -582,6 +596,18 @@ func build() *Player {
 				return
 			}
 		}
+		if e.Kind == buttons.Repeat {
+			// Both volume keys held together (to end an add-on's screen hold, or on a reset) would otherwise
+			// fight each other five times a second.
+			up, _ := buttons.Get().Pressed(buttons.VolumeUp)
+			down, _ := buttons.Get().Pressed(buttons.VolumeDown)
+			if up && down {
+				return
+			}
+		}
+		if endRepeat(e, p.Volume()) {
+			return
+		}
 		switch e.Name {
 		case buttons.VolumeUp:
 			p.Adjust(1)
@@ -601,6 +627,7 @@ func build() *Player {
 	// What the player asks Home Assistant to convert to changes only while nothing is connected
 	// (component.Between): the setup page reconnects when a reply player is chosen or cleared.
 	component.Between.Listen(func(struct{}) { p.describeFormats(config.Get()) })
+	p.buildSkipButtons()
 	return p
 }
 
@@ -685,8 +712,9 @@ func (p *Player) SetLouderSpeech(on bool) {
 }
 
 func (p *Player) Entities() []esphome.Entity {
-	out := []esphome.Entity{p.mp, p.jack, p.resampling, p.onTurn, p.duck, p.asp, p.bass, p.treble,
-		p.quiet, p.night, p.voiceVol, p.callVol, p.nearMiss, p.haSounds, p.louder, p.clearer, p.sleep.sel}
+	out := []esphome.Entity{p.mp, p.vol, p.jack, p.resampling, p.onTurn, p.duck, p.asp, p.bass, p.treble,
+		p.quiet, p.night, p.voiceVol, p.callVol, p.nearMiss, p.haSounds, p.louder, p.clearer, p.sleep.sel,
+		p.nextTrack, p.previousTrack}
 	// Asked as the entities are listed (once, as the API starts): the mixer if it opens by then,
 	// which leaves out a board that turned out not to have the amplifier, or still may have it.
 	if p.gain != nil && (speaker.GainAvailable() || speaker.GainPossible()) {
@@ -928,13 +956,10 @@ func (p *Player) command(c esphome.MediaCommand) {
 	case esphome.MediaPlayerUnmute:
 		p.Mute(false)
 	case esphome.MediaPlayerStop:
-		// Stop is what people say to a speaker to make it quiet, and what Home Assistant sends for it:
-		// kept as a pause, so the screen still shows what was playing and play picks it up again. A
-		// track left stopped that long is really over. A track somebody else is playing is theirs to
-		// stop, so the remote is asked to pause it instead.
-		//
-		// With nothing of its own playing or paused there is nothing to keep, and it is a stop like one
-		// here: what would start something again in a moment (a dropped station's put-back) is told.
+		// A remote's track (Music Assistant over Sendspin), or one already held for it, is paused rather
+		// than dropped so the server keeps its queue and play picks it up again. Everything else - a
+		// station, a stream Home Assistant sent with play_media, or a received track - ends back to idle,
+		// just like Done on the screen (#847).
 		//
 		// Counted (StopCount) only when there was music to stop: a stop sent to a room with nothing
 		// playing, as an automation stopping every speaker does, is not somebody stopping the music a page
@@ -942,16 +967,17 @@ func (p *Player) command(c esphome.MediaCommand) {
 		if p.somethingToStop() {
 			p.stops.Add(1)
 		}
-		if playing, paused := p.stream.Playing(); !playing && !paused {
-			p.OnStop.Emit(struct{}{})
+		if _, _, _, held := p.Held(); p.remoteIsTheTrack() || held {
+			p.fromHA(TransportPause)
+			n := p.stoppedAt.Add(1)
+			time.AfterFunc(stoppedFor, func() {
+				if _, paused := p.stream.Playing(); paused && p.stoppedAt.Load() == n {
+					p.stream.Stop()
+				}
+			})
+			break
 		}
-		p.fromHA(TransportPause)
-		n := p.stoppedAt.Add(1)
-		time.AfterFunc(stoppedFor, func() {
-			if _, paused := p.stream.Playing(); paused && p.stoppedAt.Load() == n {
-				p.stream.Stop()
-			}
-		})
+		p.Stop()
 	case esphome.MediaPlayerPause:
 		p.fromHA(TransportPause)
 	case esphome.MediaPlayerPlay:
@@ -1243,8 +1269,9 @@ func (p *Player) somethingToStop() bool {
 // counts as a stop (StopCount) as the Stop buttons do. Stop itself does not: DLNA and a replaced track
 // use it too.
 func (p *Player) StopByUser() {
-	p.stops.Add(1)
-	p.Stop()
+	// The way the screen's Stop goes (Transport), so a remote carrying the music (Music Assistant over
+	// Sendspin) is asked to stop too, not only this player's stream; it counts the stop itself.
+	p.Transport(TransportStop)
 }
 
 // StopCount is a count of definite stops of the music here, for whatever holds a page up for music on
@@ -1902,14 +1929,36 @@ func (p *Player) Receiving() string { return p.stream.Receiving() }
 // the one loaded now (Stream.Heard).
 func (p *Player) Heard(name string) (time.Duration, bool) { return p.stream.Heard(name) }
 
-// receivedTrack is a receiver's song, and the received track it is about.
-type receivedTrack struct{ From, Title, Artist, Album string }
+// receivedTrack is a receiver's song, the display name for its source when it gave one (Source), and
+// the received track it is about (From).
+type receivedTrack struct{ From, Source, Title, Artist, Album string }
 
 // SetReceivedTrack takes what a receiver says it is playing, for the received track named from. An
 // empty title means it names nothing now.
 func (p *Player) SetReceivedTrack(from, title, artist, album string) {
-	p.recvTrack.Store(receivedTrack{From: from, Title: title, Artist: artist, Album: album})
+	p.SetReceivedTrackAs(from, "", title, artist, album)
+}
+
+// SetReceivedTrackAs is SetReceivedTrack with source naming what Now Playing and Home Assistant's
+// now_playing_source sensor call the sender (for example techo5:source="Plex" over DLNA), while
+// Receiving() keeps from as the receiver's identity.
+func (p *Player) SetReceivedTrackAs(from, source, title, artist, album string) {
+	p.recvTrack.Store(receivedTrack{From: from, Source: source, Title: title, Artist: artist, Album: album})
 	p.refresh()
+}
+
+// ReceivedSource is the display name the receiver playing now gave for its source, or from when none
+// was given; empty when nothing is being received.
+func (p *Player) ReceivedSource() string {
+	from := p.Receiving()
+	if from == "" {
+		return ""
+	}
+	t, _ := p.recvTrack.Load().(receivedTrack)
+	if t.From == from && t.Source != "" {
+		return t.Source
+	}
+	return from
 }
 
 // ReceivedTrack is what the receiver playing now said it is playing, if anything: only while its own
@@ -1979,6 +2028,9 @@ func (p *Player) apply(step int, tell bool) int {
 	p.step.Store(int32(step))
 
 	p.mp.SetVolume(float32(step) / VolumeSteps)
+	if p.vol != nil {
+		p.vol.Set(float32(step))
+	}
 	// Muted, the level moves but the speaker stays silent: Home Assistant still says muted, and only
 	// an unmute makes it audible again, at whatever level it has reached by then.
 	p.toSpeaker()
@@ -2059,6 +2111,18 @@ func (p *Player) Adjust(delta int) {
 func (p *Player) show(step int) {
 	frame := led.Volume(float64(step) / VolumeSteps)
 	led.Get().Claim(led.PriorityNotice).PaintFor(frame, volumeFlash)
+}
+
+// endRepeat is whether e is a held volume button repeating past the end of the range, where a step
+// changes nothing: it is let go by, so the hold goes quiet at the top or the bottom rather than chiming,
+// telling Home Assistant and flashing the ring five times a second until it lifts. The press itself
+// still chimes there once, as a tap does, so the end is heard. The settings screen's held + and − stop
+// the same way.
+func endRepeat(e buttons.Event, step int) bool {
+	if e.Kind != buttons.Repeat {
+		return false
+	}
+	return (e.Name == buttons.VolumeUp && step >= VolumeSteps) || (e.Name == buttons.VolumeDown && step <= 0)
 }
 
 // Volume is the current level in steps, 0..VolumeSteps.

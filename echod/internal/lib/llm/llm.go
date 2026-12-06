@@ -18,11 +18,12 @@ import (
 
 // Message is one entry in the conversation.
 type Message struct {
-	Role       string     `json:"role"` // system, user, assistant, tool
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	Name       string     `json:"name,omitempty"`
+	Role         string          `json:"role"` // system, user, assistant, tool
+	Content      string          `json:"content"`
+	ToolCalls    []ToolCall      `json:"tool_calls,omitempty"`
+	ToolCallID   string          `json:"tool_call_id,omitempty"`
+	Name         string          `json:"name,omitempty"`
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
 // ToolCall is the model asking for one of the tools.
@@ -33,6 +34,9 @@ type ToolCall struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"` // JSON, as the model wrote it
 	} `json:"function"`
+	// ExtraContent keeps provider metadata (such as Gemini's thought_signature) that must be sent
+	// back unchanged on subsequent tool-result turns.
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
 // Tool is something the model may call: a name, what it is for, and its arguments as JSON Schema.
@@ -174,7 +178,18 @@ func (c *Client) post(ctx context.Context, req map[string]any) (Message, int, er
 	}
 	m := out.Choices[0].Message
 	m.Role = "assistant"
+	m.ExtraContent = clearNullRaw(m.ExtraContent)
+	for i := range m.ToolCalls {
+		m.ToolCalls[i].ExtraContent = clearNullRaw(m.ToolCalls[i].ExtraContent)
+	}
 	return m, resp.StatusCode, nil
+}
+
+func clearNullRaw(raw json.RawMessage) json.RawMessage {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil
+	}
+	return raw
 }
 
 // endpoint is the chat address for a base. A base given as just the server (http://host:8080), as

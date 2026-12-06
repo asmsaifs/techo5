@@ -59,6 +59,9 @@ func (d *Display) openCalendar(agenda bool) bool {
 	if !calendarsShown() {
 		return false
 	}
+	// An event added or removed a moment ago is on the page that is opened now, not up to a quarter of
+	// an hour later (#899): a copy over a minute old is read again.
+	home.Get().FreshenCalendar()
 	now := time.Now()
 	d.mu.Lock()
 	d.calUntil, d.calMonth, d.calDay, d.calDetail = now.Add(calendarShow), firstOfMonth(now), time.Time{}, nil
@@ -310,11 +313,12 @@ func (d *Display) calendarGesture(g touch.Gesture) {
 			d.calScroll = d.calKept // back where the agenda was
 		}
 	case calMonthView:
-		if week {
-			d.calMonth = firstOfMonth(d.calDay)
-		} else {
-			d.calMonth = firstOfMonth(now)
+		// Today's month when today is in the week shown (or from the agenda or day), else that week's.
+		anchor := now
+		if week && (daysBetween(d.calDay, now) < 0 || daysBetween(d.calDay, now) >= 7) {
+			anchor = d.calDay
 		}
+		d.calMonth = firstOfMonth(anchor)
 		d.calAgenda, d.calWeek, d.calFromWeek, d.calDay, d.calScroll = false, false, false, time.Time{}, 0
 	case calViewWeek:
 		// The week holding today when today is in the month shown, else the month's first week.

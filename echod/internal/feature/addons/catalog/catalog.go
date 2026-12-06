@@ -49,11 +49,18 @@ const (
 )
 
 // Features are what a format 2 version can require that this build knows: "files", the extra files a
-// version brings (Version.Files), "api1", the add-on API's first level (Version.API, pkg/addonapi), and
-// "screen1", its screen (the screen capability). A version that requires anything else is for a newer
-// TECHO5, and is skipped. Each feature here is a field a version may use only when it requires the
+// version brings (Version.Files), "api1", the add-on API's first level (Version.API, pkg/addonapi),
+// "screen1", its screen (the screen capability), "voice1", stage 3: its voice (the voice.events and
+// voice.transcripts capabilities) and Home Assistant reads and calls (ha.read and ha.call), and
+// "hold1", holding the screen (screen.hold), "turn1", a look for the turn screen (turn.style),
+// "turn2", turn2 pack fields beside turn.style (heading, words, font, pack fps), and
+// "device1", stage 4: the buttons, the device's state and its alarms (buttons, device.state,
+// alarms.read), which a version with voice.events may also require for the turn and near_miss events,
+// and "page1", the page's options: the whole screen (screen.full) and no tile in the drawer ("drawer":
+// false). A version that
+// requires anything else is for a newer TECHO5, and is skipped. Each feature here is a field a version may use only when it requires the
 // feature: a device before stage 2 does not know the screen capability, and would refuse the catalog.
-var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1}
+var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1, addonapi.LevelHold1, addonapi.LevelPanel1, addonapi.LevelTmp1, addonapi.LevelTurn1, addonapi.LevelTurn2, addonapi.LevelLibrary1, addonapi.LevelDevice1, addonapi.LevelPage1}
 
 // Catalog is the whole file.
 type Catalog struct {
@@ -139,7 +146,13 @@ type Version struct {
 	Ports    []Port `json:"ports"`
 	Root     bool   `json:"root"`
 	MemoryMB int    `json:"memory_mb"`
+	TmpMB    int    `json:"tmp_mb,omitempty"`
 	DiskMB   int    `json:"disk_mb"`
+
+	// Drawer false leaves the add-on's tile out of the drawer's Add-ons tab, as its addon.json says
+	// (requires "page1"; Manifest.Drawer). A reviewer lets it through only for a page that is brought
+	// up by a command or an event, never one meant to be opened by hand.
+	Drawer *bool `json:"drawer,omitempty"`
 
 	// API is the add-on API level the version speaks, as its addon.json says (requires "api1"), and
 	// Capabilities what it uses of it, each a line on the consent screen. Commands are the names of the
@@ -149,6 +162,15 @@ type Version struct {
 	Capabilities []string `json:"capabilities,omitempty"`
 	Commands     []string `json:"commands,omitempty"`
 	Entities     []string `json:"entities,omitempty"`
+
+	// HARead and HACall are what it reads from Home Assistant and the actions it may call there, as its
+	// addon.json lists them (requires "voice1"), each named on the consent screen.
+	HARead []string `json:"ha_read,omitempty"`
+	HACall []string `json:"ha_call,omitempty"`
+
+	// Libraries are the library folders it asks for, as its addon.json lists them (requires
+	// "library1"), each named with what it is for on the consent screen.
+	Libraries []addonapi.LibraryUse `json:"libraries,omitempty"`
 
 	// Icon is the add-on's mark on the device's screen (its tile under the Add-ons tab, its item on the
 	// Spot's dial, its page's name bar and its card's label), a Material Design Icons name as Home
@@ -181,6 +203,7 @@ type File struct {
 const (
 	MaxFiles   = 8
 	MaxFilesMB = 128
+	MaxTmpMB   = 256
 )
 
 // fileNamePattern is an extra file's name: a plain file name of letters, digits, dots, dashes,
@@ -586,9 +609,25 @@ func (v Version) valid(id string, format int) error {
 	if _, dot := v.MinTECHO5["dot"]; dot && slices.Contains(v.Capabilities, addonapi.CapScreen) {
 		return fmt.Errorf("catalog: %s uses the screen capability, and names the dot, which has no screen", what)
 	}
+	// A Dot serves no network libraries (addonhost): a version that uses library.read is not for it,
+	// and its owner would be asked to agree to folders the device never mounts.
+	if _, dot := v.MinTECHO5["dot"]; dot && slices.Contains(v.Capabilities, addonapi.CapLibraryRead) {
+		return fmt.Errorf("catalog: %s uses the %s capability, and names the dot, which has no libraries", what, addonapi.CapLibraryRead)
+	}
+	// The Skylight Calendar 15 has no volume buttons in TECHO5's device tree, so there would be no
+	// button escape on the device if Home Assistant were down while the setup page is off.
+	if slices.Contains(v.Boards, "skylight") && slices.Contains(v.Capabilities, addonapi.CapScreenHold) {
+		return fmt.Errorf("catalog: %s uses the %s capability, and names the skylight, which has no volume buttons to release a held screen", what, addonapi.CapScreenHold)
+	}
 	switch {
 	case v.MemoryMB <= 0:
 		return fmt.Errorf("catalog: %s gives no memory use", what)
+	case v.TmpMB < 0 || v.TmpMB > MaxTmpMB:
+		return fmt.Errorf("catalog: %s gives tmp_mb %d, not between 0 and %d", what, v.TmpMB, MaxTmpMB)
+	case v.TmpMB > 0 && v.Root:
+		return fmt.Errorf("catalog: %s runs as root and sets tmp_mb", what)
+	case Hidden(v.Drawer) && !slices.Contains(v.Capabilities, addonapi.CapScreen):
+		return fmt.Errorf(`catalog: %s says "drawer": false, and has no page (the screen capability)`, what)
 	case v.DiskMB <= 0:
 		return fmt.Errorf("catalog: %s gives no disk use", what)
 	}
@@ -607,7 +646,48 @@ func (v Version) uses() []string {
 	if slices.Contains(v.Capabilities, addonapi.CapScreen) || v.Icon != "" {
 		f = append(f, addonapi.LevelScreen1)
 	}
+	if slices.Contains(v.Capabilities, addonapi.CapVoiceEvents) || slices.Contains(v.Capabilities, addonapi.CapVoiceTranscripts) ||
+		slices.Contains(v.Capabilities, addonapi.CapHARead) || slices.Contains(v.Capabilities, addonapi.CapHACall) ||
+		len(v.HARead) > 0 || len(v.HACall) > 0 {
+		f = append(f, addonapi.LevelVoice1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapScreenHold) {
+		f = append(f, addonapi.LevelHold1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapPanel) {
+		f = append(f, addonapi.LevelPanel1)
+	}
+	if v.TmpMB > 0 {
+		f = append(f, addonapi.LevelTmp1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapTurnStyle) {
+		f = append(f, addonapi.LevelTurn1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapScreenFull) || Hidden(v.Drawer) {
+		f = append(f, addonapi.LevelPage1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapLibraryRead) || len(v.Libraries) > 0 {
+		f = append(f, addonapi.LevelLibrary1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapButtons) || slices.Contains(v.Capabilities, addonapi.CapDeviceState) ||
+		slices.Contains(v.Capabilities, addonapi.CapAlarmsRead) {
+		f = append(f, addonapi.LevelDevice1)
+	}
 	return f
+}
+
+// mayRequire is whether the version may require f without a field of its own that uses it: device1
+// beside voice.events (for stage 4's turn and near_miss events, which come with voice.events and no
+// capability of their own), and turn2 beside turn.style (for a look whose runtime turn.pack relies on
+// turn2 fields, which the catalog cannot infer).
+func (v Version) mayRequire(f string) bool {
+	switch f {
+	case addonapi.LevelDevice1:
+		return slices.Contains(v.Capabilities, addonapi.CapVoiceEvents)
+	case addonapi.LevelTurn2:
+		return slices.Contains(v.Capabilities, addonapi.CapTurnStyle)
+	}
+	return false
 }
 
 // ValidIcon reports whether name is an icon this build can draw as an add-on's mark: spelled as the
@@ -675,7 +755,8 @@ var refPattern = regexp.MustCompile(`^[a-z_]+\.[a-z][a-z0-9_]{0,31}$`)
 // validAPI checks what a version lists of the add-on API, as its manifest's validAPI does: the level,
 // the capabilities, and the commands and entities there exactly when their capabilities are.
 func (v Version) validAPI() error {
-	declares := len(v.Capabilities) > 0 || len(v.Commands) > 0 || len(v.Entities) > 0
+	declares := len(v.Capabilities) > 0 || len(v.Commands) > 0 || len(v.Entities) > 0 || len(v.HARead) > 0 || len(v.HACall) > 0 ||
+		len(v.Libraries) > 0
 	switch {
 	case v.API == 0 && declares:
 		return errors.New("it lists capabilities, commands or entities without an api level")
@@ -699,6 +780,21 @@ func (v Version) validAPI() error {
 		return fmt.Errorf("it lists %d commands, more than %d", len(v.Commands), addonapi.MaxCommands)
 	case len(v.Entities) > addonapi.MaxEntities:
 		return fmt.Errorf("it lists %d entities, more than %d", len(v.Entities), addonapi.MaxEntities)
+	case has(addonapi.CapHARead) != (len(v.HARead) > 0):
+		return errors.New("ha_read is listed with the ha.read capability, and only with it")
+	case has(addonapi.CapHACall) != (len(v.HACall) > 0):
+		return errors.New("ha_call is listed with the ha.call capability, and only with it")
+	case has(addonapi.CapLibraryRead) != (len(v.Libraries) > 0):
+		return errors.New("libraries are listed with the library.read capability, and only with it")
+	}
+	if err := addonapi.ValidLibraryUses(v.Libraries); err != nil {
+		return err
+	}
+	if err := addonapi.ValidHARead(v.HARead); err != nil {
+		return err
+	}
+	if err := addonapi.ValidHACall(v.HACall); err != nil {
+		return err
 	}
 	for i, c := range v.Commands {
 		if !addonapi.ValidName(c) || slices.Contains(v.Commands[:i], c) {
@@ -710,6 +806,11 @@ func (v Version) validAPI() error {
 		if !refPattern.MatchString(e) || !slices.Contains(addonapi.EntityDomains, domain) || slices.Contains(v.Entities[:i], e) {
 			return fmt.Errorf("the entity %q is not domain.id of a domain an add-on may have, or is listed twice", e)
 		}
+	}
+	if has(addonapi.CapScreenHold) && len(v.Commands) == 0 && !slices.ContainsFunc(v.Entities, func(e string) bool {
+		return strings.HasPrefix(e, addonapi.DomainSwitch+".")
+	}) {
+		return fmt.Errorf("%s needs a command or a switch entity, so Home Assistant can turn it on and off", addonapi.CapScreenHold)
 	}
 	return nil
 }
@@ -736,7 +837,7 @@ func (v Version) validRequires(what string, format int) error {
 			return fmt.Errorf("catalog: %s requires %q, which this build does not know (%s)", what, f, strings.Join(Features, ", "))
 		case slices.Contains(v.Requires[:i], f):
 			return fmt.Errorf("catalog: %s requires %s twice", what, f)
-		case !slices.Contains(uses, f):
+		case !slices.Contains(uses, f) && !v.mayRequire(f):
 			return fmt.Errorf("catalog: %s requires %s but does not use it, which would keep it from older devices for nothing", what, f)
 		}
 	}
@@ -886,6 +987,9 @@ func (v Version) RunsOn(d Device) (bool, string) {
 	if len(v.Boards) > 0 && !slices.Contains(v.Boards, d.Board) {
 		return false, "not made for this model"
 	}
+	if d.Board == "skylight" && slices.Contains(v.Capabilities, addonapi.CapScreenHold) {
+		return false, "holds the screen, and the Skylight Calendar 15 has no volume buttons to release it"
+	}
 	if _, ok := v.Binaries[d.Arch]; !ok {
 		return false, "no build of it for this device's processor (" + d.Arch + ")"
 	}
@@ -956,6 +1060,11 @@ type Asks struct {
 	Capabilities []string  `json:"capabilities,omitempty"`
 	Commands     []string  `json:"commands,omitempty"`
 	Entities     []string  `json:"entities,omitempty"`
+	HARead       []string  `json:"ha_read,omitempty"`
+	HACall       []string  `json:"ha_call,omitempty"`
+	// Libraries are the library folders' uses, as "id: what it is for"; a new or changed use asks
+	// again.
+	Libraries []string `json:"libraries,omitempty"`
 }
 
 // FilePin is an extra file as it was agreed to.
@@ -967,7 +1076,11 @@ type FilePin struct {
 // Asks is what this version asks of a device of the architecture arch.
 func (v Version) Asks(arch string) Asks {
 	a := Asks{Ports: slices.Clone(v.Ports), Root: v.Root, Capabilities: slices.Clone(v.Capabilities),
-		Commands: slices.Clone(v.Commands), Entities: slices.Clone(v.Entities)}
+		Commands: slices.Clone(v.Commands), Entities: slices.Clone(v.Entities),
+		HARead: slices.Clone(v.HARead), HACall: slices.Clone(v.HACall)}
+	for _, u := range v.Libraries {
+		a.Libraries = append(a.Libraries, u.ID+": "+u.For)
+	}
 	for _, f := range v.FilesFor(arch) {
 		a.Files = append(a.Files, FilePin{Name: f.Name, SHA256: f.SHA256})
 	}
@@ -1016,6 +1129,21 @@ func (a Asks) More(before Asks) []string {
 	for _, e := range a.Entities {
 		if !slices.Contains(before.Entities, e) {
 			more = append(more, "the entity "+e)
+		}
+	}
+	for _, r := range a.HARead {
+		if !slices.Contains(before.HARead, r) {
+			more = append(more, "reading "+r+" from Home Assistant")
+		}
+	}
+	for _, c := range a.HACall {
+		if !slices.Contains(before.HACall, c) {
+			more = append(more, "the Home Assistant action "+c)
+		}
+	}
+	for _, l := range a.Libraries {
+		if !slices.Contains(before.Libraries, l) {
+			more = append(more, "a library folder for "+l)
 		}
 	}
 	return more

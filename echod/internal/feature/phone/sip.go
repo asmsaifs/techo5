@@ -35,6 +35,7 @@ type line struct {
 	prov *provider
 	tran string // "tls" or "udp"
 	port int
+	door *door // a plain line's way in through the firewall for its server's calls (door.go)
 }
 
 // providerCiphers are what the TLS connection to the provider may use. VoIP.ms offers only RSA key
@@ -62,7 +63,7 @@ func open(ctx context.Context, acct Account, fromLocal bool, incoming func(*diag
 	l.host, l.port = acct.hostPort(def)
 	l.prov = newProvider(l.host)
 
-	host, err := localAddr(l.host)
+	host, server, err := localAddr(l.host)
 	if err != nil {
 		return nil, err
 	}
@@ -87,6 +88,12 @@ func open(ctx context.Context, acct Account, fromLocal bool, incoming func(*diag
 	l.ua = ua
 
 	tr := diago.Transport{Transport: l.tran, BindHost: host}
+	if acct.Plain {
+		// The port is picked here rather than left to the kernel in diago: diago's ready callback
+		// returns before sipgo records an ephemeral port, so read after ServeBackground it was at times
+		// still 0, and the door (door.go) never opened (the release review of #849).
+		tr.BindPort = freeUDPPort(host)
+	}
 	if !acct.Plain {
 		// Calls arrive over the connection the registration keeps open, so nothing ever connects to
 		// this listener; diago still starts one, and a TLS listener cannot start without a
@@ -101,9 +108,9 @@ func open(ctx context.Context, acct Account, fromLocal bool, incoming func(*diag
 	}
 
 	// The listener is on the home network, so anything there can send it an INVITE. An Echo's firewall
-	// lets in only the provider's side of the registration; a panel has no firewall of its own, so on a
-	// panel the check is made here (checkCallSource): a call is only rung for when it came from the
-	// provider.
+	// lets in only the provider: the registration's own connection, and for a plain line its door
+	// (door.go); a panel has no firewall of its own, so on a panel the check is made here
+	// (checkCallSource): a call is only rung for when it came from the provider.
 	offered := func(d *diago.DialogServerSession) {
 		from := d.InviteRequest.MessageData.Source()
 		if !l.prov.admits(from) {
@@ -120,10 +127,33 @@ func open(ctx context.Context, acct Account, fromLocal bool, incoming func(*diag
 		ua.Close()
 		return nil, fmt.Errorf("phone: listening: %w", err)
 	}
+	if acct.Plain {
+		if tr.BindPort == 0 {
+			slog.Warn("phone: no free port was found for the plain line's listener; its calls may not get through the firewall")
+		}
+		l.door = openDoor(server, tr.BindPort)
+	}
 	return l, nil
 }
 
-func (l *line) close() { l.ua.Close() }
+// freeUDPPort is a UDP port free on host, found by binding one and letting it go, or 0 (the kernel then
+// picks one in diago, unknown to the door).
+func freeUDPPort(host string) int {
+	c, err := net.ListenPacket("udp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return 0
+	}
+	defer c.Close()
+	if a, ok := c.LocalAddr().(*net.UDPAddr); ok {
+		return a.Port
+	}
+	return 0
+}
+
+func (l *line) close() {
+	l.door.close()
+	l.ua.Close()
+}
 
 func (l *line) uri(user string) (sip.Uri, error) {
 	var u sip.Uri
@@ -160,14 +190,17 @@ func (l *line) register(ctx context.Context, registered func()) error {
 	if err != nil {
 		return err
 	}
-	// RetryInterval is also how often diago registers again, which the firewalls rely on: a call to a
-	// UDP account arrives on the registration's own conntrack entry, which lapses after three minutes.
+	// RetryInterval is also how often diago registers again. On the first registration a plain line's
+	// door is checked and put back if it has gone (door.keep).
 	return l.dg.Register(ctx, u, diago.RegisterOptions{
 		Username:      l.acct.Username,
 		Password:      l.acct.Password,
 		Expiry:        registerFor,
 		RetryInterval: 30 * time.Second,
-		OnRegistered:  registered,
+		OnRegistered: func() {
+			l.door.keep()
+			registered()
+		},
 	})
 }
 
@@ -264,14 +297,14 @@ func mediaAddress(sdp []byte) []byte {
 
 // localAddr is the address this device reaches the provider from, which is what goes into the call's
 // media description. The provider sees past it (the home router's address), but it has to be one the
-// device really has.
-func localAddr(server string) (string, error) {
-	c, err := net.Dial("udp", net.JoinHostPort(server, "5060"))
+// device really has. server is the provider's address it is reached at.
+func localAddr(provider string) (host string, server net.IP, err error) {
+	c, err := net.Dial("udp", net.JoinHostPort(provider, "5060"))
 	if err != nil {
-		return "", fmt.Errorf("phone: reaching %s: %w", server, err)
+		return "", nil, fmt.Errorf("phone: reaching %s: %w", provider, err)
 	}
 	defer c.Close()
-	return c.LocalAddr().(*net.UDPAddr).IP.String(), nil
+	return c.LocalAddr().(*net.UDPAddr).IP.String(), c.RemoteAddr().(*net.UDPAddr).IP, nil
 }
 
 // providerLookup bounds the lookup of the provider's addresses when a call comes in.

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/HuskerMinion/techo5/echod/internal/update"
+	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 )
 
 // mealsVersion is a version that speaks the add-on API, as Meals (#720) would be listed.
@@ -151,6 +152,46 @@ func TestAScreenVersion(t *testing.T) {
 	}
 }
 
+// Libraries are served only on screen devices, so a version with library.read may not name the Dot;
+// turn.style stays allowed on the Dot because it supplies the ring look there.
+func TestALibraryVersionRefusesDot(t *testing.T) {
+	lib := func(v *Version) {
+		v.Capabilities = append(v.Capabilities, addonapi.CapLibraryRead)
+		v.Requires = append(v.Requires, addonapi.LevelLibrary1)
+		v.Libraries = []addonapi.LibraryUse{{ID: "photos", For: "photo frame"}}
+		v.MinTECHO5["spot"] = "v1.7.0"
+	}
+	c := valid()
+	a := meals()
+	lib(&a.Versions[0])
+	c.Addons = append(c.Addons, a)
+	b, _ := json.Marshal(c)
+	if _, err := ParseKnown(b); err != nil {
+		t.Fatalf("library.read on show and spot: %v", err)
+	}
+
+	cDot := valid()
+	aDot := meals()
+	lib(&aDot.Versions[0])
+	aDot.Versions[0].MinTECHO5["dot"] = "v1.7.0"
+	cDot.Addons = append(cDot.Addons, aDot)
+	bDot, _ := json.Marshal(cDot)
+	if _, err := ParseKnown(bDot); err == nil {
+		t.Error("library.read naming dot: taken")
+	}
+
+	cTurn := valid()
+	aTurn := meals()
+	aTurn.Versions[0].Capabilities = append(aTurn.Versions[0].Capabilities, addonapi.CapTurnStyle)
+	aTurn.Versions[0].Requires = append(aTurn.Versions[0].Requires, addonapi.LevelTurn1)
+	aTurn.Versions[0].MinTECHO5["dot"] = "v1.7.0"
+	cTurn.Addons = append(cTurn.Addons, aTurn)
+	bTurn, _ := json.Marshal(cTurn)
+	if _, err := ParseKnown(bTurn); err != nil {
+		t.Errorf("turn.style on dot: %v", err)
+	}
+}
+
 func TestAnAPIManifest(t *testing.T) {
 	m, err := ParseManifest([]byte(mealsManifest))
 	if err != nil {
@@ -175,7 +216,7 @@ func TestAnAPIManifest(t *testing.T) {
 		"no api":           strings.Replace(mealsManifest, `"api":1,`, ``, 1),
 		"api 2":            strings.Replace(mealsManifest, `"api":1`, `"api":2`, 1),
 		"root":             strings.Replace(mealsManifest, `"root":false`, `"root":true`, 1),
-		"unknown cap":      strings.Replace(mealsManifest, `"commands","speak"`, `"commands","ha.call"`, 1),
+		"unknown cap":      strings.Replace(mealsManifest, `"commands","speak"`, `"commands","telepathy"`, 1),
 		"settings, no cap": strings.Replace(mealsManifest, `"settings","entities"]`, `"entities"]`, 1),
 		"bad arg":          strings.Replace(mealsManifest, `"type":"string","max":64`, `"type":"list"`, 1),
 		"unknown key":      strings.Replace(mealsManifest, `"text":true`, `"text":true,"color":"red"`, 1),
@@ -361,5 +402,337 @@ func TestANameIsPublishable(t *testing.T) {
 		if err := c.Publishable(); err == nil {
 			t.Errorf("%q is publishable", name)
 		}
+	}
+}
+
+// The voice is stage 3: a version with voice.events, or voice.transcripts beside it, requires voice1, so
+// a device before it skips the version; transcripts never come without the voice events; and a Dot,
+// which has a voice, may have it.
+func TestAVoiceVersion(t *testing.T) {
+	voice := func(caps ...string) func(v *Version) {
+		return func(v *Version) {
+			v.Capabilities = append(v.Capabilities, caps...)
+			v.Requires = append(v.Requires, "voice1")
+			v.MinTECHO5["dot"] = "v1.7.0"
+		}
+	}
+	for _, caps := range [][]string{{"voice.events"}, {"voice.events", "voice.transcripts"}} {
+		c := valid()
+		a := meals()
+		voice(caps...)(&a.Versions[0])
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		if _, err := ParseKnown(b); err != nil {
+			t.Fatalf("%v: %v", caps, err)
+		}
+		// A device before stage 3 skips it, rather than refusing the catalog.
+		was := Features
+		Features = []string{"files", "api1", "screen1"}
+		got, err := Parse(b)
+		Features = was
+		if err != nil {
+			t.Fatalf("%v: refused where voice1 is unknown: %v", caps, err)
+		}
+		if a, _ := got.Find("meals"); !a.NeedsNewer() {
+			t.Errorf("%v: read where voice1 is unknown as %+v", caps, a)
+		}
+	}
+	for name, change := range map[string]func(v *Version){
+		"no voice1":           func(v *Version) { v.Requires = []string{"api1"} },
+		"voice1, no voice":    func(v *Version) { v.Capabilities = v.Capabilities[:len(v.Capabilities)-1] },
+		"transcripts alone":   func(v *Version) { v.Capabilities[len(v.Capabilities)-1] = "voice.transcripts" },
+		"voice1 without api1": func(v *Version) { v.Requires = []string{"voice1"} },
+		"transcripts twice":   func(v *Version) { v.Capabilities = append(v.Capabilities, "voice.transcripts", "voice.transcripts") },
+	} {
+		c := valid()
+		a := meals()
+		voice("voice.events")(&a.Versions[0])
+		change(&a.Versions[0])
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		if _, err := ParseKnown(b); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+	// A manifest is held to the same.
+	m := strings.Replace(mealsManifest, `"entities"],`, `"entities","voice.transcripts"],`, 1)
+	if _, err := ParseManifest([]byte(m)); err == nil || !strings.Contains(err.Error(), "voice.events") {
+		t.Errorf("a manifest with transcripts alone: %v", err)
+	}
+	m = strings.Replace(mealsManifest, `"entities"],`, `"entities","voice.events","voice.transcripts"],`, 1)
+	if _, err := ParseManifest([]byte(m)); err != nil {
+		t.Errorf("a manifest with the voice: %v", err)
+	}
+}
+
+// Holding the screen requires hold1 alongside screen1 and api1, is skipped by older builds, is refused
+// on a Dot, and requires screen plus a command or a switch entity so Home Assistant can turn it on and off.
+func TestAScreenHoldVersion(t *testing.T) {
+	hold := func(v *Version) {
+		v.Capabilities = append(v.Capabilities, "screen", "screen.hold")
+		v.Requires = append(v.Requires, "screen1", "hold1")
+		v.MinTECHO5["spot"] = "v1.7.0"
+	}
+	c := valid()
+	a := meals()
+	hold(&a.Versions[0])
+	c.Addons = append(c.Addons, a)
+	b, _ := json.Marshal(c)
+	if _, err := ParseKnown(b); err != nil {
+		t.Fatalf("valid hold version: %v", err)
+	}
+	// A version with a switch entity and no commands is also accepted.
+	cSw := valid()
+	aSw := meals()
+	hold(&aSw.Versions[0])
+	aSw.Versions[0].Capabilities = []string{"entities", "screen", "screen.hold"}
+	aSw.Versions[0].Commands = nil
+	aSw.Versions[0].Entities = []string{"switch.locked"}
+	cSw.Addons = append(cSw.Addons, aSw)
+	bSw, _ := json.Marshal(cSw)
+	if _, err := ParseKnown(bSw); err != nil {
+		t.Fatalf("switch-controlled hold version: %v", err)
+	}
+	// A device before hold1 skips it rather than refusing the catalog.
+	was := Features
+	Features = []string{"files", "api1", "screen1", "voice1"}
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where hold1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where hold1 is unknown as %+v", a)
+	}
+
+	for name, change := range map[string]func(v *Version){
+		"no hold1": func(v *Version) { v.Requires = []string{"api1", "screen1"} },
+		"hold1, no cap": func(v *Version) {
+			v.Capabilities = []string{"commands", "speak", "timers", "settings", "entities", "screen"}
+		},
+		"hold without screen": func(v *Version) {
+			v.Capabilities = []string{"commands", "screen.hold"}
+			v.Entities = nil
+			v.Requires = []string{"api1", "hold1"}
+		},
+		"dot": func(v *Version) { v.MinTECHO5["dot"] = "v1.7.0" },
+		"sensor only": func(v *Version) {
+			v.Capabilities = []string{"entities", "screen", "screen.hold"}
+			v.Commands = nil
+			v.Entities = []string{"sensor.step"}
+		},
+		"button only": func(v *Version) {
+			v.Capabilities = []string{"entities", "screen", "screen.hold"}
+			v.Commands = nil
+			v.Entities = []string{"button.arm"}
+		},
+	} {
+		c := valid()
+		a := meals()
+		hold(&a.Versions[0])
+		change(&a.Versions[0])
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		if _, err := ParseKnown(b); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+
+	// Manifest checks match.
+	m := strings.Replace(mealsManifest, `"entities"],`, `"entities","screen.hold"],`, 1)
+	if _, err := ParseManifest([]byte(m)); err == nil || !strings.Contains(err.Error(), "screen") {
+		t.Errorf("manifest without screen: %v", err)
+	}
+	m = `{"id":"meals","version":"0.1.0","command":["meals"],"ports":[],"root":false,"memory_mb":20,
+	 "api":1,"capabilities":["entities","screen","screen.hold"],
+	 "entities":[{"domain":"sensor","id":"step","name":"Step","text":true}]}`
+	if _, err := ParseManifest([]byte(m)); err == nil || !strings.Contains(err.Error(), "switch") {
+		t.Errorf("manifest with sensor only: %v", err)
+	}
+	m = strings.Replace(mealsManifest, `"entities"],`, `"entities","screen","screen.hold"],`, 1)
+	if _, err := ParseManifest([]byte(m)); err != nil {
+		t.Errorf("valid hold manifest: %v", err)
+	}
+}
+
+// Stage 4: a version with buttons, device.state or alarms.read requires device1; one with voice.events
+// may require it for the turn and near_miss events; any other may not; and a device that does not know
+// device1 skips the version.
+func TestADevice1Version(t *testing.T) {
+	parse := func(change func(v *Version)) error {
+		c := valid()
+		a := meals()
+		change(&a.Versions[0])
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		_, err := ParseKnown(b)
+		return err
+	}
+	for _, cap := range []string{addonapi.CapButtons, addonapi.CapDeviceState, addonapi.CapAlarmsRead} {
+		if err := parse(func(v *Version) {
+			v.Capabilities = append(v.Capabilities, cap)
+			v.Requires = append(v.Requires, addonapi.LevelDevice1)
+		}); err != nil {
+			t.Errorf("%s with device1: %v", cap, err)
+		}
+		if err := parse(func(v *Version) { v.Capabilities = append(v.Capabilities, cap) }); err == nil {
+			t.Errorf("%s without device1: taken", cap)
+		}
+	}
+	if err := parse(func(v *Version) {
+		v.Capabilities = append(v.Capabilities, addonapi.CapVoiceEvents)
+		v.Requires = append(v.Requires, addonapi.LevelVoice1, addonapi.LevelDevice1)
+	}); err != nil {
+		t.Errorf("voice.events requiring device1 for its turn events: %v", err)
+	}
+	if err := parse(func(v *Version) { v.Requires = append(v.Requires, addonapi.LevelDevice1) }); err == nil {
+		t.Error("device1 required by a version that uses none of it: taken")
+	}
+
+	c := valid()
+	a := meals()
+	a.Versions[0].Capabilities = append(a.Versions[0].Capabilities, addonapi.CapButtons)
+	a.Versions[0].Requires = append(a.Versions[0].Requires, addonapi.LevelDevice1)
+	c.Addons = append(c.Addons, a)
+	b, _ := json.Marshal(c)
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelDevice1 })
+	defer func() { Features = was }()
+	got, err := Parse(b)
+	if err != nil {
+		t.Fatalf("refused where device1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where device1 is unknown as %+v", a)
+	}
+}
+
+// A version with turn.style may require turn2 for a pack that relies on turn2 fields; a version
+// without turn.style may not; and a device that does not know turn2 skips the version.
+func TestATurn2Version(t *testing.T) {
+	parse := func(change func(v *Version)) error {
+		c := valid()
+		a := meals()
+		change(&a.Versions[0])
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		_, err := ParseKnown(b)
+		return err
+	}
+	if err := parse(func(v *Version) {
+		v.Capabilities = append(v.Capabilities, addonapi.CapTurnStyle)
+		v.Requires = append(v.Requires, addonapi.LevelTurn1, addonapi.LevelTurn2)
+	}); err != nil {
+		t.Errorf("turn.style requiring turn2: %v", err)
+	}
+	if err := parse(func(v *Version) {
+		v.Requires = append(v.Requires, addonapi.LevelTurn2)
+	}); err == nil {
+		t.Error("turn2 required without turn.style: taken")
+	}
+
+	c := valid()
+	a := meals()
+	a.Versions[0].Capabilities = append(a.Versions[0].Capabilities, addonapi.CapTurnStyle)
+	a.Versions[0].Requires = append(a.Versions[0].Requires, addonapi.LevelTurn1, addonapi.LevelTurn2)
+	c.Addons = append(c.Addons, a)
+	b, _ := json.Marshal(c)
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelTurn2 })
+	defer func() { Features = was }()
+	got, err := Parse(b)
+	if err != nil {
+		t.Fatalf("refused where turn2 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where turn2 is unknown as %+v", a)
+	}
+}
+
+// The page's options (page1): a version with screen.full, or with "drawer": false, requires page1 beside
+// screen1; neither goes without the screen capability; a device before page1 skips the version; and its
+// addon.json says the same as its catalog entry.
+func TestAPage1Version(t *testing.T) {
+	no := false
+	parse := func(change func(v *Version)) error {
+		c := valid()
+		a := meals()
+		v := &a.Versions[0]
+		v.Capabilities = append(v.Capabilities, addonapi.CapScreen)
+		v.Requires = append(v.Requires, addonapi.LevelScreen1)
+		change(v)
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		_, err := ParseKnown(b)
+		return err
+	}
+	full := func(v *Version) { v.Capabilities = append(v.Capabilities, addonapi.CapScreenFull) }
+	hidden := func(v *Version) { v.Drawer = &no }
+	for name, change := range map[string]func(*Version){"screen.full": full, "drawer false": hidden} {
+		if err := parse(func(v *Version) { change(v); v.Requires = append(v.Requires, addonapi.LevelPage1) }); err != nil {
+			t.Errorf("%s with page1: %v", name, err)
+		}
+		if err := parse(change); err == nil {
+			t.Errorf("%s without page1: taken", name)
+		}
+	}
+	if err := parse(func(v *Version) { v.Requires = append(v.Requires, addonapi.LevelPage1) }); err == nil {
+		t.Error("page1 required by a version that uses none of it: taken")
+	}
+	yes := true
+	if err := parse(func(v *Version) { v.Drawer = &yes }); err != nil {
+		t.Errorf(`"drawer": true, the default, needing nothing: %v`, err)
+	}
+	if err := parse(func(v *Version) {
+		v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapScreen })
+		v.Requires = []string{addonapi.LevelAPI1, addonapi.LevelPage1}
+		v.Drawer = &no
+	}); err == nil || !strings.Contains(err.Error(), "drawer") {
+		t.Errorf(`"drawer": false without a page: %v`, err)
+	}
+	if err := ValidCapabilities([]string{addonapi.CapCommands, addonapi.CapScreenFull}); err == nil {
+		t.Error("screen.full without screen: taken")
+	}
+	if err := ValidCapabilities([]string{addonapi.CapCommands, addonapi.CapScreen, addonapi.CapScreenFull, addonapi.CapScreenHold}); err == nil {
+		t.Error("screen.full with screen.hold, a page with no way out: taken")
+	}
+
+	// A device before page1 skips it rather than refusing the catalog.
+	c := valid()
+	a := meals()
+	v := &a.Versions[0]
+	v.Capabilities = append(v.Capabilities, addonapi.CapScreen, addonapi.CapScreenFull)
+	v.Requires = append(v.Requires, addonapi.LevelScreen1, addonapi.LevelPage1)
+	c.Addons = append(c.Addons, a)
+	b, _ := json.Marshal(c)
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelPage1 })
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where page1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where page1 is unknown as %+v", a)
+	}
+
+	// addon.json: "drawer": false only with a page, and as the catalog entry says.
+	m := strings.Replace(mealsManifest, `"entities"],`, `"entities"],"drawer":false,`, 1)
+	if _, err := ParseManifest([]byte(m)); err == nil || !strings.Contains(err.Error(), "drawer") {
+		t.Errorf(`manifest "drawer": false without a page: %v`, err)
+	}
+	m = strings.Replace(mealsManifest, `"entities"],`, `"entities","screen"],"drawer":false,`, 1)
+	man, err := ParseManifest([]byte(m))
+	if err != nil {
+		t.Fatalf(`manifest "drawer": false with a page: %v`, err)
+	}
+	mv := mealsVersion("0.1.0")
+	mv.Capabilities = append(mv.Capabilities, addonapi.CapScreen)
+	if err := man.Matches("meals", mv, "arm"); err == nil || !strings.Contains(err.Error(), "drawer") {
+		t.Errorf("manifest hiding its tile against an entry that does not: %v", err)
+	}
+	mv.Drawer = &no
+	if err := man.Matches("meals", mv, "arm"); err != nil && strings.Contains(err.Error(), "drawer") {
+		t.Errorf("manifest and entry agreeing on the drawer: %v", err)
 	}
 }

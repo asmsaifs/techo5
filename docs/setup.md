@@ -120,6 +120,12 @@ it's on (or a short list with it, if another of the device's pages is on too), s
 **Visit**, choose **Ask to be let in**, then press **Let in from Home Assistant**.
 **Done**, at the top of the page, lets go of that browser at once, without waiting for the page to close.
 
+The page is written in the screen's language (**Screen language**, Settings → General), with the same
+translations as the screen, and in English where a language has no words of its own yet or the screen is
+set to *Match all* or *English*. There is no separate language choice on the page, and the browser's
+language doesn't change it. Names and values stay as they are in every language: entity ids, Home
+Assistant's names for the device's entities, network, add-on and product names, file names and addresses.
+
 Passwords, keys and tokens all work one way on the page. A saved one is never shown: its field is
 empty, and the page says whether one is saved. Leave the field empty to keep it, type a new one to
 replace it, and tick **Show** to see what you are typing. Where one can be taken away on its own,
@@ -619,8 +625,10 @@ HTTP.
 
   If Spotify Connect shows up in the Spotify app and connects but skips every track, and the log has
   `error audio key 0 1`, Spotify is refusing librespot (the open-source player behind it) the key to
-  play the track. It happens on some Premium accounts with librespot anywhere, not only on TECHO5, and
-  there is no fix on the device side yet ([#366](https://github.com/HuskerMinion/techo5/issues/366)).
+  play the track. It happens with librespot anywhere, not only on TECHO5, and on any version of it:
+  Spotify has said it is phasing out devices of this kind, and only accounts that have played on one in
+  the past year can keep using them, so there is no fix on the device side
+  ([#366](https://github.com/HuskerMinion/techo5/issues/366), [#875](https://github.com/HuskerMinion/techo5/issues/875)).
   A way around it: Music Assistant's Spotify Connect plugin with Spotify's own Soloist engine, playing
   to the device as a Sendspin player. Choose the Music Assistant device in the Spotify app, and set the
   plugin's **Spotify App volume behavior** to **Synchronize Spotify App volume** for the phone's volume
@@ -776,8 +784,13 @@ HTTP.
   slider (night volume still caps a raise from the phone), unless **Bluetooth sets the volume** is
   off (below). Pause and play on the device, by voice or
   from Home Assistant, reach the phone over Bluetooth, and so do next and previous on the screen of
-  a Show or a Spot; a pause or a play on the phone is followed here, so the song picks up where it
-  was paused whichever side plays it again, for half an hour after the pause. A phone takes the
+  a Show or a Spot and the **Next track** and **Previous track** buttons in Home Assistant (its
+  media player has no next or previous for the device: the ESPHome API has no such command). The
+  buttons skip whatever the device can skip, as the next song word does: a phone's song, an
+  iPhone's over AirPlay, Music Assistant's queue (which may start its next song when nothing plays);
+  with nothing else to skip to they do nothing. A pause
+  or a play on the phone is followed here, so the song picks up where it was paused whichever side
+  plays it again, for half an hour after the pause. A phone takes the
   speaker once it plays: after a second and a half of music, which is not heard, over anything
   playing or paused here (Music Assistant, AirPlay, Spotify Connect, DLNA, the radio, another phone).
   An app that opens the phone's audio without playing anything (a browser does, coming back to the
@@ -852,6 +865,17 @@ HTTP.
   the home_assistant action (address and token).
   On the Spot, a swipe across a followed player's page skips to the next or previous song. **Stop**
   on a followed page puts it away and leaves the other player playing.
+  The speaker button on Now Playing (beside forward on the Show, and on the music strip; beside the
+  picture on the Spot) opens a volume control: on the Show a slider across the foot of the page,
+  which you tap or drag along; on the Spot the ring, turned as for the dial's Volume. On a followed
+  player's page it is that player's volume, named for it and shown as a percentage, sent to Home
+  Assistant as `media_player.volume_set` a few times a second at most while you drag, and the level
+  where you let go always goes. A change made in Home Assistant or the speaker's own app shows on it
+  as it happens, and turning a muted player up unmutes it. Otherwise it is this device's own volume.
+  It goes away after a few seconds untouched, and on the Show on a tap or a swipe off the slider, on
+  the Spot on a tap. A swipe up or down on a followed player's page (with **Swipe for volume** on)
+  also sets that player's volume. A player that takes no volume from Home Assistant leaves both to
+  this device's own, as everywhere else. The volume buttons, the clock and the Spot's menu always set this device's own speaker.
 - **Lyrics** (Show, also a switch in Home Assistant, off by default): the words of the song on Now
   Playing, the line being sung and the next one, in time with the music. They come from
   [LRCLIB](https://lrclib.net), a free lyrics database, so the song's title and artist are sent there.
@@ -1022,7 +1046,11 @@ other Shows don't have the switches.
   from the bottom), *World* (the time here and in other places), *Agenda* (the coming week's
   events beside the time, each day under its heading), *Glow* (soft colors drifting behind the
   time), *Nixie* (each figure glowing orange in a glass tube), *Stack* (the hours over the minutes,
-  large) and *Overlap* (very large figures, each laid a little over the next). Swipe left or right
+  large), *Overlap* (very large figures, each laid a little over the next) and *Weather* (the time
+  and date large on the left, the weather as large on the right with the highest and lowest of the
+  next 24 hours, readable across a room). On the Spot the *Agenda* shows four events at a time
+  (three under a running timer or a missed alarm) and, when more are coming, turns to the next ones
+  every 10 seconds. Swipe left or right
   across the clock for the next style or the one before; its name shows for a moment, and a swipe
   the other way puts the last style back. The night clock keeps its own look. Also in Home Assistant
   and on the setup page's Screen tab.
@@ -1107,7 +1135,8 @@ other Shows don't have the switches.
   **Tap on the clock** is *Nothing*, too.
 - **Swipe for volume**: on by default. Turn it off (setup page, Screen, or the switch in Home
   Assistant) so a swipe up or down on the clock, now playing, the weather or the Bluetooth page leaves
-  the volume alone, for a screen that hands keep brushing. The volume buttons still work, and so do
+  the volume alone (on now playing following another player, that player's volume: see **Now playing
+  follows**), for a screen that hands keep brushing. The volume buttons still work, and so do
   the swipe down from the top for Settings and the swipe up from the bottom for the Deck.
 - **World clock places** (setup page, Screen tab): the World style's places, as time zone
   names with commas between them, like `America/Chicago, Europe/Paris, Asia/Tokyo`. Up to three; the
@@ -1160,8 +1189,8 @@ other Shows don't have the switches.
   Italian, Japanese, Romanian, Spanish, Turkish and Valencian translate the whole screen, settings included, and Dutch
   its labels and buttons. Dutch, Portuguese and Russian write the clock's day and date, the forecast's days, the weather's
   words and the alarm after the date; the rest stays in English, as with *Match all* or *English*.
-  Untranslated messages fall back to English ([how far each language is](translating.md)). It also
-  picks which words the screen listens for. It
+  Untranslated messages fall back to English ([how far each language is](translating.md)). The setup
+  page follows it too. It also picks which words the screen listens for. It
   doesn't change what the assistant understands or says, which is set by Home Assistant's pipeline.
   A device set to Valencian back when that was the only Catalan keeps it: the saved choice moves to
   Valencian's own key once, and the device says once that Catalan can be chosen now.
@@ -1197,16 +1226,24 @@ other Shows don't have the switches.
   to where it will be when the soonest ends. **Corner** is a small badge at the top right, so the
   clock keeps the whole screen. **Banner** is a card for each across the foot. **Big** puts the
   soonest's countdown in place of the clock, with the time of day under it. A finished timer rings
-  the same way in every style.
-- **Subtle mute ring** (Spot, in Home Assistant): the red ring shown while the microphones are muted
-  is drawn thin and in a dimmer red, so it doesn't light up a dark room.
-- **Show Microphone off** (Show, in Home Assistant as `switch.<node>_show_microphone_off`, on at
-  first): while the microphones are muted, a red **Microphone off** pill sits at the top of the screen.
-  Turn the switch off to leave that to the red light on the mute button, which says it already; a lost
-  Wi-Fi or Home Assistant is still shown at the top. The night clock never shows the pill either way.
-  On the 2nd gen Show 8 on TECHO5's kernel, a mute from Home Assistant or the screen doesn't light the
-  red light, so the pill always shows for it ([The microphone mute](install-athena.md#the-microphone-mute)).
-  The Panel app has no mute light, so it always shows it and doesn't have the switch.
+  the same way in every style. A tap on the timers, in any style, opens **Alarms & Timers**, which
+  lists every running timer, those past the "+1" included, each with **Stop**. A timer set by voice is
+  Home Assistant's, and has Stop there when the device has its Home Assistant token (the one the drawn
+  dashboards use) and Home Assistant is 2026.12 or later, which keeps each device's voice timers in a
+  timer list of its own; otherwise it shows "From Home Assistant" and is stopped by voice or in Home
+  Assistant. The Spot's **Alarms & Timers** card has the same Stop for voice timers.
+- **Subtle mute ring** (Spot, under Settings → **Display**, on the setup page's Screen tab, and in Home
+  Assistant): the red ring shown while the microphones are muted is drawn thin and in a dimmer red, so it
+  doesn't light up a dark room.
+- **Show Microphone off** (Show, ThinkSmart and Spot, under Settings → **Display**, on the setup page's
+  Screen tab, and in Home Assistant as `switch.<node>_show_microphone_off`, on at first): while the
+  microphones are muted, a red **Microphone off** pill sits at the top of a Show's screen and
+  **MICROPHONE OFF** sits over the Spot's clock. Turn the switch off to leave that to the red light on a
+  Show's mute button or to the Spot's red mute ring, which says it already; a lost Wi-Fi or Home
+  Assistant is still shown. The night clock never shows the pill either way. On the 2nd gen Show 8 on
+  TECHO5's kernel, a mute from Home Assistant or the screen doesn't light the red light, so the pill
+  always shows for it ([The microphone mute](install-athena.md#the-microphone-mute)). The Panel app has
+  no mute light, so it always shows it and doesn't have the switch.
 - **Camera dot** (Spot, in Home Assistant): **Whenever the camera runs** (the default) lights the green
   dot at the top of the rim for presence and person detection too, which stay on the device. **Only when
   watched** lights it only while a picture leaves the device: a stream, a camera page, or Home
@@ -1399,10 +1436,10 @@ device's fonts folder over SSH ([Set the SSH authorized keys](actions.md#set-the
 
 ## 7. Voice
 
-**Speaker gain** is an optional amplifier boost on Show 5 2nd gen units with a TI TAS5805M,
-and on the Show 8 2nd gen, whose TAS5805M takes the same 1 dB steps on both channels.
-It appears beside the speaker controls in Settings → **Sound**, on the setup page under
-**Speaker and voice**, and in Home Assistant's **Playback** configuration. Other Show units
+**Speaker gain** is an optional speaker boost on Echo Dot (2nd, 3rd and 5th gen), Echo 2nd gen,
+Echo Spot, Show 5 2nd gen units with a TI TAS5805M (or mainline amplifier volume), and Show 8 2nd gen.
+It appears beside the speaker controls in Settings → **Sound** (on devices with a screen), on the setup
+page under **Speaker and voice**, and in Home Assistant's **Playback** configuration. Other Show units
 do not offer it. The setting is saved and restored before audio starts, including
 after reboots and software updates.
 
@@ -1446,7 +1483,7 @@ Under Settings → **Sound**, or on the device's Assist satellite in Home Assist
 
 - **Wake word**: Okay Nabu, Hey Jarvis, Alexa and others. Choosing none is fine if you only want
   the screen and music. Okay Nabu, Hey Jarvis, Hey Mycroft and Alexa run on microWakeWord and cost
-  little. The other eight (Computer, Jarvis, Hey Friday, GLaDOS, HAL, Terminator, Marvin and Home
+  little. The other seven (Computer, Jarvis, Hey Friday, GLaDOS, HAL, Marvin and Home
   Assistant) run on openWakeWord, which takes about seven times the processor time: around three
   quarters of a core on an Echo Dot, Echo 2nd gen or Spot, against about a tenth. They work, with less
   headroom for everything else, so on those devices pick one of the first four if any of them suits.
@@ -1505,7 +1542,7 @@ either, but it does not move when night volume turns the device down.
 
 ### Voice volume and call volume
 
-The device's **volume** is what the buttons and Home Assistant's media player move, and it is what music
+The device's **volume** is what the buttons, the **Volume** slider (`0` to `30`) on the device's Controls card, and Home Assistant's media player move, and it is what music
 plays at. Two more levels sit beside it, as steps from the volume (the same 30 steps), so a home can have
 quiet replies over loud music, or the other way round.
 
@@ -1523,6 +1560,74 @@ call volume of -30 makes calls inaudible, so keep it above that where calls matt
 a restart, are in a settings file, and are not shared between devices, since how loud a room wants them
 depends on the room. Music stays on the volume itself. Alarms and
 timers keep their own **Ring volume**.
+
+### Microphone settings
+
+These are under the device's microphone settings in Home Assistant. They work in this order on what
+the microphones hear: the gain, the mixing, the echo cancellation, the noise reduction, then the
+leveling. The wake word, the request sent to Home Assistant, the clips and the sensors all hear the
+result, so a change here changes all of them.
+
+- **Microphone gain** (0 to 59 dB, 20 by default, which is where Amazon ran it): the analog gain on the
+  microphones' converters. Turning it up makes everything louder, the room as much as you, so it buys
+  level, not a cleaner signal, and it leaves less room before a loud voice up close clips. Leveling
+  (below) already brings speech up, so raise the gain only if the device misses you from across the
+  room with leveling on.
+- **Microphone mixing**: how the microphones are combined into the one channel everything hears. On
+  the Echo Show 8 1st gen there are three choices:
+  - **All microphones** (the default): the four averaged. No steering, so nothing to get wrong, and a
+    little less of whatever only one microphone hears, like a tap on the case.
+  - **Center mic**: one microphone alone. The Show 8 has no center microphone, so this is the first
+    of the four.
+  - **Delay and sum**: the four lined up toward whichever of six directions is loudest, then added.
+    Its delays are worked out for the Echo Dot's ring of seven, not for where the Show 8's four
+    microphones sit, and the difference across an array this small is under two samples, so on a
+    Show 8 it comes out close to **All microphones**.
+
+  **Beamformer** is offered only on the Echo Dot 2nd gen and the Echo 2nd gen, whose own Amazon
+  coefficients it reads, and **Superdirective beam** only on the Echo Dot 5th gen (see below).
+- **Microphone echo cancellation** (on by default) and **Microphone echo canceller** (**Built-in** by
+  default, or **WebRTC** where the image has it): take what the device itself plays out of what the
+  microphones hear, so a wake word or a request over music or a reply is heard.
+- **Microphone noise reduction** (off by default): takes out the steady part of the room, like a fan,
+  an air conditioner or a fridge. It learns the room's noise from the moments nobody is speaking and
+  turns each band down by up to 20 dB where it hears only that noise. Speech and anything as sudden
+  as speech go through. There is no strength setting. It cannot take out other voices or a television,
+  which are not steady.
+- **Microphone leveling** (on by default): the device's automatic gain. It brings speech toward
+  -23 dBFS, by at most 27 dB, follows only sound that stands well over the room's own noise, so a quiet
+  room is not raised, turns down quickly (about half a second) and up slowly (about five seconds), and
+  keeps peaks under -3 dBFS. It starts at 20 dB after a restart. Turning it off and on again makes it
+  start over.
+- **Room sensitivity** (4 to 20 dB, 8 by default): how far over the room's noise counts as something
+  happening, for what reacts to how loud the room is, like the light. It does not change what is sent
+  to Home Assistant.
+
+**What Home Assistant does with it.** The device asks Home Assistant for its own auto gain and noise
+suppression on every request, and Home Assistant applies them to what it receives before
+speech-to-text. On Home Assistant 2026.6 or later the device also sends each request on two channels:
+one exactly as described above, and one leveled again toward the level Home Assistant's auto gain aims
+for (-16 dBFS for the speech, with peaks kept under -1 dBFS, at most 24 dB more, never bringing the
+room's own noise to within 20 dB of the speech). The leveling is set from the wake word before the
+request is sent and carries over from one request to the next, so a short command is at that level
+from its first syllable. Home Assistant picks the channel from what your speech-to-text says it
+prefers: the leveled one for an engine that prefers auto gain (an engine that says nothing is taken
+to, and a Wyoming engine says what its server reports), and the other for one that prefers neither,
+such as Home Assistant Cloud's newer speech-to-text. There is no setting for it. Older Home Assistant gets
+the one channel, as before. Only the request is leveled this way; the wake word, wake word clips and
+calls are not.
+
+**Short commands.** The device takes you as finished once it has heard you speak for at least three
+tenths of a second and then heard nothing near your level for the **End of speech pause** (above). It
+measures you against the loudest thing in the request so far. Without a wake sound that is usually the
+end of the wake word, which reaches the request: a short command said much more softly than the wake
+word can count as the pause, and the request ends that long after the word. The log line **end of speech
+heard here** shows the loudest level (`peak`), the level counted as quiet (`off`), how many tenths of a
+second counted as speech (`speech`) and the pause it waited for (`quiet_needed`). With a wake sound the
+device starts measuring once the sound is over, so the wake word does not count. If short commands
+are cut, raise **End of speech pause**, or turn **End of speech on the device** off so Home Assistant
+alone decides, and set Home Assistant's **Finished speaking detection** as it suits you. If they lose
+their first syllable, see **Microphone pre-roll with wake sound** above.
 
 ### External microphone processing
 
@@ -1618,8 +1723,10 @@ Each wake word's own settings are on a sub-device of its own in Home Assistant, 
 - **Wake word tone**: the sound it makes when it wakes.
 - **Wake word effect**, **Thinking effect** and **Replying effect**: what the ring shows (the Dot
   only: a Show or Spot has no ring).
-- **Reply delivery**: the answer as a whole file, streamed as it comes, or early, while the agent is
-  still writing it.
+- **Reply delivery**: when the device starts on the answer, which always comes at full quality from the
+  address Home Assistant serves it at. *Whole file* (the default) fetches it once the agent has
+  written it, with a fixed cushion; *Streamed* does the same through the **Reply buffer** you set;
+  *Early* starts while the agent is still writing it, through the Reply buffer too.
 - **Follow-up time**, **Follow-ups in a row** and **Follow-up tone**: listening after an answer,
   below.
 - **Max listening time** (5 to 60 seconds) and **Max thinking time** (5 to 300 seconds): how long a
@@ -1766,10 +1873,9 @@ What goes and what stays:
 - With Reply delivery set to *Early*, the player is handed the reply as soon as Home Assistant starts
   making its speech, so a long answer starts there while the agent is still writing it, as it does on
   this device. Otherwise the reply is sent once it is written.
-- While a player is chosen, Home Assistant makes the replies at full quality (48 kHz) rather than the
-  16 kHz this device's own speaker needs, so they sound as good on the other speaker as it can play
-  them. Choosing a player or clearing the box has Home Assistant reconnect to the device once it is
-  idle, which is when the change takes effect; a reply that falls back to this device still plays.
+- Home Assistant makes the replies at full quality (48 kHz), for the player as for this device's own
+  speaker, so they sound as good on the other speaker as it can play them. Choosing a player or
+  clearing the box takes effect with the next reply.
 
 Listening again after a reply: this device cannot hear when another speaker finishes. It waits for the
 length of the reply plus two seconds, then listens, so a question gets its answer without the wake
@@ -2370,6 +2476,11 @@ device's score on every wake word. If the device that heard you best loses Home 
 wait, the others have already stood down: you hear that one's error, as you would with only one
 device, and say it again.
 
+A bridge to another system's satellites can take part too: it advertises itself as a device
+(`_techo5._tcp`) and answers `POST /nearest`. If its record carries the TXT entry `calls=0`, it takes
+part in Nearest device and nothing else: no device offers it for intercom calls, announcements or
+settings sharing, and the setup pages don't list it among the house's devices.
+
 ### Adding a device to the house
 
 Instead of typing the house word on every device, type it on one and hand it to the others from there.
@@ -2379,17 +2490,21 @@ A device that was reset or replaced is added again the same way.
    microphones), press **Join a house**. This works the same on every device, with or without a screen
    (on a Dot, hold the action button to open the setup page). For three minutes the device says on the
    network that it has no house word and takes an offer of one; **Stop** ends that sooner.
-2. On the setup page of a device that has the word, the new one is listed as **New device nearby**:
-   press **Add to this house** next to it.
+2. On the setup page of a device that has the word, the new one is listed as **New device nearby**,
+   with its address, within a few seconds: press **Add to this house** next to it.
 3. Both show the same six-digit code: that setup page, and the new device's screen. A device without a
-   screen shows it on its own setup page (hold the action button to open it).
+   screen shows it on its own setup page (hold the action button to open it), which shows it by
+   itself, large, with the name and address of the device offering it.
 4. On the new device, tap **Allow** if the codes match. On a device without a screen the light ring
-   pulses green while the offer waits, and a press of the action button then allows it; at any other
-   time the button does what it always does. A screen locked with a PIN asks for the PIN first.
-5. Back on the first setup page, press **The codes match: send the word**.
+   pulses green while the offer waits, from two seconds after it came, and a press of the action
+   button then allows it; at any other time the button does what it always does. A screen locked with
+   a PIN asks for the PIN first.
+5. Back on the first setup page, **The codes match: send the word** comes up once the new device has
+   allowed it. Press it.
 
 The new device keeps the word as if it had been typed. If the codes differ, press **Cancel** on the
-setup page or **Not now** on the new device: something else on the network is in between.
+setup page or **Not now** on the new device: something else on the network is in between. If joining
+keeps failing, type the house word on the new device instead: it does the same.
 
 How it stays safe:
 
@@ -2404,10 +2519,15 @@ How it stays safe:
 - The word is sent only once the new device has allowed it, with its answer signed by a key from the
   exchange. The word travels encrypted (AES-256-GCM) with a key from the exchange and bound to it. A
   changed, replayed or late message is refused and ends the offer.
-- An offer lasts three minutes and carries one handover. A new device takes one offer at a time. If a
-  second device offers while one offer stands, neither is taken and the device stops taking offers:
-  its setup page says two devices offered at once, and **Join a house** opens it again. Whatever
-  offered last is never taken for the device you pressed Add on. A device takes at most three offers
+- Each side shows where the other is on the network. The setup page adding a device warns when two
+  devices answer to its name, or when its address changed in the last few minutes; Add goes only to
+  the address it showed. The new device says the address the offer came from, and warns when that is
+  not where the device of the name it gave is.
+- An offer lasts three minutes and carries one handover. A new device takes one offer at a time, held
+  to the exact address it came from. If a second offer comes once one has shown its code, even from the
+  same address, neither is taken and the device stops taking offers: its setup page says two offers
+  came at once, and **Join a house** opens it again. Whatever offered last is never taken for the
+  device you pressed Add on, and a press of the button as an offer has only just come allows nothing. A device takes at most three offers
   in ten minutes from any one place on the network (an IPv6 sender counts by its /64) and twelve from
   all of them; a device in the house makes at most five Adds in ten
   minutes. Only the device that made an offer can cancel it or send anything more for it.
@@ -2738,10 +2858,88 @@ instructions:
 
 The password is kept on the device, readable only by it, as Wi-Fi passphrases are.
 
-Networks that ask you to sign in on a web page, as hotels and some guest networks do, aren't
-supported: the device has no browser to sign in with. Many schools have a page for registering a
-device like this one by its Wi-Fi address (MAC) instead. The setup page shows the address under
-**Network → Wi-Fi**, and an Echo Show shows it on its Wi-Fi page.
+### Hotel and guest Wi-Fi with a sign-in page
+
+Some networks let a device on only after someone signs in on a web page: hotels, some campuses and
+guest networks, open or with a password. The device has no browser, so it signs in with your phone:
+
+1. After joining, the device checks whether the network lets it on, by asking
+   `http://connectivitycheck.gstatic.com/generate_204` for its empty answer, as phones do. It asks again
+   every 2 minutes while a sign-in is wanted; once online, every 20 minutes on a network that wanted a
+   sign-in since the device started and every hour on any other, so a sign-in that runs out is noticed.
+   A check that gets no answer waits longer each time, up to an hour. While Home Assistant is connected
+   it doesn't check at all: the network clearly lets the device on. If the network wants a sign-in,
+   the screen says **This network wants you to sign in on a web page**, and the pill at the top says
+   **Wi-Fi sign-in needed** until it's done. Tap the pill to see the notice again (on a Spot, tap the
+   clock).
+2. On an Echo Show, press **Sign in with your phone**. The Show opens a Wi-Fi network of its own,
+   named `TECHO5-` and four characters, with a new password each time. Both are shown on the screen
+   with a QR code that joins it.
+3. Join it on your phone: scan the code, or pick the network and type the password. The phone shows
+   the network's sign-in page, as it does on any such network. If it doesn't, open any `http://` site.
+4. Sign in there. The network sees only the Show, so the sign-in lets the Show on. The Show then stops
+   its network and says it's online, and your phone goes back to its own Wi-Fi.
+
+The Show's network stops by itself after 10 minutes, on **Cancel**, when the Show moves to another
+network, and on a restart. When a sign-in runs out later (many hotels end one after a day), the screen
+says so again and the same steps sign in again. There's no setting for any of this: the button only
+shows when a sign-in is wanted.
+
+What it can and can't reach:
+
+- It starts only from a press on the Show's screen: never from Home Assistant, the setup page or the
+  tailnet.
+- The password is shown only on the screen. It isn't logged, kept or sent to Home Assistant.
+- From the Show's network a phone reaches the network's gateway, the sign-in page and the internet. It can't reach the network's other devices (other guests, or the devices of a home
+  network), anything on the Show (the setup page, SSH, Home Assistant's port, the music receivers, the
+  camera, add-ons), or the tailnet. The Show passes no pages through: the sign-in goes from the phone
+  to the network.
+- The hotspot is for one phone. Another that joins with the same password is cut off once the first
+  phone has its address.
+- Screenshots of the Show's screen (`/screen.png`) cover the password and the code.
+- Nothing is written to the device's storage, and the logs say only when it started and stopped and
+  how many phones joined.
+
+Which devices: the Echo Show 5 1st gen has been tried. The Echo Show 8 1st gen has the same Wi-Fi chip
+and should work. Others get the button only if their Wi-Fi has the second interface it needs (`ap0`);
+on a device where it won't start, the screen says so once and from then on shows only the notice. The
+Echo Spot does the same on its round screen, with the code, the network's name and the password one
+above the other. Its network is on the same channel as the Spot's own Wi-Fi, so on a 5 GHz network the
+phone joins it on 5 GHz, and on one of the 5 GHz channels shared with weather radar it can't start (the
+screen says so). The Echo Dot 3rd gen, the
+Echo Input, the Echo Dot 2nd gen and the Echo 2nd gen sign in by voice (below); the Echo Dot 2nd gen
+and the Echo 2nd gen need a kernel from a TECHO5 release that has the Wi-Fi fix for it (on an older one,
+or the Echo 2nd gen's Linux 6.1, they only say a sign-in is wanted). The Echo Dot 5th gen says a sign-in
+is wanted and how else to get on, without the hotspot. The tablets don't check.
+
+On those Dots, which have no screen, the Dot speaks instead (the Echo Input through what is plugged
+into its line out):
+
+1. When the network wants a sign-in, the Dot says so once, and to **hold the action button** for a
+   second to sign in with your phone. In quiet hours it waits until they end.
+2. Hold the action button until the tone. The Dot opens its network and says its name (`TECHO5-` and
+   four characters, spelled out) and its password: 16 digits, said one at a time in four groups of
+   four. The ring pulses violet while the network is up.
+3. Join it on your phone and sign in as above. **Press** the action button to hear the name and the
+   password again (a press stops a ringing alarm or timer first); **hold** it to stop the network.
+4. The Dot says when it's online, when the 10 minutes are up, and when its network stops. In quiet
+   hours it says these only right after a press.
+
+The password is said only on the Dot's own speaker. While a Bluetooth speaker plays the Dot's sound,
+the Dot says **Turn off Bluetooth to hear the password** instead, and a Bluetooth speaker that connects
+while the password is being said stops it. While the password is said the microphones hear nothing: no
+wake word, recording, baby monitor or call picks it up.
+
+While a sign-in is wanted, the hold is the sign-in's, not the second assistant's or the setup page's;
+while the Dot's network is up, every press of the action button is the sign-in's. A longer hold still
+starts Bluetooth pairing, and takes back a network that hold had just started. The same rules as on a
+Show apply: only the button starts it, the password is said and never logged or sent to Home
+Assistant, and the phone reaches only the network's sign-in page and the internet.
+
+Without the button, use the network's own way to register a device, if it has one: many schools and
+some hotels have a page for registering a device by its Wi-Fi address (MAC). The setup page shows the
+address under **Network → Wi-Fi**, and an Echo Show shows it on its Wi-Fi page and in the notice. A
+travel router that signs in for you works too.
 
 ### The ring while a Dot starts
 
@@ -3075,6 +3273,15 @@ on the setup page's **Add-ons** card (**System** tab). The card has three parts:
   **Remove**, and a link to its own page if it has one.
 - **Found on this device, not from the catalog:** programs started by hand from `rc.local` (below).
 
+Some companions run beside Home Assistant rather than on the device, and aren't on this card.
+[VoicePrint](https://github.com/HuskerMinion/techo5-voiceprint) knows who is speaking to each device and
+tells the assistant, so "my calendar" means the person who asked. It works as a speech-to-text step in
+the Assist pipeline, for every TECHO5 device, Dots included, and installs as a Home Assistant app or a
+Docker container.
+[t5ks-bridge](https://github.com/kilroyma/t5ks-bridge), by kilroyma, lets TECHO5 devices and Kiosk
+Satellite devices in one house agree on which of them answers a wake word: it relays Nearest device's
+claims between the two. It runs as a Docker container beside Home Assistant.
+
 Every install shows this warning first, and you have to tick the box under it to go on:
 
 > **Add-ons run on this device with access to its microphones, speaker, network and your Home Assistant
@@ -3307,7 +3514,8 @@ running, and the Echo Dot 3rd gen about 420 MB of its 470 MB when idle, with abo
 userdata. A helper that uses up the memory can get the daemon stopped, and an update that cannot keep
 the daemon up is rolled back, so keep what runs there light. The Echo Spot has 2 GB of memory.
 
-The device's firewall lets in from the network only the ports TECHO5 serves. It runs once, early in
+The device's firewall lets in from the network only the ports TECHO5 serves (and, while a phone line
+without encryption is signed in, that line's SIP server to its port). It runs once, early in
 the boot, before the network and before `rc.local`, and is not run again when the network changes,
 so rules a script adds stay for as long as the device is up. A helper that listens on a port of its
 own opens it in a chain of its own, put first in INPUT (a rule appended after TECHO5's is never
