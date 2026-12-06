@@ -221,14 +221,35 @@ func (l *line) dial(ctx context.Context, number string, ringing func(), early fu
 	}
 	// A retry with the login is a copy of this request, and keeps where it is sent.
 	d.InviteRequest.SetDestination(dest)
+	// The library cancels a call that rings with a CANCEL it builds itself, which has neither this
+	// request's CSeq (after the login retry it is the second) nor where it is sent, so Linphone's
+	// server ignored it and the far end rang on. The call is canceled here instead: the library gets a
+	// context that outlives ctx, and ends when the far end answers the CANCEL with its 487.
+	inv, endInvite := context.WithCancelCause(context.WithoutCancel(ctx))
+	defer endInvite(nil)
+	prov, done := make(chan struct{}), make(chan struct{})
+	defer close(done)
+	var first sync.Once
+	stop := context.AfterFunc(ctx, func() {
+		l.cancelInvite(d.UA.Client, d.InviteRequest, dest, prov, done)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			endInvite(sipgo.WaitAnswerForceCancelErr)
+		}
+	})
+	defer stop()
 	onResponse := func(res *sip.Response) error {
 		slog.Info("phone: call progress", "status", res.StatusCode, "reason", res.Reason)
+		if res.IsProvisional() {
+			first.Do(func() { close(prov) })
+		}
 		if res.StatusCode == sip.StatusRinging || (res.StatusCode == sip.StatusSessionInProgress && len(res.Body()) == 0) {
 			ringing()
 		}
 		return nil
 	}
-	err = d.Invite(ctx, diago.InviteClientOptions{
+	err = d.Invite(inv, diago.InviteClientOptions{
 		Username:         l.acct.Username,
 		Password:         l.acct.Password,
 		OnResponse:       onResponse,
@@ -237,19 +258,104 @@ func (l *line) dial(ctx context.Context, number string, ringing func(), early fu
 	if errors.Is(err, diago.ErrClientEarlyMedia) {
 		// The media is set up already: it plays until the far end answers, and the call goes on.
 		early(&d.DialogMedia)
-		err = d.WaitAnswer(ctx, sipgo.AnswerOptions{
+		err = d.WaitAnswer(inv, sipgo.AnswerOptions{
 			Username:   l.acct.Username,
 			Password:   l.acct.Password,
 			OnResponse: onResponse,
 		})
 	}
 	if err == nil {
+		// The ACK, and later the BYE, go where the response's Record-Route says.
+		l.routeViaServer(d.InviteResponse)
 		err = d.Ack(ctx)
 	}
 	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("phone: dial failed", "err", err)
+		}
 		return nil, errors.Join(err, d.Close())
 	}
 	return d, nil
+}
+
+// cancelInvite withdraws a call that has not been answered. A CANCEL may only follow the far end's first
+// provisional response, so it waits for that (prov), and gives up when the call has ended (done) or
+// nothing comes.
+func (l *line) cancelInvite(cli *sipgo.Client, inv *sip.Request, dest string, prov, done <-chan struct{}) {
+	select {
+	case <-prov:
+	case <-done:
+		return
+	case <-time.After(10 * time.Second):
+		return
+	}
+	req := sip.NewRequest(sip.CANCEL, inv.Recipient)
+	req.AppendHeader(sip.HeaderClone(inv.Via()))
+	req.AppendHeader(sip.HeaderClone(inv.From()))
+	req.AppendHeader(sip.HeaderClone(inv.To()))
+	req.AppendHeader(sip.HeaderClone(inv.CallID()))
+	req.AppendHeader(&sip.CSeqHeader{SeqNo: inv.CSeq().SeqNo, MethodName: sip.CANCEL})
+	sip.CopyHeaders("Route", inv, req)
+	req.SetSource(inv.Source())
+	req.Laddr = inv.Laddr
+	req.SetDestination(dest)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := cli.Do(ctx, req)
+	switch {
+	case err != nil:
+		slog.Warn("phone: cancel failed", "err", err)
+	default:
+		slog.Info("phone: call canceled", "status", res.StatusCode)
+	}
+}
+
+// routeViaServer points the first hop of the route a response records at the port this line signs in
+// on. The route's first hop is where the ACK and the BYE are sent, and Linphone's proxies record their
+// own ports there (5059, 5061), which this network blocks. The proxy listens on the port the account is
+// signed in on as well, and passes the request on along the rest of the route, which stays as recorded.
+func (l *line) routeViaServer(res *sip.Response) {
+	if res == nil || l.tran == "udp" || l.port == 0 {
+		return
+	}
+	hdrs := res.GetHeaders("Record-Route")
+	if len(hdrs) == 0 {
+		return
+	}
+	// The route a request takes is the Record-Route in reverse, so its first hop is the last one.
+	last := len(hdrs) - 1
+	v := strings.TrimSpace(hdrs[last].Value())
+	i := strings.IndexByte(v, '<')
+	if i < 0 {
+		return
+	}
+	j := strings.IndexByte(v[i:], '>')
+	if j < 0 {
+		return
+	}
+	var u sip.Uri
+	if sip.ParseUri(v[i+1:i+j], &u) != nil || u.Port == l.port || isLAN(u.Host) {
+		return
+	}
+	slog.Info("phone: route moved to the server port", "from", u.Host+":"+strconv.Itoa(u.Port), "port", l.port, "hops", len(hdrs))
+	u.Port = l.port
+	v = "<" + u.String() + ">" + v[i+j+1:]
+	keep := make([]sip.Header, 0, len(hdrs))
+	for _, h := range hdrs[:last] {
+		keep = append(keep, sip.NewHeader("Record-Route", strings.TrimSpace(h.Value())))
+	}
+	keep = append(keep, sip.NewHeader("Record-Route", v))
+	for res.RemoveHeader("Record-Route") {
+	}
+	for _, h := range keep {
+		res.AppendHeader(h)
+	}
+}
+
+// isLAN is whether host is an address on a private network.
+func isLAN(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsPrivate() || ip.IsLoopback())
 }
 
 // withoutFeedback turns an offer of RTP/AVPF or RTP/SAVPF, as Linphone makes, into the plain

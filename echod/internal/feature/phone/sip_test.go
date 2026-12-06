@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/emiago/sipgo/sip"
@@ -147,5 +148,19 @@ func TestTheProviderIsRememberedWhenTheLookupFails(t *testing.T) {
 		if got := p.from(c.source); got != c.want {
 			t.Errorf("with the lookup down, a call from %s: rung %v, want %v", c.source, got, c.want)
 		}
+	}
+}
+
+func TestRouteViaServerMovesTheFirstHopPort(t *testing.T) {
+	res := sip.NewResponse(200, "OK")
+	res.AppendHeader(sip.NewHeader("Record-Route", "<sip:sip12.linphone.org:5061;transport=tls;lr>"))
+	res.AppendHeader(sip.NewHeader("Record-Route", "<sip:5.135.215.43:5059;transport=tls;lr>"))
+	res.AppendHeader(sip.NewHeader("Record-Route", "<sip:176.31.149.179:5059;transport=tls;lr>"))
+	l := &line{tran: "tls", port: 443}
+	l.routeViaServer(res)
+	hs := res.GetHeaders("Record-Route")
+	if len(hs) != 3 || !strings.Contains(hs[0].Value(), "sip12.linphone.org:5061") ||
+		!strings.Contains(hs[1].Value(), "5.135.215.43:5059") || !strings.Contains(hs[2].Value(), "176.31.149.179:443") {
+		t.Fatalf("record-route = %v", hs)
 	}
 }
