@@ -101,8 +101,10 @@ func (r *renderer) styledClock(s scene, style string) {
 	box := image.Rect(r.margin, r.s(84), r.w-r.margin, bottom)
 	r.cornered = false
 	if align, foot := clockAlign(); foot && cornerStyle(style) && r.addonCardTop(s) == 0 {
-		// (With an add-on's card at the foot the style is drawn whole above it, as at the center.)
+		// (With an add-on's card at the foot the style is drawn whole above it, as at the center. A line
+		// card leaves it in its corner, and sits just above it: footTop.)
 		box, r.cornered = r.cornerBox(s, style, align, bottom), true
+		r.footTop = box.Min.Y
 	}
 	// The style's box wanders a few pixels as the classic clock does, against the panel keeping a
 	// shadow of what stands still in it: the digits, a dial's ticks, the cards, the unlit segments, the
@@ -784,7 +786,7 @@ func dashWhen(e hass.Event, now time.Time) (day, hhm string) {
 // Dashboard, the Agenda and World are pages of their own rather than a clock, and keep the whole
 // screen.
 func cornerStyle(style string) bool {
-	return style != styleDashboard && style != styleAgenda && style != styleWorld && style != styleWeather
+	return style != styleDashboard && style != styleAgenda && style != styleWorld && style != styleWeather && !isAddonFace(style)
 }
 
 // cornerPct is the share of the width a style gets in a corner, the most of it the date may take.

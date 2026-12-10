@@ -56,6 +56,10 @@ const (
 	// LevelPage1 is the page's options: a page on the whole screen (screen.full), and an add-on whose
 	// tile is left out of the drawer's Add-ons tab (addon.json's "drawer": false).
 	LevelPage1 = "page1"
+	// LevelCard1 is the card's forms: a card set with "form": "line" (scene.set, FormLine), drawn as one
+	// line by the clock. scene.set is sent at run time, so the catalog cannot infer it: a version whose
+	// add-on sends one requires it beside screen1, and a device from before it skips that version.
+	LevelCard1 = "card1"
 )
 
 // EnvSocket names the environment variable the daemon gives an add-on the socket's path in.
@@ -133,8 +137,8 @@ const (
 const CapTurnStyle = "turn.style"
 
 // Capabilities is every capability this level knows, in the order the consent screen lists them.
-var Capabilities = []string{CapCommands, CapEvents, CapSpeak, CapSound, CapTimers, CapKeepAwake, CapSettings,
-	CapEntities, CapMedia, CapScreen, CapScreenFull, CapScreenHold, CapPanel, CapTurnStyle, CapVoiceEvents, CapVoiceTranscripts, CapHARead, CapHACall, CapLibraryRead,
+var Capabilities = []string{CapCommands, CapEvents, CapSpeak, CapSound, CapSoundTone, CapTimers, CapKeepAwake, CapSettings,
+	CapEntities, CapMedia, CapRadioControl, CapScreen, CapScreenFull, CapScreenFace, CapScreenHold, CapPanel, CapTurnStyle, CapScreenSkin, CapVoiceEvents, CapVoiceTranscripts, CapMicListen, CapHARead, CapHACall, CapLibraryRead,
 	CapButtons, CapDeviceState, CapAlarmsRead}
 
 // Ops an add-on can ask for.
@@ -225,7 +229,7 @@ const (
 	CodeBusy        = "busy"
 	CodeUnavailable = "unavailable"
 	CodeInternal    = "internal"
-	// CodeNotFound is a library path that is not there (library1).
+	// CodeNotFound is a library path that is not there (library1) or a radio station not on the list (radio1).
 	CodeNotFound = "not_found"
 )
 

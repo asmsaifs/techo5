@@ -52,6 +52,7 @@ func (d *Display) openDashboard() bool {
 	if dashboard.Get().Mode() == config.DashboardOff {
 		return false
 	}
+	dashboard.Get().ClearOverride()
 	d.mu.Lock()
 	d.dash, d.streamDeck, d.dashHeld, d.dashTouched, d.pickUntil, d.dashNight = true, false, false, time.Now(), time.Time{}, false
 	d.drawer, d.sheet, d.deckUp = false, false, false
@@ -68,6 +69,7 @@ func (d *Display) openStreamDeck() bool {
 	if !dashboard.Get().DeckSet() {
 		return false
 	}
+	dashboard.Get().ClearOverride()
 	d.mu.Lock()
 	d.streamDeck, d.dash, d.dashHeld, d.dashTouched, d.pickUntil = true, false, false, time.Now(), time.Time{}
 	d.drawer, d.sheet = false, false
@@ -115,11 +117,32 @@ func (d *Display) overNight() bool {
 	return up
 }
 
-// closeDashboard takes the dashboard down: back to the clock, and when the dashboard is the idle page,
-// the clock for a while.
+// leaveDashboard is the user leaving the dashboard by a left-edge swipe or a tap on its handle.
+// When a secondary view is up (opened by dashboard_show_view in a mode different from the saved setting),
+// the first swipe closes that view and returns to the saved mode's dashboard; the next swipe then
+// goes to the clock as today (#931). When the saved mode is Off, Secondary is false and the swipe
+// goes straight to the clock.
+func (d *Display) leaveDashboard() {
+	f := dashboard.Get()
+	if f.Secondary() {
+		f.ClearOverride()
+		d.mu.Lock()
+		d.dash, d.dashHeld, d.dashTouched, d.dashEdge = true, false, time.Now(), edgeNone
+		d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary = nil, nil, nil, nil, nil
+		d.mu.Unlock()
+		d.wake()
+		return
+	}
+	d.closeDashboard()
+}
+
+// closeDashboard takes the dashboard down all the way to the clock, ending any temporary view too:
+// back to the clock, and when the dashboard is the idle page, the clock for a while (#931).
 func (d *Display) closeDashboard() {
+	dashboard.Get().ClearOverride()
 	d.mu.Lock()
 	d.dash, d.streamDeck, d.dashEdge, d.dashNight = false, false, edgeNone, false
+	d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary = nil, nil, nil, nil, nil
 	if dashboard.Get().Idle() || dashboard.Get().DeckIdle() {
 		d.dashAwayUntil = time.Now().Add(dashAway)
 	}
@@ -127,19 +150,26 @@ func (d *Display) closeDashboard() {
 	d.wake()
 }
 
-// dashboardAsked is Home Assistant's dashboard_show and dashboard_hide. Shown, it stays until it is
-// hidden or put away by hand, rather than the ten minutes one opened by a finger stays. Whatever else
-// has the screen - the settings, the drawer, a camera - keeps it until it is done, the dashboard
-// waiting behind it.
+// dashboardAsked is Home Assistant's dashboard_show, dashboard_show_view and dashboard_hide. Shown in
+// the saved mode (or when the saved mode is Off), it stays until it is hidden or put away by hand, rather than the ten
+// minutes one opened by a finger stays. A secondary view opened in another mode (Secondary) follows
+// the dashboard's own ReturnAfter timeout so walking away returns to the clock too (#931). Whatever
+// else has the screen - the settings, the drawer, a camera - keeps it until it is done, the
+// dashboard waiting behind it.
 func (d *Display) dashboardAsked(up bool) {
-	d.mu.Lock()
 	if up {
-		d.dash, d.streamDeck, d.dashHeld, d.dashTouched, d.dashAwayUntil, d.dashNight = true, false, true, time.Now(), time.Time{}, false
+		secondary := dashboard.Get().Secondary()
+		d.mu.Lock()
+		night := secondary && d.dash && d.dashNight
+		d.dash, d.streamDeck, d.dashHeld, d.dashTouched, d.dashAwayUntil, d.dashNight = true, false, !secondary, time.Now(), time.Time{}, night
 		d.deckUp = false
+		d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary = nil, nil, nil, nil, nil
 		d.mu.Unlock()
 		d.wake()
 		return
 	}
+	dashboard.Get().ClearOverride()
+	d.mu.Lock()
 	showing := d.dash || d.streamDeck || d.dashShowing
 	d.mu.Unlock()
 	if showing {
@@ -153,11 +183,12 @@ func (d *Display) dashboardAsked(up bool) {
 // in over the page that is up, the dashboard as much as the clock, and takes every finger while it is in.
 func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 	f := dashboard.Get()
-	mode := f.Mode()
 	holding := addonHoldingNow()
 	d.mu.Lock()
-	if (d.dash || d.streamDeck) && !d.dashHeld && dashForgotten(d.dashTouched) {
+	timedOut := (d.dash || d.streamDeck) && !d.dashHeld && dashForgotten(d.dashTouched)
+	if timedOut {
 		d.dash, d.streamDeck = false, false
+		d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary = nil, nil, nil, nil, nil
 	}
 	if !d.dash {
 		d.dashNight = false
@@ -169,6 +200,11 @@ func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 	hidden := s.redClock && !overNight
 	away := time.Now().Before(d.dashAwayUntil)
 	d.mu.Unlock()
+	if timedOut {
+		// ReturnAfter ends a secondary view too and closes its renderer (#931).
+		f.ClearOverride()
+	}
+	mode := f.ActiveMode()
 
 	free := s.phase == "idle" && !sheetOrDrawer && !hidden &&
 		!s.showCamera && !s.showWeather && !s.showRadar && !s.showCalendar && !s.showDeck && s.custom.name == "" && !s.showWifi && !s.bt.Pairing &&
@@ -203,7 +239,7 @@ func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 		d.mu.Lock()
 		// A different dashboard starts at its top, and none is scrolled past its end: a short one
 		// chosen after a long one scrolled down would otherwise be all above the screen.
-		if path := config.Get().Dashboard.Path; path != d.dashScrollFor {
+		if path := f.ActivePath(); path != d.dashScrollFor {
 			d.dashScroll, d.dashScrollFor = 0, path
 		}
 		if _, content := d.r.dash(); content > 0 {
@@ -283,7 +319,7 @@ func (d *Display) applyHolds() {
 // long press there lifted as a tap, which sent what was meant to be thrown away.
 // Called with mu held.
 func (d *Display) holdsWanted() bool {
-	return d.nightGlow || ((d.dashHolds || d.clockHolds || d.recordHolds) && d.on)
+	return d.nightGlow || ((d.dashHolds || d.clockHolds || d.recordHolds || d.photoHolds) && d.on)
 }
 
 // dashGesture is a finger on the dashboard. It goes to the page as it moves, except a finger that
@@ -302,8 +338,9 @@ func (d *Display) dashGesture(g touch.Gesture) {
 	d.mu.Lock()
 	deck := d.streamDeckShowing
 	d.mu.Unlock()
-	streamed := deck || f.Mode() == config.DashboardStreamed
-	tess := f.Mode() == config.DashboardTessera
+	mode := f.ActiveMode()
+	streamed := deck || mode == config.DashboardStreamed
+	tess := mode == config.DashboardTessera
 	send := func(kind string, x, y int) {
 		if deck {
 			f.TouchDeck(kind, x, y)
@@ -322,7 +359,7 @@ func (d *Display) dashGesture(g touch.Gesture) {
 		case keys:
 			d.dashKey(d.r.keyAt(g.X, g.Y, d.dashKeyboardSymbols()))
 		case d.handleTapped(g.X, g.Y, streamed) && !d.colorOpen() && !d.libraryUp():
-			d.closeDashboard()
+			d.leaveDashboard()
 		case streamed:
 			send("tap", g.X, g.Y)
 		case tess:
@@ -412,7 +449,7 @@ func (d *Display) dashGesture(g touch.Gesture) {
 			}
 		case edgeLeft:
 			if g.X-start.X > far {
-				d.closeDashboard()
+				d.leaveDashboard()
 			}
 		case edgeRight:
 			if start.X-g.X > far {
@@ -517,6 +554,8 @@ func (d *Display) handleTapped(x, y int, streamed bool) bool {
 
 // drawnDashboard is the drawn dashboard over the whole panel.
 func (r *renderer) drawnDashboard(s scene) {
+	r.dashSlideshow = s.slideshow
+	defer func() { r.dashSlideshow = nil }()
 	r.dashPage(s.drawn, s.dashScroll, s.dashAdjust, r.dst.Rect, s.dashTiles, s.dashLayout)
 	if !s.dashSheetUp() {
 		r.pressTile(r.palette(s.drawn.Theme)) // under a sheet a finger is on the sheet

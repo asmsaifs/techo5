@@ -321,7 +321,8 @@ func TestAnUpdateRelistsWhenEntityMetadataChanges(t *testing.T) {
 }
 
 // On the Skylight Calendar 15, an add-on asking for screen.hold is refused in Available and Install with a
-// plain reason about missing volume buttons.
+// plain reason about its volume buttons, whatever its kernel reports: an add-on that holds the screen is
+// listed, not installable.
 func TestSkylightManagerRefusesScreenHold(t *testing.T) {
 	r := newRig(t)
 	r.m.SetAPI(&fakeAPI{})

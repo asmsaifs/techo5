@@ -42,16 +42,23 @@ func init() {
 	component.Register(component.Device, Get(), component.Order(30))
 }
 
+// featureWakeWordAudio is ESPHome's VOICE_ASSISTANT_FEATURE_WAKE_WORD_AUDIO (1 << 7), which the
+// protocol library this is built on predates: it tells Home Assistant this satellite can send wake
+// word audio ahead of the command when asked (wakeaudio.go).
+const featureWakeWordAudio = esphome.VoiceFeature(1 << 7)
+
 // Features is what the device claims it can do with a voice pipeline. Announce and
 // StartConversation go together and both need a media player, which this device has. Multichannel
 // audio is a turn's microphones on two channels, leveled and as heard, for Home Assistant to choose
-// between by what its speech-to-text prefers (assist.go).
+// between by what its speech-to-text prefers (assist.go). Wake word audio sends the audio leading up
+// to a local wake word ahead of the command when Home Assistant asks for it (wakeaudio.go).
 const Features = esphome.DefaultVoiceFeatures |
 	esphome.FeatureSpeaker |
 	esphome.FeatureAnnounce |
 	esphome.FeatureStartConversation |
 	esphome.FeatureTimers |
-	esphome.FeatureMultiChannelAudio
+	esphome.FeatureMultiChannelAudio |
+	featureWakeWordAudio
 
 // FeaturesFor is Features as offered to Home Assistant: without the speaker flag, unless streamed asks
 // for replies over the API.
@@ -212,6 +219,9 @@ func build() *Voice {
 	}
 	// A stream to Home Assistant stops the moment the microphones are cut, not at the next look.
 	mute.Get().Changed.Listen(func(bool) { v.turn.post(event{kind: evWatch}) })
+	// A call taking the microphones is seen at once, not at the next tick, so the wake word audio sent
+	// after it starts from its end (busyAt).
+	phone.Get().Changed.Listen(func(phone.State) { v.turn.post(event{kind: evWatch}) })
 
 	wakeword.Requested.Listen(v.Start)
 	wakeword.CancelRequested.Listen(func(struct{}) { v.CancelRequest() })
@@ -327,8 +337,8 @@ func (v *Voice) ShowEffect(name string) error {
 // not yet seen to close (the device's Wi-Fi dropped under it) would hold voice with nothing to take it
 // back when it finally goes.
 func (v *Voice) Handle(ctx context.Context, c *esphome.Conn, msg proto.Message) error {
-	if m, ok := msg.(*api.SubscribeVoiceAssistantRequest); ok && m.GetSubscribe() {
-		if old := v.turn.conn.Swap(c); old != nil && old != c {
+	if m, ok := msg.(*api.SubscribeVoiceAssistantRequest); ok {
+		if old := v.turn.subscribe(c, m.GetSubscribe(), m.GetFlags()); old != nil {
 			v.vs.ConnClosed(old)
 		}
 	}
@@ -338,7 +348,7 @@ func (v *Voice) Handle(ctx context.Context, c *esphome.Conn, msg proto.Message) 
 // ConnClosed lets go of a closed connection's subscription, so Home Assistant's next one, on its new
 // connection, takes it. The server tells the handlers of each connection that closes.
 func (v *Voice) ConnClosed(c *esphome.Conn) {
-	v.turn.conn.CompareAndSwap(c, nil)
+	v.turn.unsubscribe(c)
 	v.vs.ConnClosed(c)
 }
 
@@ -366,7 +376,7 @@ func (v *Voice) HomeAssistant() bool { return v.vs.Subscribed() }
 // A wake word said over a ringing alarm or timer silences it first, the way a button press does:
 // whoever says it at a ringing alarm wants it quiet, and should not have to know the one word that
 // stops it. The turn goes on, over a quiet room, and "stop" in it ends the ring (see stopsRing).
-func (v *Voice) Start(slot int) { v.open(slot, false, time.Time{}, wakeClarity{}, time.Time{}) }
+func (v *Voice) Start(slot int) { v.open(slot, false, time.Time{}, wakeClarity{}, time.Time{}, false) }
 
 // CancelRequest is the Cancel request button: it ends a request that is running, whichever
 // assistant it is for and whatever step it is at, as a tap on the action button ends one, and like
@@ -383,11 +393,13 @@ func (v *Voice) CancelRequest() {
 
 // Woke is Start for the wake word itself, which is the one way a turn can be opened by mistake: by a
 // sound that was not the word (see Mistaken).
-func (v *Voice) Woke(slot int) { v.open(slot, true, time.Time{}, wakeClarity{}, time.Time{}) }
+func (v *Voice) Woke(slot int) { v.open(slot, true, time.Time{}, wakeClarity{}, time.Time{}, false) }
 
 // WokeAt is Woke for a wake word heard at at and acted on later, once the devices that heard it agreed
 // which answers (feature/nearest). The turn sends what was said in between, from the history.
-func (v *Voice) WokeAt(slot int, at time.Time) { v.open(slot, true, at, wakeClarity{}, time.Time{}) }
+func (v *Voice) WokeAt(slot int, at time.Time) {
+	v.open(slot, true, at, wakeClarity{}, time.Time{}, false)
+}
 
 // WokeClear is WokeAt for a wake word Nearest device weighed against the other devices, having heard it
 // stand out by dB here: the turn's event reports it (#727). A wake it did not weigh has no such reading.
@@ -398,7 +410,14 @@ func (v *Voice) WokeClear(slot int, at time.Time, dB float64) {
 // WokeChimed is WokeClear for a wake word whose sound ChimeNow played as it was heard, at chimed (#727):
 // the turn opens without a second one, and times what it sends from that one. Zero chimed is WokeClear.
 func (v *Voice) WokeChimed(slot int, at time.Time, dB float64, chimed time.Time) {
-	v.open(slot, true, at, wakeClarity{dB: dB, measured: true}, chimed)
+	v.open(slot, true, at, wakeClarity{dB: dB, measured: true}, chimed, false)
+}
+
+// WokeOver is WokeChimed for a wake word won while a device in the contest had a turn running (#102):
+// the turn opens without wake word audio, since another device's reply may be underneath the word in
+// the microphones and Home Assistant's verifier would reject it.
+func (v *Voice) WokeOver(slot int, at time.Time, dB float64, chimed time.Time) {
+	v.open(slot, true, at, wakeClarity{dB: dB, measured: true}, chimed, true)
 }
 
 // ChimeNow plays the wake sound for a wake word in slot heard just now, ahead of the turn it may open,
@@ -487,7 +506,7 @@ func namesHomeAssistant(slot int) bool {
 	return slot >= 0 && slot < len(w) && w[slot].Backend != "" && w[slot].Backend.Settle() == config.BackendHomeAssistant
 }
 
-func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chimed time.Time) {
+func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chimed time.Time, overTurn bool) {
 	if micTaken() {
 		slog.Info("wake word ignored: the microphones are taken", "by", heldBy())
 		return
@@ -515,10 +534,13 @@ func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chime
 	// switch moving did. One microphone, and the word just heard is the later request for it.
 	endXiaozhiTurn("a wake word on a Home Assistant slot")
 	if woke {
-		if at.IsZero() {
+		if at.IsZero() && !overTurn {
 			v.turn.Woke(slot)
 		} else {
-			v.turn.wokeAt(slot, at, heard, chimed)
+			if at.IsZero() {
+				at = time.Now()
+			}
+			v.turn.postWoke(slot, at, heard, chimed, overTurn)
 		}
 		return
 	}

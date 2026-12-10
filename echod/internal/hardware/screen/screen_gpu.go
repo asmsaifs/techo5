@@ -7,6 +7,7 @@ import (
 	"image"
 	"log/slog"
 	"time"
+	"unsafe"
 
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 )
@@ -39,6 +40,7 @@ type gpuState struct {
 	since   time.Time     // when it last took the panel
 	retryAt time.Time     // when to try it again, while the cores draw; zero: never
 	wait    time.Duration // the wait after the last failure
+	ahead   bool          // the last frame was presented ahead, and may not be on the panel yet
 }
 
 // useGPU moves the canvas into the helper's shared memory, and has the helper drive the panel when it
@@ -117,6 +119,45 @@ func (d *Device) retryGPU() {
 	}
 }
 
+// gpuWants is whether the GPU path needs a Present for itself: the helper drawing the panel gone (the
+// console's framebuffer may be up in its place until leaveGPU writes the pages), or the wait to try the
+// GPU again over, which only a Present does.
+func (d *Device) gpuWants() bool {
+	if d.gpu != nil {
+		return d.gpu.Lost()
+	}
+	g := &d.gpuPath
+	return !d.closing && g.disp != nil && !g.retryAt.IsZero() && !time.Now().Before(g.retryAt)
+}
+
+// pageOnShow reads again which page of the framebuffer is on show. Where the helper draws on the
+// framebuffer's own pages (the 1st gen Show 5, whose kernel has no DRM for it to take the panel with) it
+// pans between them as Present does, so the page this last showed need not be the one showing now, and
+// the cores' first frame would be painted in view.
+func (d *Device) pageOnShow() {
+	if d.f == nil || d.out != nil || d.pages <= 1 {
+		return
+	}
+	var v varInfo
+	if err := ioctl(d.f.Fd(), fbioGetVScreenInfo, unsafe.Pointer(&v)); err != nil {
+		return
+	}
+	if page, ok := pageAt(v.Yoffset, d.panelH, d.pages); ok {
+		d.page, d.v.Yoffset = page, v.Yoffset
+	}
+}
+
+// pageAt is the page of pages, each panelH rows, that a pan to yoffset shows; false for none of them.
+// Worked out unsigned: an offset left by whatever had the framebuffer last (an add-on) can be past
+// what an int holds on 32-bit ARM, where it would turn negative and pass for a page.
+func pageAt(yoffset uint32, panelH, pages int) (int, bool) {
+	page := uint64(yoffset) / uint64(max(panelH, 1))
+	if page >= uint64(max(pages, 0)) {
+		return 0, false
+	}
+	return int(page), true
+}
+
 // gpuSource is what the GPU path shows: the canvas, or, with a filter on, the canvas through it into
 // the display's staging picture, so the helper reads the filtered rows where they were written.
 func (d *Device) gpuSource() *image.RGBA {
@@ -148,16 +189,41 @@ func (d *Device) presentGPU() bool {
 	}
 	src := d.gpuSource()
 	err := lit.present(true, func(measure bool) (int, error) {
+		// Any call on the display waits for a frame given ahead before it, and fails if that frame
+		// did: once this one is presented, only a frame given ahead now is left for settleGPU.
+		d.gpuPath.ahead = false
 		if measure {
 			return d.gpu.PresentMeasured(src)
 		}
-		return -1, d.gpu.Present(src)
+		if lit.gain != 1 {
+			// The lift is on its way out: each step's backlight is written once its frame is on the
+			// panel (lit.present, whose lock this runs under).
+			return -1, d.gpu.Present(src)
+		}
+		// Nothing waits for this frame: the next is drawn while it goes to the panel, as on the
+		// cores, where the turn onto the page happens meanwhile.
+		d.gpuPath.ahead = true
+		return -1, d.gpu.PresentAhead(src)
 	})
 	if err != nil {
 		d.leaveGPU(err)
 		return false
 	}
 	return true
+}
+
+// settleGPU waits for a frame the GPU was given ahead (presentGPU) to be on the panel. One that did not
+// get there takes the screen back to the cores, and is the error.
+func (d *Device) settleGPU() error {
+	if d.gpu == nil || !d.gpuPath.ahead {
+		return nil
+	}
+	d.gpuPath.ahead = false
+	err := d.gpu.Sync()
+	if err != nil {
+		d.leaveGPU(err)
+	}
+	return err
 }
 
 // presentFrameGPU is PresentFrame on the GPU, frame being in the panel's orientation and laid out as
@@ -172,6 +238,7 @@ func (d *Device) presentFrameGPU(frame []byte, over image.Rectangle) bool {
 		layout = gpu.FrameBGRA
 	}
 	if err := lit.present(false, func(bool) (int, error) {
+		d.gpuPath.ahead = false // this frame waits for one given ahead, as presentGPU's do
 		return -1, d.gpu.PresentFrame(frame, d.panelW, d.panelH, layout, over)
 	}); err != nil {
 		d.leaveGPU(err)
@@ -191,6 +258,8 @@ func (d *Device) leaveGPU(err error) {
 		slog.Warn("screen: the panel's color could not be put back; a tint may show twice", "err", err)
 	}
 	d.gpu = nil
+	g.ahead = false
+	d.pageOnShow()
 	useLift(nil)
 	d.tintTable = tintTable(d.tint) // a tint the pipeline was showing is drawn on the cores now
 	if st, err := g.disp.Staging(); err == nil && samePix(d.filter.filtered, st) {

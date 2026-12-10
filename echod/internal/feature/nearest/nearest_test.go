@@ -30,17 +30,22 @@ type house struct {
 	later  []func()
 	opened []time.Time
 	faint  []time.Time
-	// clarity is what each turn opened by wokeClear was told the wake was heard with, and chimedAt when
-	// its sound had played (zero: the turn plays it).
-	clarity  []float64
-	chimedAt []time.Time
+	// clarity is what each turn opened by wokeClear was told the wake was heard with, chimedAt when
+	// its sound had played (zero: the turn plays it), and overTurn whether any claim in the contest
+	// was made over a running turn (#102).
+	clarity   []float64
+	chimedAt  []time.Time
+	overTurn  []bool
+	faintOver []bool
 	// chimes is the wake sounds played as the word was heard (#727), by slot; noChime makes chime play
 	// none, as the voice feature does over a ring, a call slot or a muted microphone.
-	chimes  []int
-	noChime bool
-	at0     int
-	sent    []claim
-	mine    *pending
+	chimes     []int
+	noChime    bool
+	at0        int
+	sent       []claim
+	sentTurns  []turnState
+	refreshers []func()
+	mine       *pending
 }
 
 func newHouse(t *testing.T) *house {
@@ -59,6 +64,7 @@ func newHouse(t *testing.T) *house {
 	n := build()
 	n.enabled = true
 	n.busy = func() bool { return false }
+	n.cancel = func() {}
 	n.canAnswer = func(int) bool { return true }
 	n.wakeWord = func(int) string { return "okay_nabu" }
 	n.score = func() float64 { return 20 }
@@ -67,14 +73,25 @@ func newHouse(t *testing.T) *house {
 	n.interrupting = func() bool { return false }
 	n.peers = func() []announce.Peer { return []announce.Peer{{Name: "Kitchen", Address: "192.0.2.1", Port: 8181}} }
 	n.fanout = func(_ []announce.Peer, mine *pending) { h.sent = append(h.sent, mine.claim); h.mine = mine }
+	n.tellTurn = func(_ []announce.Peer, ts turnState) { h.sentTurns = append(h.sentTurns, ts) }
 	n.now = func() time.Time { return h.now }
 	n.after = func(_ time.Duration, f func()) { h.later = append(h.later, f) }
+	n.afterRefresh = func(_ time.Duration, f func()) func() {
+		active := true
+		h.refreshers = append(h.refreshers, func() {
+			if active {
+				f()
+			}
+		})
+		return func() { active = false }
+	}
 	n.woke = func(_ int, at time.Time) { h.opened = append(h.opened, at) }
 	n.wokeNow = func(int) { h.at0++ }
-	n.wokeClear = func(_ int, at time.Time, clarity float64, chimed time.Time) {
+	n.wokeClear = func(_ int, at time.Time, clarity float64, chimed time.Time, overTurn bool) {
 		h.opened = append(h.opened, at)
 		h.clarity = append(h.clarity, clarity)
 		h.chimedAt = append(h.chimedAt, chimed)
+		h.overTurn = append(h.overTurn, overTurn)
 	}
 	n.chime = func(slot int) time.Time {
 		if h.noChime {
@@ -83,7 +100,10 @@ func newHouse(t *testing.T) *house {
 		h.chimes = append(h.chimes, slot)
 		return h.now
 	}
-	n.faint = func(_ int, at time.Time, _ float64) { h.faint = append(h.faint, at) }
+	n.faint = func(_ int, at time.Time, _ float64, overTurn bool) {
+		h.faint = append(h.faint, at)
+		h.faintOver = append(h.faintOver, overTurn)
+	}
 	h.n = n
 	return h
 }
@@ -168,12 +188,14 @@ func TestNoHouseWordAnswersAtOnce(t *testing.T) {
 	}
 }
 
-func TestBusyAnswersAsBefore(t *testing.T) {
+// A wake word heard while a turn is running here (listening) is claimed with no lead (#102), rather
+// than passed straight to the turn without a decision.
+func TestBusyWakeWordIsClaimed(t *testing.T) {
 	h := newHouse(t)
 	h.n.busy = func() bool { return true }
 	h.n.Woke(0)
-	if h.at0 != 1 || len(h.sent) != 0 {
-		t.Error("in the middle of a turn, the wake word was claimed")
+	if h.at0 != 0 || len(h.sent) != 1 || h.sent[0].Score != 20 {
+		t.Errorf("busy wake: answered at once %d times, claims %+v; want one claim at 20", h.at0, h.sent)
 	}
 }
 
@@ -393,7 +415,7 @@ func TestAPanicDecidingStillAnswers(t *testing.T) {
 	h := newHouse(t)
 	h.n.Woke(0)
 	answered := 0
-	h.n.wokeClear = func(int, time.Time, float64, time.Time) {
+	h.n.wokeClear = func(int, time.Time, float64, time.Time, bool) {
 		answered++
 		if answered == 1 {
 			panic("boom")
@@ -633,20 +655,31 @@ func TestASlowClaimIsAnsweredAndLetGo(t *testing.T) {
 	}
 }
 
-// A device on a call leads by onCallLead: it wins a wake word another device heard about as well, the
-// call being what somebody most likely meant, but not one another device heard clearly better, which
-// was somebody in that room talking to that device.
+// A device on a call leads by onCallLead (6 dB): it wins a wake word another device heard about as well,
+// the call being what somebody most likely meant, but not one another device heard clearly better, which
+// was somebody in that room talking to that device. That lead stays 6 dB even if a turn is also
+// thinking or replying here (#102).
 func TestOnCallLeadsByAMargin(t *testing.T) {
+	if onCallLead != 6 {
+		t.Fatalf("onCallLead = %v, want 6", onCallLead)
+	}
 	for _, c := range []struct {
-		name   string
-		theirs float64
-		opened bool
+		name         string
+		interrupting bool
+		theirs       float64
+		opened       bool
 	}{
-		{"heard about as well elsewhere", 20 + onCallLead - 1, true},
-		{"heard clearly better elsewhere", 20 + onCallLead + 1, false},
+		{"heard about as well elsewhere", false, 20 + onCallLead - 1, true},
+		{"heard clearly better elsewhere", false, 20 + onCallLead + 1, false},
+		{"on a call while replying, heard about as well elsewhere", true, 20 + onCallLead - 1, true},
+		{"on a call while replying, heard clearly better elsewhere", true, 20 + onCallLead + 1, false},
 	} {
 		h := newHouse(t)
 		h.n.onCall = func() bool { return true }
+		if c.interrupting {
+			h.n.busy = func() bool { return true }
+			h.n.interrupting = func() bool { return true }
+		}
 		h.n.Woke(0)
 		if len(h.sent) != 1 || h.sent[0].Score != 20+onCallLead {
 			t.Fatalf("%s: claims sent %+v, want one at %v", c.name, h.sent, 20+onCallLead)

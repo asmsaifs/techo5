@@ -21,6 +21,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/firstrun"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/security"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timezone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/web"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
@@ -178,7 +179,7 @@ func (f *Feature) index(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.settingsPage(r.Context(), w, token, tabOf(q.Get("tab")), q.Get("saved"), q.Get("renamed"), q.Get("problem"),
-		sectionNamed(q.Get("at")), openOf(q.Get("open")), q.Get("scan") != "")
+		sectionNamed(q.Get("at")), openOf(q.Get("open")), q.Get("scan") != "", q.Get("folder"))
 }
 
 // wait starts this browser waiting for a press and gives it the cookie the press will let in.
@@ -364,6 +365,10 @@ func (f *Feature) save(w http.ResponseWriter, r *http.Request) {
 		problem = removeSound(r)
 	case "wakeword-remove":
 		problem = removeWakeWord(r)
+	case "wakeword-remove-stock":
+		problem = removeStockWakeWord(r)
+	case "wakeword-restore":
+		problem = restoreStockWakeWords()
 	case "hacameras":
 		problem = saveHACameras(r)
 	case "reolink":
@@ -480,6 +485,7 @@ var doneSaid = map[string]string{
 	"scheduled":  "web_storage_done_scheduled",
 	"restarting": "web_storage_done_restarting",
 	"freed":      "web_libraries_done_freed",
+	"restored":   "web_wakewords_done_restored",
 }
 
 // doneWords is what the page says for a redirect's code; anything else is a save.
@@ -522,8 +528,10 @@ func doneCode(what string, r *http.Request) string {
 		return "restarting"
 	case "house-join":
 		return "joining"
-	case "font-remove", "sound-remove", "wakeword-remove", "library-remove":
+	case "font-remove", "sound-remove", "wakeword-remove", "wakeword-remove-stock", "library-remove":
 		return "removed"
+	case "wakeword-restore":
+		return "restored"
 	case "library-clear":
 		return "freed"
 	case "wakeclips-test":
@@ -578,13 +586,13 @@ func (f *Feature) lockedPage(w http.ResponseWriter, mine bool, said string) {
 }
 
 // settingsPage draws a tab. open is which of its cards the address asks to be drawn open (openOf).
-func (f *Feature) settingsPage(ctx context.Context, w http.ResponseWriter, token, tab, saved, renamed, problem, at, open string, scan bool) {
+func (f *Feature) settingsPage(ctx context.Context, w http.ResponseWriter, token, tab, saved, renamed, problem, at, open string, scan bool, photoBrowse string) {
 	head(w)
 	pageTop(w, token)
 	// What the last save did is said in the section it was made in (section.go). The sections are
 	// drawn first and sent after, so that when none of them is that section it can still be said here,
 	// above them; and so that the rail, sent before them, can list the cards they drew.
-	page, sections := w, &sectionWriter{ResponseWriter: w, saved: saved, problem: problem, at: at, open: open}
+	page, sections := w, &sectionWriter{ResponseWriter: w, saved: saved, problem: problem, at: at, open: open, photoBrowse: photoBrowse}
 	w = sections
 	defer func() {
 		fmt.Fprint(page, `<div class="layout">`)
@@ -836,11 +844,14 @@ func timeServerSummary(server string) []string {
 	return []string{server, tr("web_page_time_server_then_internet")}
 }
 
+// securityState is what the security feature reports right now; a variable for the tests.
+var securityState = func() security.State { return security.Get().State() }
+
 // switchedOnSection says what the device has open. It shows and does not change: a web page that could
 // open SSH would be a bigger hole than the convenience is worth, so these stay on the device's own
 // screen and in Home Assistant.
 func switchedOnSection(w http.ResponseWriter) {
-	s := config.Get().Security
+	sec := securityState()
 	onOff := func(on bool) string {
 		if on {
 			return tr("web_page_switch_on")
@@ -849,7 +860,7 @@ func switchedOnSection(w http.ResponseWriter) {
 	}
 	// A panel has no SSH and no camera page at all (privacy_panel.go): "off" would send somebody
 	// looking for a switch that is not there.
-	ssh, camera, missing := onOff(s.SSH), onOff(s.Camera), ""
+	ssh, camera, missing := onOff(sec.SSH), onOff(sec.Camera), ""
 	if !sshHere {
 		ssh = tr("web_page_switch_not_here")
 	}
@@ -860,8 +871,11 @@ func switchedOnSection(w http.ResponseWriter) {
 		missing = " " + tr(notHereWhy)
 	}
 	sectionOpen(w, "switchedon", tr("web_page_switched_on"))
-	fmt.Fprintf(w, `<p style="margin:0">%s</p>
-	 <p class="note">%s</p>`, trf("web_page_switched_on_line_s_s_s", ssh, camera, onOff(s.Screen)), trf("web_page_switched_on_note_s", missing))
+	fmt.Fprintf(w, `<p style="margin:0">%s</p>`, trf("web_page_switched_on_line_s_s_s", ssh, camera, onOff(sec.Screen)))
+	if sshHere && sec.SSHNoKeys {
+		fmt.Fprintf(w, `<p class="note">%s</p>`, tr("web_page_ssh_no_keys"))
+	}
+	fmt.Fprintf(w, `<p class="note">%s</p>`, trf("web_page_switched_on_note_s", missing))
 	sectionClose(w)
 }
 

@@ -38,9 +38,10 @@ func hasScreen() bool { return addons.Family() != "dot" }
 var isSkylight = layout.Skylight
 
 // canHoldScreen is whether this device allows an add-on to hold the screen on its page (screen.hold):
-// every screen device with both volume buttons, and never a Dot or the Skylight Calendar 15, which has
-// no volume buttons in TECHO5's device tree to release a held screen if Home Assistant is down while the
-// setup page is off.
+// every screen device with both volume buttons, never a Dot, and never the Skylight Calendar 15. The
+// Skylight's two volume keys are adc-keys on one ADC channel (a resistor ladder), and Linux adc-keys
+// reports only the one key nearest the voltage read, so both are never down together and the
+// both-buttons release could not fire if Home Assistant is down while the setup page is off.
 func canHoldScreen() bool { return hasScreen() && !isSkylight() }
 
 // screenCaps strips screen.hold on a device that cannot release a held screen from its buttons.
@@ -159,8 +160,8 @@ func (h *Host) ReleaseScreen(id string) string {
 // volumeReleaseHold is how long Volume Up and Volume Down must be held together to end an add-on's
 // hold on the screen. Every Echo with a screen and the ThinkSmart View (gpio-keys Volume Up and
 // pm8941_resin Volume Down, with a mute slide switch rather than a holdable mute button) have both
-// keys, whereas the Skylight Calendar 15 has no volume keys in TECHO5's device tree and is refused
-// screen.hold. Holding a single key does not end the hold.
+// keys. The Skylight Calendar 15's keys share one ADC channel and are never reported down together,
+// so it is refused screen.hold. Holding a single key does not end the hold.
 const volumeReleaseHold = 5 * time.Second
 
 // Variables for tests of the volume-buttons escape.

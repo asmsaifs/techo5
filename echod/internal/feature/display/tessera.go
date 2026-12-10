@@ -92,9 +92,9 @@ type sheetSource interface {
 	SetHVACMode(entity, mode string)
 }
 
-// sheets is the source of the dashboard shown: the sheets go with the page they open over.
+// sheets is the source of the dashboard shown: the sheets go with the page they open over (#931).
 func sheets() sheetSource {
-	if dashboard.Get().Mode() == config.DashboardTessera {
+	if dashboard.Get().ActiveMode() == config.DashboardTessera {
 		return tessSheets{}
 	}
 	return dashboard.Get()
@@ -389,7 +389,7 @@ func (r *paint) tessTile(b image.Rectangle, t tessera.Placed, pal dashPal, adj d
 	if t.Confirm {
 		card = lerp(pal.card, swatches["red"], 0.3)
 	}
-	r.roundFill(b, pal.rad, card, card)
+	r.card(b, pal.rad, card)
 	if t.Plugin != "" {
 		r.tessPlugin(b, t, pal, card, now)
 		return nil

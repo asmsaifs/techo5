@@ -49,7 +49,7 @@ func TestATurnsHistoryWaitsForRoom(t *testing.T) {
 		time.Sleep(historyWait / 5)
 		_ = (<-c.out)()
 	}()
-	c.sendHistory(context.Background(), be, []byte{5, 6, 7, 8})
+	c.sendHistory(context.Background(), be, []byte{5, 6, 7, 8}, 0)
 	if c.audioDropped.Load() != 1 {
 		t.Fatal("the history was dropped although room came within historyWait")
 	}
@@ -63,7 +63,7 @@ func TestATurnsHistoryWaitsForRoom(t *testing.T) {
 	for range outDepth {
 		c.sendAudio(be, []byte{1, 2})
 	}
-	c.sendHistory(context.Background(), be, []byte{5, 6})
+	c.sendHistory(context.Background(), be, []byte{5, 6}, 0)
 	if c.audioDropped.Load() != 2 {
 		t.Fatalf("dropped %d, want the history that found no room counted", c.audioDropped.Load())
 	}
@@ -73,8 +73,8 @@ func TestATurnsHistoryWaitsForRoom(t *testing.T) {
 // maxNoisePayload); the wire refuses a larger one rather than splitting it.
 const noiseMessage = 65515
 
-// A wake held for the house's decision has the longest history a turn sends, mic.Held: three seconds,
-// 96 KB. It goes up in pieces each well inside one encrypted message, all of it and in order, through
+// A wake held for the house's decision has the longest history a turn sends, mic.Held: ten seconds,
+// 320 KB. It goes up in pieces each well inside one encrypted message, all of it and in order, through
 // a queue the size of the real one with Home Assistant reading as it fills (#728).
 func TestALongHeldHistoryGoesInFramesUnderTheLimit(t *testing.T) {
 	c := newConversation(&esphome.VoiceSatellite{})
@@ -100,7 +100,7 @@ func TestALongHeldHistoryGoesInFramesUnderTheLimit(t *testing.T) {
 	for i := range history {
 		history[i] = byte(i * 7)
 	}
-	c.sendHistory(context.Background(), be, history)
+	c.sendHistory(context.Background(), be, history, 0)
 	stop()
 	<-done
 

@@ -100,18 +100,23 @@ var capabilityLines = map[string]string{
 	addonapi.CapEvents:           "web_addon_cap_events",
 	addonapi.CapSpeak:            "web_addon_cap_speak",
 	addonapi.CapSound:            "web_addon_cap_sound",
+	addonapi.CapSoundTone:        "web_addon_cap_sound_tone",
 	addonapi.CapTimers:           "web_addon_cap_timers",
 	addonapi.CapKeepAwake:        "web_addon_cap_keepawake",
 	addonapi.CapSettings:         "web_addon_cap_settings",
 	addonapi.CapEntities:         "web_addon_cap_entities",
 	addonapi.CapMedia:            "web_addon_cap_media",
+	addonapi.CapRadioControl:     "web_addon_cap_radio_control",
 	addonapi.CapScreen:           "web_addon_cap_screen",
 	addonapi.CapScreenHold:       "web_addon_cap_screen_hold",
 	addonapi.CapScreenFull:       "web_addon_cap_screen_full",
+	addonapi.CapScreenFace:       "web_addon_cap_screen_face",
 	addonapi.CapPanel:            "web_addon_cap_panel",
 	addonapi.CapTurnStyle:        "web_addon_cap_turn_style",
+	addonapi.CapScreenSkin:       "web_addon_cap_screen_skin",
 	addonapi.CapVoiceEvents:      "web_addon_cap_voice_events",
 	addonapi.CapVoiceTranscripts: "web_addon_cap_voice_transcripts",
+	addonapi.CapMicListen:        "web_addon_cap_mic_listen",
 	addonapi.CapHARead:           "web_addon_cap_ha_read",
 	addonapi.CapHACall:           "web_addon_cap_ha_call",
 	addonapi.CapLibraryRead:      "web_addon_cap_library_read",
@@ -123,7 +128,7 @@ var capabilityLines = map[string]string{
 // boldCapabilities are the capabilities whose line is in bold, as running as root is: what they let an
 // add-on have reaches past the device (the words said to it, and the rest of the home through Home
 // Assistant) or locks the device's screen, and the owner should not pass over it.
-var boldCapabilities = []string{addonapi.CapScreenHold, addonapi.CapPanel, addonapi.CapVoiceTranscripts, addonapi.CapHARead, addonapi.CapHACall,
+var boldCapabilities = []string{addonapi.CapScreenHold, addonapi.CapPanel, addonapi.CapVoiceTranscripts, addonapi.CapMicListen, addonapi.CapHARead, addonapi.CapHACall,
 	addonapi.CapLibraryRead}
 
 // capabilityLine is a capability's line, for a version that lists commands and entities as given.
@@ -497,8 +502,10 @@ func addonWrites(w http.ResponseWriter, s addons.Status) {
 	fmt.Fprintf(w, `<p class="note" style="margin:.2rem 0">%s</p>`, trf("web_addons_writes_s", n))
 }
 
-// addonsAvailable is the catalog's add-ons not installed here: each with what it asks for, and the
-// warning and its box; or grayed out with the reason when it does not run here.
+// addonsAvailable is the catalog's add-ons not installed here, drawn as a collapsed list of rows so
+// the catalog reads as a list rather than a wall of warnings. Opening a row shows what it asks for
+// and its install form; with the page's script on, the warning and its box move into a modal dialog
+// opened by Install, while without script they stay inline in the form and post the same way.
 func addonsAvailable(w http.ResponseWriter, token string, available []addons.Listing) {
 	var list []addons.Listing
 	for _, l := range available {
@@ -509,16 +516,20 @@ func addonsAvailable(w http.ResponseWriter, token string, available []addons.Lis
 	if len(list) == 0 {
 		return
 	}
-	fmt.Fprintf(w, `<h3>%s</h3>`, tr("web_addons_available"))
+	fmt.Fprintf(w, `<h3>%s</h3><div class="addons">`, tr("web_addons_available"))
 	for _, l := range list {
 		a, v := l.Addon, l.Version
 		style := ""
-		if !l.Runs {
+		if !l.Runs || l.NeedsNewer {
 			style = ` style="opacity:.6"`
 		}
-		fmt.Fprintf(w, `<div%s><h4>%s <span class="note">%s</span></h4><p style="margin:.2rem 0">%s</p>`, style,
-			html.EscapeString(a.Name), trf("web_addons_version_by_s_s", html.EscapeString(v.Version), html.EscapeString(a.Author)),
-			html.EscapeString(a.Summary))
+		verBy := trf("web_addons_version_by_s_s", html.EscapeString(v.Version), html.EscapeString(a.Author))
+		fmt.Fprintf(w, `<details class="addon" name="addon"%s><summary><span class="ttl">%s</span><span class="sum">%s</span><span class="ver">%s</span></summary><div class="in">`,
+			style, html.EscapeString(a.Name), html.EscapeString(a.Summary), verBy)
+		if a.Summary != "" {
+			fmt.Fprintf(w, `<p style="margin:.2rem 0">%s</p>`, html.EscapeString(a.Summary))
+		}
+		fmt.Fprintf(w, `<p class="note" style="margin:.2rem 0">%s</p>`, verBy)
 		page := a.Page
 		if page == "" {
 			page = a.Repo
@@ -526,8 +537,8 @@ func addonsAvailable(w http.ResponseWriter, token string, available []addons.Lis
 		if l.NeedsNewer {
 			// Nothing of the version was read but its number, so there is nothing of what it asks to show:
 			// only that a newer TECHO5 lists it in full.
-			fmt.Fprintf(w, `<p class="note">%s <a href="%s">%s</a>.</p></div>`,
-				trf("web_addons_not_here_s", html.EscapeString(l.Why)), html.EscapeString(page), tr("web_addons_its_page"))
+			fmt.Fprintf(w, `<p class="note">%s <a href="%s">%s</a>.</p><p>%s</p></div></details>`,
+				trf("web_addons_not_here_s", html.EscapeString(l.Why)), html.EscapeString(page), tr("web_addons_its_page"), addonCloseButton())
 			continue
 		}
 		needs := []string{}
@@ -540,7 +551,7 @@ func addonsAvailable(w http.ResponseWriter, token string, available []addons.Lis
 			trf("web_addons_needs_s", html.EscapeString(strings.Join(needs, ", "))), html.EscapeString(page), tr("web_addons_its_page"))
 		addonsAsk(w, v, l.Files, l.AsRoot)
 		if !l.Runs {
-			fmt.Fprintf(w, `<p class="note">%s</p></div>`, trf("web_addons_not_here_s", html.EscapeString(l.Why)))
+			fmt.Fprintf(w, `<p class="note">%s</p><p>%s</p></div></details>`, trf("web_addons_not_here_s", html.EscapeString(l.Why)), addonCloseButton())
 			continue
 		}
 		fmt.Fprintf(w, `<form method="post" action="/setup/save"%s>`, busy(busyInstall))
@@ -548,9 +559,18 @@ func addonsAvailable(w http.ResponseWriter, token string, available []addons.Lis
 		// What the card showed goes back with the form, so the install is of what was read (catalog.Shown).
 		fmt.Fprintf(w, `<input type="hidden" name="id" value="%s"><input type="hidden" name="version" value="%s"><input type="hidden" name="shown" value="%s">`,
 			html.EscapeString(a.ID), html.EscapeString(v.Version), html.EscapeString(l.Shown))
-		fmt.Fprint(w, `<div class="banner bad">`+addonWarning()+addonsBox(a.Name, a.Author)+`</div>`)
-		fmt.Fprintf(w, `<p><button type="submit">%s</button></p></form></div>`, trf("web_addons_install_s", html.EscapeString(a.Name)))
+		fmt.Fprintf(w, `<div class="banner bad addon-warn" data-cancel="%s">%s%s</div>`,
+			trAttr("web_cancel"), addonWarning(), addonsBox(a.Name, a.Author))
+		fmt.Fprintf(w, `<p class="btns"><button type="submit">%s</button> %s</p></form></div></details>`, trf("web_addons_install_s", html.EscapeString(a.Name)), addonCloseButton())
 	}
+	fmt.Fprint(w, `</div>`)
+}
+
+// addonCloseButton closes an opened catalog row, for someone who only wanted to read about the add-on:
+// the row's title closes it too, but nothing on the row says so. It is drawn hidden and brought out by
+// the page's script, which gives it its use, so there is no button that does nothing without script.
+func addonCloseButton() string {
+	return `<button type="button" class="quiet addon-close" hidden>` + html.EscapeString(tr("close")) + `</button>`
 }
 
 // addonsFound is what was put on the device by hand, with the warning and no box.

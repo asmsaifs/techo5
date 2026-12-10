@@ -5,6 +5,8 @@ package display
 import (
 	"image"
 	"image/color"
+
+	"github.com/HuskerMinion/techo5/echod/internal/lib/skinpack"
 )
 
 // The Show's settings screen: a rail of categories on the left with the chosen one raised out of it,
@@ -67,7 +69,9 @@ func (r *paint) nextCard(w, h int) image.Rectangle {
 }
 
 // baseKey is what the settings screen's unchanging part depends on: the category, the card's
-// heading, the palette and the font its words are drawn in.
+// heading, the palette, the skin and its pack in force, and the font its words are drawn in.
+// Keeping the pack pointer catches an add-on that sends a revised pack under the same skin id
+// with the same five base colors but different card styling.
 type baseKey struct {
 	sel            category
 	title, blurb   string
@@ -75,13 +79,16 @@ type baseKey struct {
 	w, h           int
 	font           fontKey
 	lang           string
+	skin           string
+	pack           *skinpack.Pack
 }
 
 // settingsBase paints the ground, the rail and the empty card with its heading. It is the costly
 // part, soft shadows and gradients a pixel at a time, and the same every frame until the category, the
-// heading, the theme, the font or the language changes, so it is kept and copied.
+// heading, the theme, the skin, its pack, the font or the language changes, so it is kept and copied.
 func (r *renderer) settingsBase(sel category, title, blurb string) {
-	key := baseKey{sel, title, blurb, walnut, amber, cream, dim, ember, r.w, r.h, r.faceKey(), screenLang()}
+	sk := skin()
+	key := baseKey{sel, title, blurb, walnut, amber, cream, dim, ember, r.w, r.h, r.faceKey(), screenLang(), sk, skinPackOf(sk)}
 	if r.base != nil && r.baseKey == key {
 		copy(r.dst.Pix, r.base.Pix)
 		return
@@ -102,7 +109,8 @@ func (r *renderer) settingsBase(sel category, title, blurb string) {
 			// The card floats above the rail: its shadow falls across the raised one's end, which the
 			// kept shell (drawn before the rail) cannot hold, so that sliver is laid on again here.
 			px0, py0, px1, py1 := rectF(pill)
-			r.roundShadowIn(r.nextCard(r.w, r.h), r.cardRad(), r.sf(22), r.s(8), shadowAlpha(), pill.Inset(-1), func(x, y int) float64 {
+			next := r.nextCard(r.w, r.h)
+			r.roundShadowIn(next, r.cardRadius(next, r.cardRad()), r.sf(22), r.s(8), shadowAlpha(), pill.Inset(-1), func(x, y int) float64 {
 				return clamp01(0.5 - rrDist(float64(x)+0.5, float64(y)+0.5, px0, py0, px1, py1, rad))
 			})
 			fg, face = onAccent(), fc.navBold
@@ -125,9 +133,10 @@ func (r *renderer) settingsBase(sel category, title, blurb string) {
 }
 
 // settingsShell paints what every category shares, the ground, Done and the empty card, from a copy
-// kept until the theme, font or language changes: its gradients and the card's shadow are most of the drawing.
+// kept until the theme, skin pack, font or language changes: its gradients and the card's shadow are most of the drawing.
 func (r *renderer) settingsShell() {
-	key := baseKey{g: walnut, a: amber, t: cream, d: dim, rl: ember, w: r.w, h: r.h, font: r.faceKey(), lang: screenLang()}
+	sk := skin()
+	key := baseKey{g: walnut, a: amber, t: cream, d: dim, rl: ember, w: r.w, h: r.h, font: r.faceKey(), lang: screenLang(), skin: sk, pack: skinPackOf(sk)}
 	if r.shell != nil && r.shellKey == key {
 		copy(r.dst.Pix, r.shell.Pix)
 		return
@@ -135,17 +144,18 @@ func (r *renderer) settingsShell() {
 	fc := r.faces()
 	r.vgradient(r.dst.Bounds(), shift(walnut, 7), shift(walnut, -3))
 	done := image.Rect(r.s(12), r.h-r.s(66), r.railW()-r.s(10), r.h-r.s(16))
-	rad := r.sf(25)
+	rad := r.cardRadius(done, r.sf(25))
 	r.roundShadow(done, rad, r.sf(8), r.s(3), shadowAlpha()*0.6)
-	r.roundFill(done, rad, surface(3), surface(2))
+	r.cardTwo(done, r.sf(25), surface(3), surface(2))
 	r.roundStroke(done, rad, r.sf(100)/100*1.2, ember)
 	r.text(fc.button, tr("done"), done.Min.X+(done.Dx()-r.width(fc.button, tr("done")))/2, done.Min.Y+r.s(33), cream)
 
 	// The card, floating over the ground.
 	card := r.nextCard(r.w, r.h)
-	r.roundShadow(card, r.cardRad(), r.sf(22), r.s(8), shadowAlpha())
-	r.roundFill(card, r.cardRad(), surface(2), surface(1))
-	r.roundHighlight(card, r.cardRad())
+	crad := r.cardRadius(card, r.cardRad())
+	r.roundShadow(card, crad, r.sf(22), r.s(8), shadowAlpha())
+	r.cardTwo(card, r.cardRad(), surface(2), surface(1))
+	r.roundHighlight(card, crad)
 
 	if r.shell == nil || r.shell.Rect != r.dst.Rect {
 		r.shell = image.NewRGBA(r.dst.Rect)

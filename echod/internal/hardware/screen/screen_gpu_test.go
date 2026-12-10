@@ -3,10 +3,12 @@
 package screen
 
 import (
+	"errors"
 	"image"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -113,6 +115,116 @@ func TestGPUFallBackAndBack(t *testing.T) {
 	}
 }
 
+// The screen wants a frame of its own when the helper that drew it has gone, so the cores take the panel
+// back at once, and when the wait to try the GPU again is over; not while the GPU draws, nor within the
+// wait.
+func TestGPUWants(t *testing.T) {
+	d, log := gpuDevice(t, gputest.Config{Panel: "4x8"})
+	if err := d.Present(); err != nil {
+		t.Fatal(err)
+	}
+	if d.Wants() {
+		t.Fatal("wants a frame while the GPU draws")
+	}
+	pid := helperPid(t, log.Ops("hello")[0])
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); !d.Wants(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the helper died and no frame is wanted")
+		}
+	}
+	if err := d.Present(); err != nil {
+		t.Fatal(err)
+	}
+	if d.gpu != nil {
+		t.Fatal("still on the GPU after its helper died")
+	}
+	if d.Wants() {
+		t.Fatal("wants a frame within the wait to try the GPU again")
+	}
+	d.gpuPath.retryAt = time.Now()
+	if !d.Wants() {
+		t.Fatal("the wait is over and no frame is wanted")
+	}
+	if err := d.Present(); err != nil || d.gpu == nil {
+		t.Fatalf("not back on the GPU: %v", err)
+	}
+	if d.Wants() {
+		t.Fatal("wants a frame once back on the GPU")
+	}
+}
+
+// Yielding the panel to an add-on waits for a frame given the GPU ahead before the helper is stopped, as
+// Close does: a helper stopped with its job still running can crash kbase.
+func TestGPUYieldWaitsForTheFrameAhead(t *testing.T) {
+	d, log := gpuDevice(t, gputest.Config{Panel: "4x8"})
+	oldSys, oldDev, oldGrant := panelSysRoot, panelDevRoot, grantNode
+	t.Cleanup(func() { panelSysRoot, panelDevRoot, grantNode = oldSys, oldDev, oldGrant; gpu.SetYielded(false) })
+	panelSysRoot, panelDevRoot = t.TempDir(), t.TempDir()
+	grantNode = func(string, uint32) (savedNode, bool) { return savedNode{}, false }
+	if err := d.Present(); err != nil {
+		t.Fatal(err)
+	}
+	if !d.gpuPath.ahead {
+		t.Fatal("the frame was not given ahead")
+	}
+	if _, err := d.Yield(30001); err != nil {
+		t.Fatal(err)
+	}
+	if s := log.Ops("sync"); len(s) != 1 {
+		t.Fatalf("syncs %q: the frame ahead was not waited for before the helper was stopped", s)
+	}
+}
+
+// A frame presented after one given ahead waited for it, so Settle has nothing left to wait for and
+// asks the helper for no sync.
+func TestGPUSettleAfterAFrameThatWaited(t *testing.T) {
+	d, log := gpuDevice(t, gputest.Config{Panel: "4x8"})
+	if err := d.Present(); err != nil {
+		t.Fatal(err)
+	}
+	if !d.gpuPath.ahead {
+		t.Fatal("the frame was not given ahead")
+	}
+	if err := d.PresentFrame(make([]byte, 4*8*4), image.Rectangle{}); err != nil {
+		t.Fatal(err)
+	}
+	if d.gpuPath.ahead {
+		t.Fatal("a frame that waited for the one ahead left it to settle")
+	}
+	if err := d.Settle(); err != nil {
+		t.Fatal(err)
+	}
+	if s := log.Ops("sync"); len(s) != 0 {
+		t.Fatalf("syncs %q: want none, the frame ahead was waited for already", s)
+	}
+}
+
+// The page on show is one of the framebuffer's pages or none: an offset past them, however large, is
+// none (on 32-bit ARM one past 2^31 used to turn negative and pass for a page).
+func TestPageAt(t *testing.T) {
+	for _, c := range []struct {
+		y        uint32
+		h, pages int
+		page     int
+		ok       bool
+	}{
+		{0, 960, 2, 0, true},
+		{960, 960, 2, 1, true},
+		{1919, 960, 2, 1, true},
+		{1920, 960, 2, 0, false},
+		{1 << 31, 960, 2, 0, false},
+		{^uint32(0), 960, 2, 0, false},
+		{^uint32(0), 0, 2, 0, false},
+	} {
+		if page, ok := pageAt(c.y, c.h, c.pages); page != c.page || ok != c.ok {
+			t.Errorf("pageAt(%d, %d, %d) = %d, %v; want %d, %v", c.y, c.h, c.pages, page, ok, c.page, c.ok)
+		}
+	}
+}
+
 // A failure soon after coming back doubles the wait.
 func TestGPURetryBacksOff(t *testing.T) {
 	d, _ := gpuDevice(t, gputest.Config{Panel: "4x8"})
@@ -204,4 +316,46 @@ func TestGPUFallbackResetsTheTint(t *testing.T) {
 	if d.tintTable == nil {
 		t.Error("the cores do not tint after the fallback")
 	}
+}
+
+// A frame given to the helper ahead that then fails is told to the screen, never lost: at the Settle
+// that waits for it, which takes the screen to the cores, or at the next Present, which the cores draw.
+func TestGPUFrameAheadFails(t *testing.T) {
+	t.Run("settle", func(t *testing.T) {
+		d, log := gpuDevice(t, gputest.Config{Panel: "4x8", Late: syscall.EIO})
+		if err := d.Present(); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Settle(); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("Settle after a failed frame: %v, want EIO", err)
+		}
+		if d.gpu != nil || DrawnByGPU() {
+			t.Fatal("still on the GPU after its frame failed")
+		}
+		if len(log.Ops("late")) != 1 {
+			t.Fatalf("the failure was told %d times", len(log.Ops("late")))
+		}
+	})
+	t.Run("next present", func(t *testing.T) {
+		d, _ := gpuDevice(t, gputest.Config{Panel: "4x8", Late: syscall.EIO})
+		canvas := d.Canvas()
+		for i := range canvas.Pix {
+			canvas.Pix[i] = 0x80
+		}
+		if err := d.Present(); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Present(); err != nil { // told of the last frame's failure: the cores draw this one
+			t.Fatal(err)
+		}
+		if err := d.Settle(); err != nil {
+			t.Fatal(err)
+		}
+		if d.gpu != nil {
+			t.Fatal("still on the GPU after its frame failed")
+		}
+		if d.mem[0] != 0x80 {
+			t.Fatalf("the cores did not draw the frame: %x", d.mem[:8])
+		}
+	})
 }

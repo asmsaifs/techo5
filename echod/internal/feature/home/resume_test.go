@@ -667,3 +667,135 @@ func TestOnlyHomeAssistantsStreamIsAdopted(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 }
+
+// Quick back and forward taps step through stations faster than their streams start (D935): three
+// taps ask for three stations before the first stream arrives, so that stream takes the claim, and
+// the streams after it are the later steps' stations, the last of them the one the taps settled on.
+// It is live radio and the station put back on, not plain media.
+func TestStationsSteppedFasterThanTheirStreamsStartAreAllLive(t *testing.T) {
+	f := &Feature{}
+	f.mu.Lock()
+	f.askStation("FM1")
+	f.mu.Unlock()
+	if !f.liveURL("http://p/fm1") {
+		t.Fatal("the first station's stream was not live")
+	}
+
+	f.mu.Lock()
+	f.askStation("FM2")
+	f.askStation("FM3")
+	f.mu.Unlock()
+	if !f.liveURL("http://p/fm2") {
+		t.Fatal("the first step's stream was not live")
+	}
+	f.mu.Lock()
+	f.askStation("FM4")
+	f.mu.Unlock()
+	if !f.liveURL("http://p/fm3") {
+		t.Fatal("the second step's stream, started after the third tap, was not live")
+	}
+	// A favorites script may stop the player before it plays the last step's stream.
+	f.mu.Lock()
+	f.stopped()
+	f.mu.Unlock()
+	if !f.liveURL("http://p/fm4") {
+		t.Fatal("the stream of the station the taps settled on was not live (D935)")
+	}
+	f.mu.Lock()
+	asked, stationURL := f.asked, f.stationURL
+	f.mu.Unlock()
+	if asked != "FM4" || stationURL != "http://p/fm4" {
+		t.Errorf("the station put back on is %q at %q, expected FM4 at its stream", asked, stationURL)
+	}
+	// Every step's stream came: what plays next is something else.
+	if f.liveURL("http://p/clip") {
+		t.Error("a clip after the steps' streams was taken for live radio")
+	}
+	if !f.liveURL("http://p/fm4") {
+		t.Error("the settled station's stream started again was not live")
+	}
+
+	// Steps whose streams never came (a script in restart mode calls off the earlier runs): once the
+	// last claim's time has passed, what starts is not taken for them.
+	f.mu.Lock()
+	f.askStation("FM1")
+	f.askStation("FM2")
+	f.mu.Unlock()
+	if !f.liveURL("http://p/fm2b") {
+		t.Fatal("the settled station's stream was not live")
+	}
+	f.mu.Lock()
+	f.claimAt = time.Now().Add(-liveClaim - time.Second)
+	f.mu.Unlock()
+	if f.liveURL("http://p/song") {
+		t.Error("a stream long after the steps was taken for a step's station")
+	}
+
+	// Nor does a station asked for later, once their time has passed: the count is not carried over.
+	f.mu.Lock()
+	f.askStation("FM5")
+	f.mu.Unlock()
+	if !f.liveURL("http://p/fm5") {
+		t.Fatal("a later station's stream was not live")
+	}
+	if f.liveURL("http://p/song2") {
+		t.Error("steps that never came were carried over to a later station")
+	}
+
+	// A claim for a station Home Assistant names (maybe another room's) is no step: a station asked
+	// for here while it waits leaves nothing owed after its own stream.
+	f.mu.Lock()
+	f.claim("Other room", stationClaim)
+	f.askStation("FM1")
+	f.mu.Unlock()
+	if !f.liveURL("http://p/fm1d") {
+		t.Fatal("the station asked for here was not live")
+	}
+	if f.liveURL("http://p/song3") {
+		t.Error("a claim Home Assistant named was counted as a step")
+	}
+
+	// A Stop ends them too.
+	f.mu.Lock()
+	f.askStation("FM1")
+	f.askStation("FM2")
+	f.mu.Unlock()
+	f.liveURL("http://p/fm1c")
+	f.mu.Lock()
+	f.forgetStation()
+	f.mu.Unlock()
+	if f.liveURL("http://p/song") {
+		t.Error("a stream after a Stop was taken for a stepped station")
+	}
+}
+
+// One of several stations stepped through quickly failing (Home Assistant refused it) takes away only
+// its own stream: the last one failing leaves an earlier step's stream to be the station, and an earlier
+// one failing leaves no stream owed that would take something else for radio.
+func TestAFailedStepTakesAwayOnlyItsOwnStream(t *testing.T) {
+	f := &Feature{}
+	f.mu.Lock()
+	f.askStation("FM1")
+	f.askStation("FM2")
+	f.mu.Unlock()
+	f.unask("FM2")
+	if !f.liveURL("http://p/fm1") {
+		t.Fatal("the earlier step's stream was not live after the last step failed")
+	}
+	if f.liveURL("http://p/song") {
+		t.Error("a stream after the failed last step was taken for radio")
+	}
+
+	f.mu.Lock()
+	f.askStation("FM1")
+	f.askStation("FM2")
+	f.askStation("FM3")
+	f.mu.Unlock()
+	f.unask("FM2")
+	if !f.liveURL("http://p/fm1b") || !f.liveURL("http://p/fm3b") {
+		t.Fatal("the steps that did start were not live")
+	}
+	if f.liveURL("http://p/song2") {
+		t.Error("an earlier failed step left a stream owed, and something else was taken for radio")
+	}
+}

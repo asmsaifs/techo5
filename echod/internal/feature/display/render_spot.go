@@ -75,9 +75,11 @@ func (r *roundRenderer) timeLine(now time.Time, baseline int) {
 const ampmEdge = 48
 
 type roundScene struct {
-	// addonPage is an add-on's page, when one is up and nothing more pressing is; addonCard the newest
+	// addonPage is an add-on's page, when one is up and nothing more pressing is; addonFace is an
+	// add-on's page drawn in the clock's place as the home screen (face1); addonCard the newest
 	// add-on's card over the clock face or the night clock (addon_screen_spot.go).
 	addonPage *addonPageView
+	addonFace *addonFaceView
 	addonCard *addonCardView
 
 	// notifyPulse is how strongly a ringing critical notification pulses red (notifyPulse), 0 for none.
@@ -95,28 +97,29 @@ type roundScene struct {
 	dashScroll int
 	dashAdjust dashAdjusting
 
-	now          time.Time
-	phase        string // idle, listening, thinking, replying, lingering
-	heard, reply string
-	failed       string  // why the request failed, while its line lingers in the answer's place (turn_failed.go)
-	said         float64 // how much of the reply the voice has said, 0 to 1 (voice.Spoken)
-	eq           *eqView // a turn's picture, when turns are drawn as the wave or the bars
-	cue          string  // a turn's phase, when turns are a cue over the face and phase is idle (turn_cue.go)
-	muted        bool
-	mutedSubtle  bool   // the muted ring drawn thin and dim (mutering_spot.go)
-	linkDown     string // what the device has lost, its Wi-Fi or Home Assistant, for the clock faces to say (link_status.go)
-	noIdleRing   bool   // no gray track while nothing else is on the rim (rimdot_spot.go)
-	listening    bool   // the room is being listened to in a browser (feature/babymon)
-	playing      bool
-	paused       bool
-	volume       int
-	maxVolume    int
-	showVolume   bool
-	timers       []timer.Countdown
-	menuOpen     bool
-	menuMode     menuMode
-	menuSel      int     // the chosen item, at or turning to the top
-	menuRot      float64 // the dial's rotation, radians clockwise
+	now            time.Time
+	phase          string // idle, listening, thinking, replying, lingering
+	heard, reply   string
+	failed         string  // why the request failed, while its line lingers in the answer's place (turn_failed.go)
+	said           float64 // how much of the reply the voice has said, 0 to 1 (voice.Spoken)
+	eq             *eqView // a turn's picture, when turns are drawn as the wave or the bars
+	cue            string  // a turn's phase, when turns are a cue over the face and phase is idle (turn_cue.go)
+	muted          bool
+	mutedSubtle    bool   // the muted ring drawn thin and dim (mutering_spot.go)
+	linkDown       string // what the device has lost, its Wi-Fi or Home Assistant, for the clock faces to say (link_status.go)
+	noIdleRing     bool   // no gray track while nothing else is on the rim (rimdot_spot.go)
+	listening      bool   // the room is being listened to in a browser (feature/babymon)
+	addonListening bool   // an add-on is receiving room audio right now (mic1, addon_mic.go)
+	playing        bool
+	paused         bool
+	volume         int
+	maxVolume      int
+	showVolume     bool
+	timers         []timer.Countdown
+	menuOpen       bool
+	menuMode       menuMode
+	menuSel        int     // the chosen item, at or turning to the top
+	menuRot        float64 // the dial's rotation, radians clockwise
 
 	timerRinging bool
 
@@ -193,6 +196,10 @@ type roundScene struct {
 	slideshowClockAt string
 	// slideshowCaptions are when and where the screensaver's photo was taken, to write over it.
 	slideshowCaptions []home.PhotoCaption
+	// slideshowCollageTitle is the "On this day · 2018 · 2015" line for a memories collage.
+	slideshowCollageTitle string
+	// photoHide is the long-press hide sheet over a slideshow photo (photo_hide_spot.go).
+	photoHide *photoHideView
 	// saverWeather puts the weather with the screensaver's clock (#502).
 	saverWeather bool
 	// saverCountdown draws how much of the photo's time has gone, saverDone of it (#656).
@@ -398,8 +405,14 @@ func (r *roundRenderer) draw(s roundScene) {
 	}
 	r.videoOver = image.Rectangle{}
 	r.setCaptionsAt(image.Rectangle{}) // until a frame draws them (render_cue_spot.go)
-	// Where an add-on's page or card was is nothing to tap once something else is drawn there.
+	// Where an add-on's page, face or card was is nothing to tap once something else is drawn there.
 	r.addonForget(&r.addon, s.addonPage == nil, s.addonCard == nil)
+	faceDrawn := false
+	defer func() {
+		if !faceDrawn {
+			r.addonForgetFace(&r.addon, true)
+		}
+	}()
 	r.zmu.Lock()
 	r.secrets = r.secrets[:0]
 	r.zmu.Unlock()
@@ -435,6 +448,8 @@ func (r *roundRenderer) draw(s roundScene) {
 	defer func() {
 		if s.muted {
 			r.mutedRim(s.mutedSubtle)
+		} else if s.addonListening {
+			r.addonListeningPill()
 		}
 	}()
 
@@ -547,9 +562,16 @@ func (r *roundRenderer) draw(s roundScene) {
 			r.sunriseFace(s, s.sunrise, s.sunriseFace)
 			break
 		}
+		if s.addonFace != nil {
+			r.addonFaceSpot(s)
+			faceDrawn = true
+			r.addonCardSpot(s)
+			break
+		}
 		if s.slideshow != nil {
 			r.slideshowBackground(s.slideshow)
 			r.artWeather(s)
+			r.collageTitleSpot(s)
 		}
 		// The face wanders a few pixels against image retention (clock_drift_spot.go); the Call button,
 		// drawn after it, stays put.
@@ -561,6 +583,9 @@ func (r *roundRenderer) draw(s roundScene) {
 			r.callDrawn = true
 		}
 		r.addonCardSpot(s)
+	}
+	if s.photoHide != nil && !s.menuOpen {
+		r.photoHideFace(s.photoHide)
 	}
 	if s.menuOpen {
 		r.press.on = s.press.on
@@ -588,6 +613,18 @@ func (r *roundRenderer) mutedRim(subtle bool) {
 		return
 	}
 	r.arc(rimIn, rimOut, 0, 2*math.Pi, colMuted)
+}
+
+// spotListeningPillRect is where the Spot's compact listening mark pill sits inside the top rim.
+var spotListeningPillRect = image.Rect(center-16, 26, center+16, 50)
+
+// addonListeningPill draws the compact listening mark pill just inside the top of the Spot's rim
+// while an add-on is receiving room audio (mic1). Never drawn while muted; on the red night clock
+// nightFace draws a small dimmed mark in the night clock's own red instead.
+func (r *roundRenderer) addonListeningPill() {
+	pill := spotListeningPillRect
+	r.roundButton(pill, 12, colTrack)
+	r.drawAddonListeningMark(center, 38, 14, colAddonListening)
 }
 
 func (r *roundRenderer) rim(s roundScene) {
@@ -630,10 +667,14 @@ func (r *roundRenderer) rim(s roundScene) {
 
 func (r *roundRenderer) clockFace(s roundScene) {
 	defer r.styleNameTag(s)
+	style := s.style.style()
+	if isAddonFace(style) {
+		style = styleClassic
+	}
 	// An add-on's card along the foot of the face: the classic face moves its time and date up clear of
 	// it (classicClockFace); every other face, laid out for the whole circle, is drawn whole and smaller
 	// above the card (addonSqueezed), so nothing of it is under the card.
-	if top := r.addonCardTop(s); top > 0 && (s.style.style() != styleClassic || (clockAtFoot() && footStyle(s.style.style()))) {
+	if top := r.addonCardTop(s); top > 0 && (style != styleClassic || (clockAtFoot() && footStyle(style))) {
 		r.addonSqueezed(top-10, func() { r.clockFaceWhole(s) })
 		return
 	}
@@ -642,11 +683,15 @@ func (r *roundRenderer) clockFace(s roundScene) {
 
 // clockFaceWhole is the clock face in the style in force, laid out for the whole circle.
 func (r *roundRenderer) clockFaceWhole(s roundScene) {
-	if style := s.style.style(); clockAtFoot() && footStyle(style) {
+	style := s.style.style()
+	if isAddonFace(style) {
+		style = styleClassic
+	}
+	if clockAtFoot() && footStyle(style) {
 		r.footClockFace(s, style)
 		return
 	}
-	if style := s.style.style(); style != styleClassic {
+	if style != styleClassic {
 		r.styledClockFace(s, style)
 		return
 	}

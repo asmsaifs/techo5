@@ -134,6 +134,51 @@ contains the upstream one it follows. What the fork adds on top:
 
 The bigger changes of September to December 2026. Every release lists the rest.
 
+- 🖼️ **Slideshow photo source, On this day, and timers in Home Assistant** (v1.6.71, spot-v1.4.71,
+  dot-v1.0.98). The slideshow's photos are set on the setup page or from Home Assistant: several
+  folders or albums, folders left out, NAS system folders skipped (#940, thanks rubenzori86), a long
+  press to hide a photo or folder, and On this day memories. The device's timers show in Home
+  Assistant's timer list and can be controlled there (#755, thanks tioan). Stock wake words survive
+  Purge cache and can be removed, put back or replaced; a frozen Show 5, Show 8 1st gen or Spot
+  restarts itself; and the Echo Dot 4th gen plays Fire OS's own speaker tuning (#913, thanks
+  donny741).
+- 🔇 **Room audio stays out of conversations, and quick radio steps** (v1.6.70, spot-v1.4.70,
+  dot-v1.0.97). An add-on allowed to hear the room gets nothing from the first ring of a call, Drop
+  In or intercom, or the start of a talk through a camera, until a second after it ends; and back and
+  forward tapped faster than stations start now land every step as a station (D935, thanks rajil).
+- 🧩 **Add-on home faces, room audio and tone** (v1.6.69, spot-v1.4.69, dot-v1.0.96). An add-on can
+  offer its page as the home screen, picked in Clock style, draw picture layouts and drive the
+  built-in radio (`face1`, `look1`, `radio1`); one you allow can hear the room for sound alerts, never
+  while muted and always with a mark on screen and a Home Assistant sensor (`mic1`); and one can shape
+  the sound with tone filters (`sound1`), as the new Mid EQ add-on does with gitze's three mid bands
+  ([#927](https://github.com/HuskerMinion/techo5/issues/927)). Also: Ogg radio streams, the Show's
+  back and forward stepping through stations, and a Wi-Fi fix for the MT7668 Shows against nearby
+  phones' sharing traffic ([#917](https://github.com/HuskerMinion/techo5/issues/917)).
+- 🗣️ **Home Assistant's Voice Support** (v1.6.68, spot-v1.4.68, dot-v1.0.95). With Home Assistant
+  2026.12's Next-generation voice and the Voice Support app, a device sends the two seconds before its
+  wake word so Home Assistant can check the word a second time and, when several satellites hear it,
+  let the clearest answer ([#795](https://github.com/HuskerMinion/techo5/issues/795)). Nothing to set;
+  it only turns on for wake words the app checks.
+- 🖌️ **Skins as packs, and skins from add-ons** (v1.6.67, spot-v1.4.67, dot-v1.0.94). Every skin is
+  a pack of colors, fonts, card shapes and pictures that must read at 4.5:1 before it is used, with a
+  new Field notes skin; an add-on can offer a skin of its own, with frosted or glowing cards kept
+  readable over any picture (`skin1`, [docs/addon-api.md](docs/addon-api.md)). A Show with a camera
+  joins Wi-Fi from a QR code ([#577](https://github.com/HuskerMinion/techo5/issues/577)); the
+  free flash is trimmed weekly at night; auto-brightness ignores a hand reaching for the screen; an
+  add-on's card can be one line by the clock
+  ([#898](https://github.com/HuskerMinion/techo5/pull/898)); AirPlay no longer stutters on the Echo
+  2nd gen ([dot#96](https://github.com/HuskerMinion/techo5-dot/issues/96)); and the Echo Dot 3rd gen
+  plays through Amazon's own speaker tuning
+  ([dot#73](https://github.com/HuskerMinion/techo5-dot/issues/73)).
+- 🎨 **The GPU draws the screen on every Echo screen and the Skylight** (v1.6.66, spot-v1.4.66, dot-v1.0.93). The
+  Show 5 1st and 2nd gen, the Show 8 1st gen and the Spot draw on their Mali-T720 and the Skylight on
+  its Mali-G52, as the Show 8 2nd gen already did, so animated screens take much less of the
+  processor; the clock on big screens is drawn again only when something on it changes; "stop" is
+  heard over a loud reply at a normal voice
+  ([#901](https://github.com/HuskerMinion/techo5/issues/901)); Confirm wake works on servers slower
+  than a Pi 5 ([#795](https://github.com/HuskerMinion/techo5/issues/795)); the Skylight's volume
+  buttons work; and a new boot image, flashed by hand, stops the hourly restarts on some 1st gen
+  Show 5 units ([#917](https://github.com/HuskerMinion/techo5/issues/917)).
 - 🧩 **Add-ons that follow the device** (v1.6.65, spot-v1.4.65). With `device1`, an add-on can
   follow voice turns, buttons, the device's state and the alarms, each behind its own consent line
   ([#882](https://github.com/HuskerMinion/techo5/issues/882)); pages can take the whole screen or stay
@@ -764,6 +809,7 @@ the backup. Every step: **[docs/install-skylight.md](docs/install-skylight.md)**
 | Home Assistant | The native ESPHome API: voice satellite, media player, camera, update entity, dozens of settings |
 
 - [docs/overview.md](docs/overview.md): the one-page description of how it all fits.
+- [docs/devices.md](docs/devices.md): master hardware, capability, and known-hazard matrix for every supported device.
 - [docs/porting-plan.md](docs/porting-plan.md): how it was built, step by step, dead ends included.
 - [docs/hardware.md](docs/hardware.md): the `cronos` hardware and the unlock path.
 - [docs/camera-research.md](docs/camera-research.md): driving the camera's ISP from userspace.

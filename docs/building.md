@@ -149,6 +149,22 @@ microphones instead of their average (`patch-dtb.py`, which needs `python3 -m pi
 | Echo Show 5 1st gen | `checkers_defconfig` | plus `PATCHES=tools/linux/patches` |
 | Echo Show 8 1st gen | `crown_defconfig` | plus `PATCHES=tools/linux/patches` |
 
+Every board also gets [tools/linux/patches/mt8163](../tools/linux/patches/mt8163) without asking
+(`BASE_PATCHES`; set it empty only to build the tree as it is), two fixes for the SPI bus the
+microphone FPGA is read over (#917):
+
+- `mt8163-0001-spi-late-interrupt-after-timeout.patch`: an SPI interrupt that arrives after its
+  transfer timed out panicked the kernel (a NULL `cur_msg` in `mtk_spi_interrupt`), every hour or two
+  on some 1st gen Show 5s. It backports upstream Linux f83a96e5f033 and makes the driver forget a
+  transfer once it ends or times out, so a late interrupt finds nothing to work on.
+- `mt8163-0002-mic-capture-survives-a-failed-transfer.patch`: the microphone driver tries a failed
+  transfer again instead of stopping the microphones until the stream is reopened, and gives up
+  after 25 failures in a row.
+
+Both are the same fixes the LineageOS Echo Kiosk Satellite project shipped (jxlarrea, issue #78),
+apart from what TECHO5 added to the first: clearing a pending interrupt (a read of `SPI_STATUS0`)
+after the controller is reset, and `READ_ONCE()`/`WRITE_ONCE()` on the transfer the handler works on.
+
 Both 1st gen boards have a mute latch that the 2nd gen doesn't, and `tools/linux/patches` holds three
 fixes for it:
 
@@ -217,15 +233,33 @@ The `techo5-aec` WebRTC echo canceller is separate from the optional
 [External microphone ASP interface](external-asp.md). Building or installing one does not install or
 enable the other.
 
-## Optional: the GPU helper (Show 8 2nd gen)
+## The GPU helper (every screen model)
 
 [tools/gpu/build.sh](../tools/gpu/build.sh) builds `bin/techo5-gpu-arm`, the helper that draws the
-screen on the Mali-G72 through the kernel's panfrost driver, and
-[tools/linux/build-mesa.sh](../tools/linux/build-mesa.sh) `bin/techo5-mesa-arm.tar.gz`, the cut-down
-Mesa it loads (panfrost, EGL, GLES and GBM, no LLVM). Both run in an armv7 Alpine container with Docker
-(QEMU on an x86_64 host: the helper takes a minute, Mesa about an hour). An athena image
-(`DEVICE_OVERLAY=tools/linux/athena/overlay`) carries them when both are there, and the daemon draws on
-the cores without them, or on a kernel without panfrost.
+screen on the GPU, and [tools/linux/build-mesa.sh](../tools/linux/build-mesa.sh) the cut-down Mesa it
+loads (panfrost, EGL, GLES and GBM, no LLVM). Both run in an armv7 Alpine container with Docker (QEMU
+on an x86_64 host: the helper takes a minute, Mesa about an hour), or with `--cross` in an x86_64
+container with clang and no emulation (Mesa in about ten minutes). A release needs them:
+`release.ps1` refuses a Show, Spot, athena or Skylight rootfs without the helper, its board's Mesa
+and Mesa's licenses (the ThinkSmart View's carries neither). A unit still draws on the cores where
+the GPU cannot be used.
+
+| Model | GPU | Kernel driver | Mesa |
+|---|---|---|---|
+| Show 8 2nd gen (athena) | Mali-G72 MP3 | panfrost (mainline) | `build-mesa.sh` → `bin/techo5-mesa-arm.tar.gz` |
+| Skylight Calendar 15 | Mali-G52 2EE | panfrost (mainline) | the same |
+| Show 5 1st and 2nd gen, Show 8 1st gen, Echo Spot (MT8163) | Mali-T720 MP2 | Arm's kbase (`/dev/mali0`, the vendor 4.9 kernel) | `build-mesa.sh --kbase` → `bin/techo5-mesa-arm-kbase.tar.gz` (run on a 1st gen Show 5 and a Spot; every MT8163 unit's kernel reports the same T720 r1p0) |
+
+athena's and the Skylight's images (`DEVICE_OVERLAY`) carry the helper with the first Mesa; the Show
+and Spot images (no overlay) with the kbase one. With `--kbase`, `build-mesa.sh` applies
+[tools/linux/patches/mesa](../tools/linux/patches/mesa): a backend for Mesa's `pan_kmod` that talks to
+kbase, so panfrost runs on the vendor kernel's own Mali driver with nothing of Arm's or Amazon's in user
+space, and the helper draws on `/dev/fb0` through EGL surfaceless. Those three patches, the helper's
+framebuffer path, the kbase check tools and the `--kbase` and `--cross` builds are bjakra's, from the
+[sauerkraut5](https://github.com/bjakra/sauerkraut5) fork (MIT), first run on a 1st gen Show 5 there;
+a fourth patch ends the helper when kbase ends its context, so the daemon falls back to the cores.
+[tools/gpu/kbase](../tools/gpu/kbase) has the tools that check the path on a unit (a kbase probe, a GL
+smoke test, a job the GPU cannot finish).
 
 ## Optional: the JPEG decoder (Show 8 2nd gen)
 

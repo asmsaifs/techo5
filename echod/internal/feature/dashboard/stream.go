@@ -99,7 +99,8 @@ type View struct {
 type stream struct {
 	f    *Feature
 	w, h int
-	deck bool // the desktop deck, with its own server and key, rather than the dashboard's dashcast
+	deck bool   // the desktop deck, with its own server and key, rather than the dashboard's dashcast
+	path string // dashboard path this connection opened for (#931)
 
 	mu      sync.Mutex
 	conn    net.Conn
@@ -151,13 +152,17 @@ func (f *Feature) Stream(w, h int) View { return f.open(w, h, false) }
 func (f *Feature) StreamDeck(w, h int) View { return f.open(w, h, true) }
 
 func (f *Feature) open(w, h int, deck bool) View {
+	path := ""
+	if !deck {
+		path = f.ActivePath()
+	}
 	f.mu.Lock()
 	s := f.slot(deck)
-	if s == nil || s.w != w || s.h != h {
+	if s == nil || s.w != w || s.h != h || s.path != path {
 		if s != nil {
 			safe.Go("dashboard stream close", s.close)
 		}
-		s = &stream{f: f, w: w, h: h, deck: deck}
+		s = &stream{f: f, w: w, h: h, deck: deck, path: path}
 		if deck {
 			f.deckStream = s
 		} else {
@@ -370,13 +375,19 @@ func (s *stream) once() error {
 	}
 	_ = raw.SetDeadline(time.Time{})
 
-	path := "/" + d.Path
-	if d.Path == "" {
+	// The path this connection was opened for, or, for a stream made without one, the one that is
+	// active now (#931).
+	open := s.path
+	if open == "" {
+		open = s.f.ActivePath()
+	}
+	path := "/" + open
+	if open == "" {
 		path = "/lovelace/0"
 	}
 	enc := json.NewEncoder(c)
 	hello := map[string]any{"name": cfg.Device.Name, "w": s.w, "h": s.h, "path": path, "caps": []string{capAudio}}
-	if page, ok := WebPage(d.Path); ok {
+	if page, ok := WebPage(open); ok {
 		// By name alone. A dashcast from before it knew web pages takes the path, which is no
 		// dashboard, and says so on the screen.
 		hello["page"] = page

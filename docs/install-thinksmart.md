@@ -38,7 +38,9 @@ The hardware notes, and how the unit boots, are in
 - A **USB-A to USB-C** cable. The unit's USB-C port has no CC resistors, so a plain C-to-C cable is
   often not seen.
 - A Linux computer (or macOS, for the install alone) with Python 3 and about 10 GB free for the
-  backup.
+  backup, with the unit on its own USB port. Not WSL through usbipd: there edl reads the whole eMMC
+  but every write fails (12-09: each write's acknowledgment reached edl only when the next command
+  was sent), so the install stops at its first write, the one into `boot`.
 - [bkerler/edl](https://github.com/bkerler/edl) (GPL-3.0), at the commit this was done with, in a
   venv: `pip install git+https://github.com/bkerler/edl@1cda1a616748d608667b2d13b73a28d3197ceb45`. On Linux, stop ModemManager while you use it (`sudo systemctl stop ModemManager`): it
   takes the device otherwise. edl needs raw USB access: its udev rules, or sudo.
@@ -105,6 +107,9 @@ Put the unit in EDL, then:
 ```
 python3 tools/install-thinksmart.py --system system.img \
 	--lk2nd ~/techo5-thinksmart-lk2nd/out/lk2nd-thinksmart.img --name Office --wifi MyNetwork
+python3 tools/install-thinksmart.py --system system.img \
+	--lk2nd ~/techo5-thinksmart-lk2nd/out/lk2nd-thinksmart.img --name Office --wifi MyNetwork \
+	--ssh-key ~/.ssh/id_ed25519.pub
 ```
 
 It asks for the Wi-Fi passphrase, and once before it writes. Each step is checked before the next:
@@ -119,7 +124,8 @@ It asks for the Wi-Fi passphrase, and once before it writes. Each step is checke
 4. It takes the speaker's tuning out of the stock kernel in the backup.
 5. It says what is erased and how to go back, and asks.
 6. It writes lk2nd into `boot`, the new partition table, the system image, and the settings (name,
-   Wi-Fi, Home Assistant key, speaker tuning), and reads each back from the flash.
+   Wi-Fi, Home Assistant key, an SSH key with `--ssh-key`, which also turns SSH on, and the speaker
+   tuning), and reads each back from the flash.
 7. It restarts the unit. edl may report a `USBError` as the unit drops off USB: that is the restart.
 
 The new layout keeps every one of Lenovo's partitions where it is. Android's `userdata` becomes
@@ -128,7 +134,11 @@ Android's own `system` partition is renamed `android-system`, its contents untou
 
 `--dry-run` runs every check and prints every command that would write, and writes nothing.
 `--for-someone-else` is for a unit you are giving away: no name, network or key is written, and it
-starts its own setup on its screen. Run again on a unit it installed before, the installer installs
+starts its own setup on its screen (it cannot be used with `--name`, `--wifi`, `--key-file` or
+`--ssh-key`). `--let-home-assistant-add` writes name, Wi-Fi and SSH key as usual, but no Home
+Assistant key: on its first start with a network the unit lets Home Assistant add it for 30 minutes,
+and SSH (with `--ssh-key`) starts once Home Assistant has added the device (the device keeps SSH off
+while it has no key). Run again on a unit it installed before, the installer installs
 again (TECHO5's data is erased) without touching the partition table; it needs the backup from the
 first time.
 
@@ -150,8 +160,8 @@ scp -O rootfs.tar.gz root@<unit>:/data/techo5-linux/
 ssh root@<unit> 'PATH=/usr/local/sbin:$PATH; slotctl install /data/techo5-linux/rootfs.tar.gz && reboot'
 ```
 
-(SSH needs an image built with `mkstore.sh -k <authorized_keys>`, which is for your own bench unit
-only.) It is committed after five minutes of a running daemon, and the other slot is kept to fall
+(SSH needs `--ssh-key` at install time, a key sent from Home Assistant with `ssh_keys`, or a bench
+image built with `mkstore.sh -k <authorized_keys>`.) It is committed after five minutes of a running daemon, and the other slot is kept to fall
 back to.
 
 Each root filesystem carries its own kernel, and the slot on trial is the kernel's trial too: the

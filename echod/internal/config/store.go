@@ -28,7 +28,10 @@ var (
 
 // OnScreenLanguage registers f to run whenever the process-wide config's Screen.Language is loaded
 // or changed, so hot rendering paths can keep an atomic copy without cloning the config every frame.
+// f is told the language now at once, in turn with every other telling (tellLanguage).
 func OnScreenLanguage(f func(string)) {
+	langTell.Lock()
+	defer langTell.Unlock()
 	screenLangMu.Lock()
 	screenLangFn = append(screenLangFn, f)
 	screenLangMu.Unlock()
@@ -58,12 +61,16 @@ type loaded struct {
 }
 
 func current() *loaded {
+	first := false
 	once.Do(func() {
 		s, err := Load(layout.StatePath)
-		lang := s.c.Screen.Language // before the store is shared, when nothing else can change it
 		shared.Store(&loaded{s, err})
-		notifyScreenLanguage(lang)
+		first = true
 	})
+	if first {
+		// Outside once.Do: a listener that reads the config would wait on the once it is called from.
+		tellLanguage()
+	}
 	return shared.Load()
 }
 
@@ -93,9 +100,8 @@ func Started(d Device) { store().started(d) }
 func Use(path string) {
 	once.Do(func() {})
 	s, err := Load(path)
-	lang := s.c.Screen.Language
 	shared.Store(&loaded{s, err})
-	notifyScreenLanguage(lang)
+	tellLanguage()
 }
 
 // Store reads and writes one file.
@@ -178,6 +184,9 @@ func (st *Store) Get() Config {
 	}
 	c.Timers.Local = slices.Clone(st.c.Timers.Local)
 	c.Screen.WorldClocks = slices.Clone(st.c.Screen.WorldClocks)
+	c.Home.Slideshow.Exclude = slices.Clone(st.c.Home.Slideshow.Exclude)
+	c.Home.Slideshow.Sources = slices.Clone(st.c.Home.Slideshow.Sources)
+	c.Home.Slideshow.Hidden = slices.Clone(st.c.Home.Slideshow.Hidden)
 	c.BookPlaces.List = slices.Clone(st.c.BookPlaces.List)
 	c.Deck = st.c.Deck.clone()
 	c.Video = st.c.Video.clone()
@@ -223,12 +232,21 @@ func (st *Store) languageChanged(was, now string) {
 	if now == was || !isCurrentStore(st) {
 		return
 	}
-	langTell.Lock()
-	defer langTell.Unlock()
-	notifyScreenLanguage(st.Get().Screen.Language)
+	tellLanguage()
 }
 
-// langTell keeps languageChanged's tellings in order.
+// tellLanguage tells those registered with OnScreenLanguage the process-wide store's screen language,
+// read as it is told: one telling at a time, so a listener is never left with an older language than
+// the one it was told before.
+func tellLanguage() {
+	langTell.Lock()
+	defer langTell.Unlock()
+	if l := shared.Load(); l != nil && l.s != nil {
+		notifyScreenLanguage(l.s.Get().Screen.Language)
+	}
+}
+
+// langTell keeps the tellings of the screen language in order (tellLanguage, OnScreenLanguage).
 var langTell sync.Mutex
 
 // HoldWrites keeps what Update changes in memory, off the flash, until the release it returns is

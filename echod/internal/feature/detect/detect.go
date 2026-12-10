@@ -243,9 +243,10 @@ func newDetect() *Detect {
 	//
 	// While this device's own ring sounds, the stop word's floor is stopNearMissLeast whatever the
 	// cutoff: a "stop" said into a loud ring can score well under the cutoff's floor, and the ring's
-	// hush acts on these (ringStopFloor, #852).
+	// hush acts on these (ringStopFloor, #852). A reply of its own is the same: its near misses turn it
+	// down for a second try (#901).
 	e.NearMissFloor = func(slot int, cutoff float64) float64 {
-		if slot == StopSlot && ring.IsSounding() {
+		if slot == StopSlot && (ring.IsSounding() || speaker.Get().VoiceSounding()) {
 			return ringStopFloor
 		}
 		return stopNearMissFloor(slot, cutoff, slack(slot))
@@ -304,8 +305,11 @@ func newDetect() *Detect {
 			// The other devices that heard it may be asked first which of them heard it best
 			// (feature/nearest); with that off, or nobody to ask, the turn opens at once as it always
 			// has.
-			// Before the turn opens, so that whatever the turn sets off already reads where it came from.
+			// Before the turn opens, so that whatever the turn sets off already reads where it came from
+			// and carries the score and cutoff the word crossed at.
 			d.direction.set()
+			prob, cutoff := d.engine.Detection(slot)
+			voice.Get().WakeCrossed(slot, prob, cutoff, time.Now())
 			d.wakeHeard(slot)
 		default:
 			slog.Debug("wake word ignored during a call or a talk through a camera", "slot", slot+1)

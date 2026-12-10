@@ -2,8 +2,11 @@ package diag
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -11,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -96,6 +100,15 @@ func Redactor() *redact.Redactor {
 	// catches only a numeric one.
 	if host := snapcastHost(c.Snapcast.Server); host != "" {
 		r.Known("host", host)
+	}
+	// The slideshow's photo sources, folders left out and photos or folders hidden: media ids are paths
+	// in someone's library, and their folder names are often people's or places'. Built-in sources
+	// with no path (device:photos, immich:all) say nothing and stay.
+	sl := c.Home.Slideshow
+	for _, id := range slices.Concat([]string{sl.Source}, sl.Sources, sl.Exclude, sl.Hidden) {
+		if strings.Contains(id, "/") {
+			r.Known("photos", id)
+		}
 	}
 	// The phone book's names are often people's, and a turn's transcript in the log can carry one.
 	for _, c := range phone.Get().Contacts() {
@@ -313,24 +326,173 @@ func networkSummary(ctx context.Context) string {
 	return strings.Join(out, "\n")
 }
 
-// crashList is what the boot scripts kept from the kernel's own record of a crash, by name and size
-// — the records themselves are too big and too raw for a bundle.
+// crashDir is where the Linux image's boot script (tools/linux/rootfs/etc/techo5/boot.sh) copies what
+// pstore kept from the boot before. It is under /data/techo5-linux on every board, not StateDir: the
+// bundle looked in StateDir/crash, which nothing writes, and said "(nothing)" on every device (#917).
+var crashDir = "/data/techo5-linux/crash"
+
+// crashMarkers are the lines a kernel prints when it dies or is about to, the first line of each
+// report first: an oops prints "Unable to handle" or "Internal error" well before "Kernel panic".
+// A WARNING's "PC is at" is left out: a warning the kernel carries on from is not why it restarted.
+var crashMarkers = []string{
+	"Unable to handle kernel", "Internal error:", "BUG: ", "hard LOCKUP", "soft lockup",
+	"rcu_sched detected stall", "Kernel panic",
+}
+
+// crashExcerptBefore and crashExcerptAfter are how many lines around the first crash line of the
+// newest record that has one go into the bundle: the call trace, and what led up to it.
+const (
+	crashExcerptBefore = 50
+	crashExcerptAfter  = 40
+)
+
+// crashList is what the boot script kept from the kernel's own record of a crash, by name and size,
+// and the lines around the crash in the newest record that holds one. The whole records are too
+// big and too raw for a bundle, but the crash itself is what somebody whose device restarts by itself
+// is asked for, and with SSH off the bundle is the only way to it. The redactor runs over it all.
 func crashList() string {
-	dir := layout.StateDir + "/crash"
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) == 0 {
+	entries, err := os.ReadDir(crashDir)
+	if err != nil {
 		return ""
 	}
-	names := make([]string, 0, len(entries))
+	type record struct {
+		name string
+		line string
+	}
+	var recs []record
 	for _, e := range entries {
-		info, err := e.Info()
-		if err != nil {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		names = append(names, fmt.Sprintf("%s (%d bytes, %s)", e.Name(), info.Size(), info.ModTime().Format(time.RFC3339)))
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			// Only the boot script's copies: a link or a device file left there is not read.
+			continue
+		}
+		recs = append(recs, record{e.Name(), fmt.Sprintf("%s (%d bytes, %s)", e.Name(), info.Size(), info.ModTime().Format(time.RFC3339))})
 	}
-	sort.Strings(names)
-	return strings.Join(names, "\n") + "\n\nThese are in " + dir + " on the device."
+	if len(recs) == 0 {
+		return ""
+	}
+	// Newest first: the boot script numbers its copies (00042-<boot id>-<record>), and copies from
+	// before it did are named by a date and are older than any numbered one.
+	numbered := func(n string) bool {
+		return len(n) > 6 && n[5] == '-' && strings.Trim(n[:5], "0123456789") == ""
+	}
+	sort.Slice(recs, func(i, j int) bool {
+		a, b := recs[i].name, recs[j].name
+		if numbered(a) != numbered(b) {
+			return numbered(a)
+		}
+		return a > b
+	})
+	lines := make([]string, len(recs))
+	for i, r := range recs {
+		lines[i] = r.line
+	}
+	out := strings.Join(lines, "\n") + "\n\nThese are in " + crashDir + " on the device, newest first."
+	for _, r := range recs {
+		if ex := crashExcerpt(filepath.Join(crashDir, r.name)); ex != "" {
+			out += "\n\n--- the newest crash, from " + r.name + " ---\n" + ex
+			break
+		}
+	}
+	return out
+}
+
+// crashRead is the most of a record crashExcerpt reads: its end, where a crash is. A pstore record is
+// tens of kilobytes; this is what a file in the folder that is not one costs the bundle at most.
+const crashRead = 256 << 10
+
+// crashExcerpt is the lines around the first crash line in a pstore record, or "" when it has none
+// (a console record is kept after every warm restart, and most of them say nothing of a crash). Raw
+// memory dumps are left out of it (memoryDump): they are no use without the kernel they came from, and
+// a stack's words can hold whatever was passing through it.
+func crashExcerpt(path string) string {
+	b := readEnd(path, crashRead)
+	if b == nil {
+		return ""
+	}
+	var lines []string
+	for _, l := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+		if !memoryDump(l) {
+			lines = append(lines, l)
+		}
+	}
+	for _, m := range crashMarkers {
+		for i, l := range lines {
+			if strings.Contains(l, m) {
+				from, to := max(0, i-crashExcerptBefore), min(len(lines), i+crashExcerptAfter+1)
+				return strings.Join(lines[from:to], "\n")
+			}
+		}
+	}
+	return ""
+}
+
+// readEnd is the last n bytes of the regular file at path, from the first whole line in them; nil for
+// anything else or a file it cannot read.
+func readEnd(path string, n int64) []byte {
+	// Only a regular file: not one a link points to, nor a FIFO that would block the open.
+	if li, err := os.Lstat(path); err != nil || !li.Mode().IsRegular() {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	from := max(info.Size()-n, 0)
+	b := make([]byte, info.Size()-from)
+	got, err := f.ReadAt(b, from)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil
+	}
+	b = b[:got] // a file cut short since its size was read
+	if from > 0 {
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			b = b[i+1:]
+		}
+	}
+	return b
+}
+
+var (
+	// kernelPrefix is what a kernel line starts with: a log level, its time, and on MediaTek's kernels
+	// the core and the task.
+	kernelPrefix = regexp.MustCompile(`^(?:<\d+>)?\[[^\]]*\]\s*(?:\(\d+\)\[[^\]]*\])?\s*`)
+	// hexWord is a word of a memory dump: 4 to 16 hex digits, with the colon after an address.
+	hexWord = regexp.MustCompile(`^(?:0x)?[0-9a-fA-F]{4,16}:?$`)
+)
+
+// memoryDump is whether a kernel line is a raw dump of memory: the "Stack: (0x... to 0x...)" and
+// "Exception stack(...)" headers, and lines of mostly bare hex words ("ffffffc0: 00000000 ..." or the
+// memory around each register an arm64 4.9 kernel prints). The call trace ("[<ffffff80...>] f+0x1c"),
+// the registers ("x29: ffffffc0..."), "Code:", and the "Unable to handle", "PC is at" and "LR is at"
+// lines are not.
+func memoryDump(line string) bool {
+	l := kernelPrefix.ReplaceAllString(line, "")
+	if strings.HasPrefix(l, "Stack: (") || strings.HasPrefix(l, "Exception stack(") {
+		return true
+	}
+	if strings.HasPrefix(l, "Code:") {
+		return false
+	}
+	words := strings.Fields(l)
+	if len(words) < 4 {
+		return false
+	}
+	hex := 0
+	for _, w := range words {
+		if hexWord.MatchString(w) {
+			hex++
+		}
+	}
+	return hex*4 >= len(words)*3
 }
 
 // tail is the last n lines of a file. With no path it is the kernel's ring buffer instead.

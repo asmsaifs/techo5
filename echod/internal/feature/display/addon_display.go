@@ -15,6 +15,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/touch"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/keepawake"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
+	"golang.org/x/image/font"
 )
 
 // The add-on screen's part the Show and the Spot share (addon_screen.go, addon_screen_spot.go): what is
@@ -42,6 +43,18 @@ type addonUI struct {
 	changed    map[addonChangedKey]addonChanged
 	changedGen uint64
 	panel      addonPanelUI
+
+	// Home face state (addon_face.go): scroll offsets for the face's lists, fallback wait tracking,
+	// and what this frame decided vs. what was last reported in face.state.
+	faceScrolls   [maxSceneLists]int
+	faceScrollID  string
+	faceScrollSet uint64
+	faceDueID     string
+	faceDueSince  time.Time
+	faceDueLogged bool
+	faceDueTimer  *time.Timer
+	frameFace     addonFaceFrame
+	shownFace     addonFaceFrame
 }
 
 // addonChangedKey is one block of an add-on's page or card.
@@ -248,11 +261,19 @@ type addonLayKey struct {
 	font            fontKey
 	card            bool
 	night           bool
+	line            bool
+	canvas          canvasSurface
 }
 
 // laid is the layout of sc in room, made again only when something it was made for changed.
 func (r *paint) laid(kept *addonLaid, id string, sc hostScene, local uint64, room image.Rectangle, card bool, imgs sceneImages) *sceneLayout {
-	return r.laidAt(kept, id, sc, local, room, card, false, imgs)
+	return r.laidAtFor(kept, id, sc, local, room, card, false, canvasSurface{}, imgs)
+}
+
+// laidCanvas is laid with explicit canvas surface constraints (face / full / showTime) for look1
+// canvas roots.
+func (r *paint) laidCanvas(kept *addonLaid, id string, sc hostScene, local uint64, room image.Rectangle, surf canvasSurface, imgs sceneImages) *sceneLayout {
+	return r.laidAtFor(kept, id, sc, local, room, false, false, surf, imgs)
 }
 
 // laidAt is laid for a card over the night clock as well (night): laid out without what can be
@@ -261,13 +282,18 @@ func (r *paint) laid(kept *addonLaid, id string, sc hostScene, local uint64, roo
 // local is the generation of the numbers the screen shows for its steppers ahead of the add-on
 // (addonUI.steppers), which sc has in it already: a tap's new number is laid out at once.
 func (r *paint) laidAt(kept *addonLaid, id string, sc hostScene, local uint64, room image.Rectangle, card, night bool, imgs sceneImages) *sceneLayout {
-	k := addonLayKey{id, sc.Rev, sc.Images, local, room, r.faceKey(), card, night}
+	return r.laidAtFor(kept, id, sc, local, room, card, night, canvasSurface{}, imgs)
+}
+
+func (r *paint) laidAtFor(kept *addonLaid, id string, sc hostScene, local uint64, room image.Rectangle, card, night bool, surf canvasSurface, imgs sceneImages) *sceneLayout {
+	line := card && sc.Form == addonapi.FormLine
+	k := addonLayKey{id, sc.Rev, sc.Images, local, room, r.faceKey(), card, night, line, surf}
 	if kept.lay == nil || kept.key != k {
 		root := sc.Root
 		if night {
 			root = withoutPressable(root)
 		}
-		kept.key, kept.lay = k, r.layoutScene(&root, room, card, imgs)
+		kept.key, kept.lay = k, r.layoutSceneFor(&root, room, card, line, surf, imgs)
 		// A tap found in this layout is a tap on this revision of the scene (serve.Server.Touch).
 		kept.lay.rev = sc.Rev
 	}
@@ -448,7 +474,9 @@ func (r *paint) addonBarChips(kept *addonLaid, id, name string, sc hostScene, ba
 				room.Max.X = stop
 			} else if stop < room.Max.X {
 				corner, _ := r.addonFullRooms()
-				room = room.Add(image.Pt(0, corner.Max.Y+gap-room.Min.Y))
+				if below := corner.Max.Y + gap; below > room.Min.Y {
+					room = room.Add(image.Pt(0, below-room.Min.Y))
+				}
 			}
 		}
 		if r.round && want < content.Dx() {
@@ -540,11 +568,17 @@ func timersIn(list []timer.Countdown) sceneTimers {
 // it was told and wakes the frame, which reads the rest.
 type addonSink struct{ d *Display }
 
-// PageChanged draws again when the page is the one up (or waited for); another's page is not drawn.
+// PageChanged draws again when the page is the one up (or waited for), or is the chosen home face;
+// another's page is not drawn.
 func (k addonSink) PageChanged(id string) {
 	k.d.mu.Lock()
 	up := k.d.addon.page == id
 	k.d.mu.Unlock()
+	if !up {
+		if chosen, ok := addonFaceID(clockStyle()); ok && chosen == id {
+			up = true
+		}
+	}
 	if up {
 		k.d.wake()
 	}
@@ -686,12 +720,19 @@ func (d *Display) closeAddon() {
 // add-on what changed once the frame is done, whichever way it ended (a dark panel, first-run, a video
 // draw nothing of them).
 func (d *Display) addonFrameBegin() {
+	chosen, _ := addonFaceID(clockStyle())
+	reason := addonapi.FaceReasonUnchosen
+	if chosen != "" {
+		reason = addonapi.FaceReasonPreempted
+	}
 	d.mu.Lock()
 	d.addon.framePage, d.addon.frameCard = addonShown{}, addonShown{}
+	d.addon.frameFace = addonFaceFrame{chosen: chosen, reason: reason}
 	d.mu.Unlock()
 }
 
 func (d *Display) addonSettle() {
+	d.addonFaceSettle()
 	h := addonHost()
 	if h == nil {
 		return
@@ -734,22 +775,32 @@ func (d *Display) addonStart() {
 }
 
 // addonCardNow is the card a frame draws over the clock (night: the night clock): the newest
-// (addonNewestCard), but changed at most every addonCardEvery (addonCardNightEvery at night). A change
-// that comes sooner waits, and a frame is drawn for it when it may; a card that went goes at once.
+// (addonNewestCard), changed at most every addonCardEvery (addonCardNightEvery at night).
 func (d *Display) addonCardNow(h screenHost, night bool) *addonCardView {
+	return d.addonCardNowSkip(h, night, "")
+}
+
+// addonCardNowSkip is addonCardNow skipping skipID (an add-on's own card is never drawn over its
+// own home face). A change that comes sooner waits, and a frame is drawn for it when it may; a card
+// that went goes at once.
+func (d *Display) addonCardNowSkip(h screenHost, night bool, skipID string) *addonCardView {
 	every := addonCardEvery
 	if night {
 		every = addonCardNightEvery
 	}
-	best := addonNewestCard(h)
+	best := addonNewestCard(h, skipID)
 	var prevGone bool
 	d.mu.Lock()
 	prev := d.addon.card.view
 	d.mu.Unlock()
 	if prev != nil {
-		// The card held is still there to hold: one that went is not drawn a moment longer.
-		_, has := h.Scene(prev.id, addonapi.OnCard)
-		prevGone = !has
+		if skipID != "" && prev.id == skipID {
+			prevGone = true
+		} else {
+			// The card held is still there to hold: one that went is not drawn a moment longer.
+			_, has := h.Scene(prev.id, addonapi.OnCard)
+			prevGone = !has
+		}
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -760,9 +811,9 @@ func (d *Display) addonCardNow(h screenHost, night bool) *addonCardView {
 	case best == nil:
 		c.view = nil
 		return nil
-	case prev != nil && prev.id == best.id && prev.sc.Rev == best.sc.Rev && prev.sc.Images == best.sc.Images:
+	case prev != nil && !prevGone && prev.id == best.id && prev.sc.Rev == best.sc.Rev && prev.sc.Images == best.sc.Images:
 		return best // nothing changed
-	case prev != nil && prev.id == best.id && prev.sc.Set != best.sc.Set && now.Sub(c.newAt) >= every:
+	case prev != nil && !prevGone && prev.id == best.id && prev.sc.Set != best.sc.Set && now.Sub(c.newAt) >= every:
 		// A new scene.set (after card.clear, say), whose taps the server takes once it is drawn: shown
 		// at once, as the card held would take none. At most once an interval, so an add-on setting its
 		// card over and over is drawn no more than twice as often as one patching it.
@@ -775,11 +826,14 @@ func (d *Display) addonCardNow(h screenHost, night bool) *addonCardView {
 	return best
 }
 
-// addonNewestCard is the newest of the running add-ons' cards: of several, the one set last shows, and
-// the others keep their place behind it.
-func addonNewestCard(h screenHost) *addonCardView {
+// addonNewestCard is the newest of the running add-ons' cards, skipping skipID: of several, the one
+// set last shows, and the others keep their place behind it.
+func addonNewestCard(h screenHost, skipID string) *addonCardView {
 	var best *addonCardView
 	for _, t := range addonTiles() {
+		if skipID != "" && t.ID == skipID {
+			continue
+		}
 		sc, ok := h.Scene(t.ID, addonapi.OnCard)
 		if !ok || (best != nil && !sc.At.After(best.sc.At)) {
 			continue
@@ -833,6 +887,8 @@ type addonDrawn struct {
 	page, card addonLaid
 	// bar is the page's bar chips laid out (addonBarChips), in its name bar or at the top of its content.
 	bar addonLaid
+	// face and faceBar are the home face's layout and bar chips (addon_face.go).
+	face, faceBar addonLaid
 
 	pageAt struct {
 		id      string
@@ -843,11 +899,18 @@ type addonDrawn struct {
 		held    bool
 		full    bool // drawn on the whole screen (screen.full): a swipe down from the top edge leaves
 	}
+	faceAt struct {
+		id      string
+		lay     *sceneLayout
+		bar     *sceneLayout
+		scrolls [maxSceneLists]int
+	}
 	cardAt struct {
-		id  string
-		lay *sceneLayout
-		box image.Rectangle
-		off image.Point
+		id   string
+		lay  *sceneLayout
+		box  image.Rectangle
+		off  image.Point
+		line bool // a line card (addonapi.FormLine), which leaves the date its taps (addonLineYields)
 	}
 }
 
@@ -861,6 +924,16 @@ func (p *paint) addonForget(drawn *addonDrawn, page, card bool) {
 	if card {
 		drawn.cardAt.id, drawn.cardAt.lay = "", nil
 	}
+}
+
+// addonForgetFace forgets where the home face was drawn, for a frame that draws it no more.
+func (p *paint) addonForgetFace(drawn *addonDrawn, face bool) {
+	if !face {
+		return
+	}
+	p.zmu.Lock()
+	drawn.faceAt.id, drawn.faceAt.lay, drawn.faceAt.bar = "", nil, nil
+	p.zmu.Unlock()
 }
 
 // addonCardIn draws an add-on's card in box, along its foot: its name, then what it holds, laid out in
@@ -878,8 +951,9 @@ func (p *paint) addonCardIn(v *addonCardView, box, inner image.Rectangle, drawn 
 	rad := float64(m.pad)
 	paintCard := func() {
 		pal := themePalette()
-		p.roundShadow(box, rad, rad*0.8, p.s(3), shadowAlpha()*0.7)
-		p.roundFill(box, rad, pal.surface(3), pal.surface(2))
+		crad := p.cardRadius(box, rad)
+		p.roundShadow(box, crad, rad*0.8, p.s(3), shadowAlpha()*0.7)
+		p.cardTwo(box, rad, pal.surface(3), pal.surface(2))
 		nameInk := pal.dim
 		if night {
 			nameInk = color.RGBA{255, 255, 255, 255} // toned, the night clock's red itself
@@ -912,12 +986,71 @@ func (p *paint) addonCardIn(v *addonCardView, box, inner image.Rectangle, drawn 
 		paintCard()
 	}
 	p.zmu.Lock()
-	drawn.cardAt.id, drawn.cardAt.lay, drawn.cardAt.box, drawn.cardAt.off = v.id, lay, box, off
+	drawn.cardAt.id, drawn.cardAt.lay, drawn.cardAt.box, drawn.cardAt.off, drawn.cardAt.line = v.id, lay, box, off, false
 	if night {
 		drawn.cardAt.id = ""
 	}
 	p.zmu.Unlock()
 }
+
+// A line card (addonapi.FormLine) is the card as one line by the clock, as an ambient screen puts a small
+// fact beside its time: the add-on's mark, as on its name bar, where the card has its name, so it is
+// still clear whose line it is; then what it holds, its words a line each; small padding round them, no
+// box, and no wider than that. Its words stand on whatever is behind them as the clock's own do: on a
+// photo with the patch and the edge the clock's small lines get (readable.go), at night in the night
+// clock's tone. A tap on it brings the add-on's page up and a swipe across it puts it away, as on the
+// card. Where it goes is each screen's (addonLineAt, the Spot's addonCardSpot).
+
+// addonLineMark is the mark's radius on a line card and the face of its initials: the name bar's.
+func (p *paint) addonLineMark() (int, font.Face) {
+	if p.round {
+		return 18, sceneFace(p.faceKey(), p.sceneMetrics().text[0], true)
+	}
+	return p.s(18), sceneFace(p.faceKey(), p.s(18), true)
+}
+
+// addonLineLaid is v's line card laid out to be at most most wide, and how big the line is: its
+// padding, its mark, a gap and what it holds. It is as tall as the mark, or as a line of words of the body
+// size where the text size in force makes that taller, so its words are never left out for want of room;
+// a picture on it is no taller than that.
+func (p *paint) addonLineLaid(v *addonCardView, most int, drawn *addonDrawn, night bool) (*sceneLayout, image.Point) {
+	m := p.sceneMetrics()
+	rad, _ := p.addonLineMark()
+	pad, side, gap := m.gap[1], 2*rad, m.gap[2]
+	tall := max(side, lineH(sceneFace(p.faceKey(), m.text[1], false)), lineH(sceneFace(p.faceKey(), m.text[1], true)))
+	// Laid out from the origin, so the layout is kept wherever the line goes: it is drawn moved there.
+	room := image.Rect(0, 0, max(most-2*pad-side-gap, 1), tall)
+	lay := p.laidAt(&drawn.card, v.id, v.sc, v.local, room, true, night, v.images)
+	return lay, image.Pt(2*pad+side+gap+lay.width, 2*pad+max(side, lay.height))
+}
+
+// addonLineIn draws v's line card in box, as big as addonLineLaid said, from lay, its layout: the mark
+// and what it holds on the line's middle.
+func (p *paint) addonLineIn(v *addonCardView, box image.Rectangle, lay *sceneLayout, drawn *addonDrawn, timers sceneTimers, night bool, buf **image.RGBA) {
+	m := p.sceneMetrics()
+	rad, face := p.addonLineMark()
+	pad, mid := m.gap[1], box.Min.Y+box.Dy()/2
+	off := image.Pt(box.Min.X+pad+2*rad+m.gap[2], mid-lay.height/2)
+	paintLine := func() {
+		pal := themePalette()
+		p.addonMark(v.name, v.icon, box.Min.X+pad+rad, mid, rad, pal, face)
+		p.drawScene(lay, nil, off, pal, timers, v.pics)
+	}
+	if night {
+		p.toned(buf, box.Inset(-p.s(20)), paintLine)
+	} else {
+		paintLine()
+	}
+	p.zmu.Lock()
+	drawn.cardAt.id, drawn.cardAt.lay, drawn.cardAt.box, drawn.cardAt.off, drawn.cardAt.line = v.id, lay, box, off, true
+	if night {
+		drawn.cardAt.id = ""
+	}
+	p.zmu.Unlock()
+}
+
+// line is whether the card is a line card.
+func (v *addonCardView) line() bool { return v.sc.Form == addonapi.FormLine }
 
 // toned paints with paint onto a black layer over b and takes what it drew into the night's tone onto
 // the screen, as the night clock's own cards are drawn.
@@ -1053,7 +1186,8 @@ func (d *Display) addonScrolledAt(lay *sceneLayout, pt image.Point) bool {
 
 // addonCardGesture is a finger on the card over the clock, as last drawn: a tap on one of its chips goes
 // to the add-on, a tap anywhere else on it opens the add-on's page, and a swipe across it puts it away.
-// It says whether the finger was the card's.
+// A tap on a line card where the date takes taps is the date's (addonLineYields). It says whether the
+// finger was the card's.
 func (d *Display) addonCardGesture(g touch.Gesture) bool {
 	h := addonHost()
 	r := d.r
@@ -1069,6 +1203,9 @@ func (d *Display) addonCardGesture(g touch.Gesture) bool {
 	}
 	switch g.Kind {
 	case touch.Tap:
+		if at.line && d.addonLineYields(pt) {
+			return false
+		}
 		if at.lay != nil {
 			if id, step, b := at.lay.tapStepAt(pt, r.s(4), nil, at.off); id != "" {
 				if b != nil && addonapi.Changes(b.Type) {

@@ -67,6 +67,9 @@ func (NopScreen) Dropped(string)     {}
 // change it.
 type Scene struct {
 	Root addonapi.Block
+	// Form is how a card is drawn (addonapi.CardForms), from its scene.set, which its patches keep; ""
+	// for the card it has always been, and for a page.
+	Form string
 	// Rev goes up with each change of this scene, and At is when it was made: of several add-ons'
 	// cards, the newest is the one with the latest At.
 	Rev uint64
@@ -99,6 +102,17 @@ type screenState struct {
 	drawnAt              time.Time   // when the display was last told
 	timer                *time.Timer // the next telling, nil with none due
 
+	// facePatchRoot holds a pending merged scene.patch on the page while shown as a home face:
+	// patches beyond one a second are merged onto it and committed on the next second.
+	// facePatchIDs holds deduplicated patched block ids up to maxFacePatchIDs; past that cap
+	// facePatchAll is set so the commit falls back to resetting tap revisions for the whole scene.
+	facePatchRoot  *addonapi.Block
+	facePatchIDs   []string
+	facePatchAll   bool
+	facePatchAt    time.Time
+	facePatchTimer *time.Timer
+	facePatchGen   uint64
+
 	opens bucket // screen.open and screen.hold
 	// askedAt is the last time a person asked something of the add-on (Asked): screen.open is allowed
 	// for addonapi.ScreenOpenWindow after it, once. homeAskedAt is the last time Home Assistant called
@@ -119,6 +133,19 @@ const maxVoiceAskHold = 30 * time.Second
 
 func (sc *screenState) clearAsked() {
 	sc.askedAt, sc.homeAskedAt, sc.tappedAt, sc.askedInVoice = time.Time{}, time.Time{}, time.Time{}, false
+}
+
+// stopFacePatchLocked stops any active face patch timer, bumps its generation so a timer already
+// firing cannot flush a later batch, and clears any buffered face patch. s.mu is held.
+func (sc *screenState) stopFacePatchLocked() {
+	if sc.facePatchTimer != nil {
+		sc.facePatchTimer.Stop()
+		sc.facePatchTimer = nil
+	}
+	sc.facePatchGen++
+	sc.facePatchRoot = nil
+	sc.facePatchIDs = nil
+	sc.facePatchAll = false
 }
 
 func (sc *screenState) askedOpen(now time.Time, inVoice bool) bool {
@@ -189,6 +216,12 @@ func touchedBy(root *addonapi.Block, id string) []string {
 		for i := range b.Children {
 			all(&b.Children[i])
 		}
+		for i := range b.Slots {
+			if b.Slots[i].ID != "" {
+				out = append(out, b.Slots[i].ID)
+			}
+			all(&b.Slots[i].Block)
+		}
 		for s := range b.Sections {
 			for i := range b.Sections[s].Items {
 				all(&b.Sections[s].Items[i])
@@ -212,6 +245,16 @@ func touchedBy(root *addonapi.Block, id string) []string {
 		}
 		for i := range b.Children {
 			if find(&b.Children[i]) {
+				return true
+			}
+		}
+		for i := range b.Slots {
+			if b.Slots[i].ID == id {
+				out = append(out, b.Slots[i].ID)
+				all(&b.Slots[i].Block)
+				return true
+			}
+			if find(&b.Slots[i].Block) {
 				return true
 			}
 		}
@@ -249,6 +292,37 @@ func (s *Server) screenSink() Screen {
 	return s.screen
 }
 
+// validSceneFor validates a page or card scene for addon a. A canvas root block (look1) is
+// allowed only when addon.json declares "looks": true, only as the root of a face (screen.face)
+// or full-screen page (screen.full), and is checked against this device's screen dimensions,
+// Spot circle, and reserved pill/time areas.
+func (s *Server) validSceneFor(a *addon, on, form string, root addonapi.Block, timer func(string) bool) error {
+	if root.Type != addonapi.BlockCanvas {
+		return addonapi.ValidSceneForm(on, form, root, timer)
+	}
+	if on != addonapi.OnPage || (!a.grant.Has(addonapi.CapScreenFace) && !a.grant.Has(addonapi.CapScreenFull)) {
+		return bad("a canvas scene is only allowed as the root of a face (%s) or full-screen page (%s)",
+			addonapi.CapScreenFace, addonapi.CapScreenFull)
+	}
+	if !a.grant.Looks {
+		return bad("a canvas scene requires \"looks\": true in addon.json")
+	}
+	if form != "" {
+		return bad("only the card has a form, not the %s", on)
+	}
+	opts := addonapi.LookOptions{
+		Face:     a.grant.Has(addonapi.CapScreenFace),
+		Full:     a.grant.Has(addonapi.CapScreenFull),
+		ShowTime: a.grant.FaceTime,
+	}
+	if s.Device != nil {
+		info := s.Device.Info()
+		opts.Width, opts.Height = info.Width, info.Height
+		opts.Round = info.Family == "spot"
+	}
+	return addonapi.ValidCanvas(root, opts, timer)
+}
+
 // screenOp answers scene.set, scene.patch, screen.open, screen.close and card.clear.
 func (s *Server) screenOp(c *conn, req addonapi.Request) (any, error) {
 	a := c.a
@@ -262,10 +336,10 @@ func (s *Server) screenOp(c *conn, req addonapi.Request) (any, error) {
 		if err := args(req, &set); err != nil {
 			return nil, err
 		}
-		if err := addonapi.ValidScene(set.On, set.Scene, s.ownTimer(a.grant.ID)); err != nil {
+		if err := s.validSceneFor(a, set.On, set.Form, set.Scene, s.ownTimer(a.grant.ID)); err != nil {
 			return nil, err
 		}
-		s.keepScene(a, set.On, set.Scene, "")
+		s.keepScene(a, set.On, set.Form, set.Scene, "")
 		return nil, nil
 
 	case addonapi.OpScenePatch:
@@ -285,20 +359,27 @@ func (s *Server) screenOp(c *conn, req addonapi.Request) (any, error) {
 		if p.On == addonapi.OnCard {
 			cur = a.screen.card
 		}
+		var base addonapi.Block
+		if cur != nil {
+			base = cur.Root
+			if p.On == addonapi.OnPage && a.screen.facePatchRoot != nil {
+				base = *a.screen.facePatchRoot
+			}
+		}
 		s.mu.Unlock()
 		if cur == nil {
 			return nil, bad("the add-on has no %s to patch; scene.set sets one", p.On)
 		}
-		out, found, err := cur.Root.Patched(p.ID, p.Block)
+		out, found, err := base.Patched(p.ID, p.Block)
 		switch {
 		case err != nil:
 			return nil, err
 		case !found:
 			return nil, bad("the %s has no block %q", p.On, p.ID)
 		}
-		// The whole scene is held to its limits again, and the timers of what is new to it checked:
-		// one the rest of it was tied to may have ended since, which is not this patch's fault.
-		if err := addonapi.ValidScene(p.On, out, nil); err != nil {
+		// The whole scene is held to its limits again, in its form, and the timers of what is new to it
+		// checked: one the rest of it was tied to may have ended since, which is not this patch's fault.
+		if err := s.validSceneFor(a, p.On, cur.Form, out, nil); err != nil {
 			return nil, err
 		}
 		own := s.ownTimer(a.grant.ID)
@@ -307,7 +388,11 @@ func (s *Server) screenOp(c *conn, req addonapi.Request) (any, error) {
 				return nil, bad("a progress names %q, which is not one of the add-on's timers", t)
 			}
 		}
-		s.keepSceneLocked(a, p.On, out, p.ID)
+		if p.On == addonapi.OnPage {
+			s.keepFacePatchLocked(a, cur.Form, out, p.ID)
+		} else {
+			s.keepSceneLocked(a, p.On, cur.Form, out, p.ID)
+		}
 		return nil, nil
 
 	case addonapi.OpScreenOpen:
@@ -468,17 +553,17 @@ func (s *Server) ownTimer(id string) func(string) bool {
 	}
 }
 
-// keepScene keeps a scene the add-on set, under its scene lock.
-func (s *Server) keepScene(a *addon, on string, root addonapi.Block, patched string) {
+// keepScene keeps a scene the add-on set, in form, under its scene lock.
+func (s *Server) keepScene(a *addon, on, form string, root addonapi.Block, patched string) {
 	a.sceneMu.Lock()
 	defer a.sceneMu.Unlock()
-	s.keepSceneLocked(a, on, root, patched)
+	s.keepSceneLocked(a, on, form, root, patched)
 }
 
 // keepSceneLocked keeps a scene, which nothing else holds, and has the display told: a.sceneMu is held.
 // patched is the id of the block a patch replaced, "" for a scene.set. A page that comes while the
 // display shows its add-on's page waiting for one is in view at once, and the add-on is told.
-func (s *Server) keepSceneLocked(a *addon, on string, root addonapi.Block, patched string) {
+func (s *Server) keepSceneLocked(a *addon, on, form string, root addonapi.Block, patched string) {
 	s.mu.Lock()
 	if s.addons[a.grant.ID] != a {
 		s.mu.Unlock()
@@ -486,7 +571,7 @@ func (s *Server) keepSceneLocked(a *addon, on string, root addonapi.Block, patch
 	}
 	st := &a.screen
 	st.rev++
-	sc := &Scene{Root: root, Rev: st.rev, At: s.Now(), Set: st.rev}
+	sc := &Scene{Root: root, Form: form, Rev: st.rev, At: s.Now(), Set: st.rev}
 	cur, taps := &st.page, &st.pageTaps
 	if on == addonapi.OnCard {
 		cur, taps = &st.card, &st.cardTaps
@@ -496,6 +581,10 @@ func (s *Server) keepSceneLocked(a *addon, on string, root addonapi.Block, patch
 		taps.patched(&sc.Root, patched, st.rev)
 	} else {
 		taps.reset(st.rev)
+		if on == addonapi.OnPage {
+			// A full scene.set replaces the page immediately, dropping any older buffered face patch.
+			st.stopFacePatchLocked()
+		}
 	}
 	*cur = sc
 	s.screenDirtyLocked(a, on == addonapi.OnPage)
@@ -580,6 +669,8 @@ func (s *Server) screenDrop(a *addon) {
 		sc.timer.Stop()
 		sc.timer = nil
 	}
+	sc.stopFacePatchLocked()
+	sc.facePatchAt = time.Time{}
 	sink := s.screen
 	s.mu.Unlock()
 	if sink == nil {
@@ -685,7 +776,7 @@ func (s *Server) shownWith(id, on string) (*Scene, bool) {
 	if on == addonapi.OnCard {
 		return a.screen.card, a.screen.card != nil && a.screen.cardShown
 	}
-	return a.screen.page, a.screen.page != nil && a.screen.pageShown
+	return a.screen.page, a.screen.page != nil && (a.screen.pageShown || a.face.status.Shown)
 }
 
 // Touch is a tap on a block of the add-on's page or card, as the display found it in the layout of the
@@ -892,7 +983,7 @@ func (s *Server) shownUnheldPage(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.addons[id]
-	return a != nil && a.screen.page != nil && a.screen.pageShown && !a.screen.held
+	return a != nil && a.screen.page != nil && (a.screen.pageShown || a.face.status.Shown) && !a.screen.held
 }
 
 // Swipe is a swipe left or right across the add-on's page while it is in view and not holding the

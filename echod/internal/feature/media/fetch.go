@@ -108,6 +108,8 @@ func decode(body []byte, contentType, url string) ([]int16, int, error) {
 	switch {
 	case len(body) >= 12 && string(body[0:4]) == "RIFF":
 		samples, f, err = monoPCM(body)
+	case isOgg(body, contentType):
+		samples, f, err = monoOgg(body, contentType)
 	case isMP3(body, contentType):
 		samples, f, err = monoMP3(body)
 	default:
@@ -147,6 +149,9 @@ func toSpeechRate(in []int16, rate int) []int16 {
 	to := SpeechRate(rate)
 	if rate == to || rate <= 0 || len(in) == 0 {
 		return in
+	}
+	if rate < minSpeechRate || rate > maxSpeechRate {
+		return nil // no speech is at that rate, and converted it would be sized from it
 	}
 	c := audio.NewConverter(rate, to, 1)
 	if c == nil {
@@ -241,6 +246,40 @@ func softLimit(v float64) int16 {
 	return int16(v)
 }
 
+// isOgg recognizes an Ogg Vorbis or Ogg Opus file by its capture pattern or content type (#928).
+func isOgg(body []byte, contentType string) bool {
+	return streamIsOgg(body, contentType)
+}
+
+// monoOgg decodes an Ogg Vorbis or Ogg Opus body to one channel at speaker.Rate (#928). newOggSamples
+// already decodes, up-mixes and resamples every logical stream (including chained ones) to 16-bit
+// stereo at speaker.Rate, which is the form mostAudio is counted in and what SpeechRate returns for
+// anything other than speaker.VoiceRate.
+func monoOgg(body []byte, contentType string) ([]int16, wavFormat, error) {
+	src, err := newOggSamples(bytes.NewReader(body), contentType)
+	if err != nil {
+		return nil, wavFormat{codec: "ogg"}, err
+	}
+	f := wavFormat{channels: src.channels, rate: speaker.Rate, bits: 16, codec: src.codec}
+	// The same bound as the body, on what it decodes to: a small Ogg file can expand to many
+	// megabytes of samples, and newOggSamples yields 16-bit stereo at speaker.Rate.
+	pcm, err := io.ReadAll(io.LimitReader(src, mostAudio+1))
+	if err != nil {
+		return nil, f, fmt.Errorf("ogg: %w", err)
+	}
+	if len(pcm) > mostAudio {
+		return nil, f, fmt.Errorf("ogg: more than %d bytes of samples for one announcement", mostAudio)
+	}
+	frames := len(pcm) / 4
+	mono := make([]int16, frames)
+	for i := range mono {
+		l := int(int16(binary.LittleEndian.Uint16(pcm[i*4:])))
+		r := int(int16(binary.LittleEndian.Uint16(pcm[i*4+2:])))
+		mono[i] = int16((l + r) / 2)
+	}
+	return mono, f, nil
+}
+
 // isMP3 recognizes what Home Assistant's tts_proxy serves when it does not convert: an MP3, with
 // or without an ID3 tag in front.
 func isMP3(body []byte, contentType string) bool {
@@ -296,6 +335,9 @@ func monoPCM(body []byte) ([]int16, wavFormat, error) {
 	if err != nil {
 		return nil, f, err
 	}
+	if err := checkWAV(f.channels, f.rate); err != nil {
+		return nil, f, err
+	}
 	return toSpeechRate(mono, f.rate), f, nil
 }
 
@@ -310,6 +352,9 @@ func toVoiceRate(in []int16, rate int) []int16 { return toRate(in, rate, speaker
 func toRate(in []int16, rate, to int) []int16 {
 	if rate == to || rate <= 0 || len(in) < 2 {
 		return in
+	}
+	if rate < minSpeechRate || rate > maxSpeechRate {
+		return nil // no speech is at that rate, and its length at to would be sized from it
 	}
 	n := int(int64(len(in)) * int64(to) / int64(rate))
 	out := make([]int16, n)

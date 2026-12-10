@@ -120,6 +120,10 @@ type Player struct {
 	// 0 for no limit (SetLaneCeiling). role says what the queue lane carries now (SetRole). See lanes.
 	voiceOff, callOff, ceiling atomic.Int32
 	role                       atomic.Int32
+
+	// voiceHush is how many steps a reply or announcement is turned down for now, 0 for none
+	// (HushVoice): a stop word that nearly fired over it makes room for the second try (#901).
+	voiceHush atomic.Int32
 	// held is how many more periods a lane that sounds louder than the media volume still counts, so
 	// the output level does not jump in the gaps of one reply (fill only).
 	held [2]int
@@ -143,6 +147,9 @@ type Player struct {
 	voice      Resampler
 	resampling config.Resampling
 	splices    atomic.Uint64
+	// bedSplices is splices for the track's lane (bed): received audio that ran out part way through a
+	// buffer, heard as a gap in the music.
+	bedSplices atomic.Uint64
 
 	// Each internal speaker driver needs its own filter and limiter history. The vendor tuning
 	// is shared and immutable; only the write loop touches either processing chain.
@@ -181,10 +188,13 @@ type Player struct {
 	stale     atomic.Bool
 
 	// tone is the listener's own shelves, waiting to be picked up: the chain belongs to the write
-	// loop, so a setting changed from anywhere else is left here and applied there. applied is what
-	// the chain is carrying now, and is the write loop's alone.
-	tone    atomic.Value // asp.Tone
-	applied asp.Tone
+	// loop, so a setting changed from anywhere else is left here and applied there. addonTone is an
+	// add-on's peaking filters (sound.tone, #927), kept apart so user Bass/Treble changes never
+	// clobber the add-on's filters and vice versa. applied is what the chain is carrying now, and is
+	// the write loop's alone.
+	tone      atomic.Value // asp.Tone
+	addonTone atomic.Value // [asp.MaxTonePeaks]asp.Peak
+	applied   asp.Tone
 
 	// speaking is how many claims for words are playing (Driver.ClaimSpeech), and clearer the Clearer
 	// speech switch: with both, the write loop adds the speech shelf to the listener's own.
@@ -459,7 +469,36 @@ func (p *Player) attachTuning(t *asp.Tuning) {
 	} else if err != nil {
 		slog.Warn("speaker tone falls back to TECHO5's shelves", "tuning", t.Name(), "err", err)
 	}
-	// No curve in front of the tuning on this fork (reverted): the volume attenuates what the tuning produced.
+	// No curve in front of the tuning on most of this fork's boards (volume_front_off.go).
+	if !volumeInFront {
+		return
+	}
+	curve, ok := firstCurves[t.Name()]
+	if table := t.VolumeTable(); ownVolumeTable() && len(table) == VolumeSteps+1 {
+		// The unit's own curve, where its AFE.cfg has one (the 2nd gen Shows): the one Fire OS turns
+		// the music down by in front of the tuning, reaching 0 dB at the top step. firstCurves stop
+		// near -20 dB there.
+		copy(curve[:], table)
+		ok = true
+	}
+	if own, level, found := vendorVolume(t.Name()); found {
+		// The unit's own VolumeCurves.xml (the Echo 2nd gen): 0 dB at the top step, the filter
+		// chosen by level.
+		curve, ok = own, true
+		p.level = &level
+		slog.Info("speaker volume follows the unit's own curves", "tuning", t.Name(), "top_db", own[VolumeSteps])
+	} else if level, found := builtinLevel(t.Name()); found {
+		p.level = &level
+		slog.Info("speaker volume has no curves of the unit's, the tuning follows the built-in levels",
+			"tuning", t.Name())
+	}
+	if ok {
+		p.first = &curve
+		if db, ok := topLifts[t.Name()]; ok {
+			l := liftTop(curve, db)
+			p.lifted = &l
+		}
+	}
 }
 
 var (
@@ -1110,6 +1149,9 @@ func (p *Player) fill(buf []byte) {
 	if take > 0 && take < period*Channels {
 		p.splices.Add(1)
 	}
+	if bedTake > 0 && bedTake < period*Channels {
+		p.bedSplices.Add(1)
+	}
 
 	// The queue and a Source place audio differently — one in order, one by frame index — so they are
 	// summed rather than one replacing the other, and a reply still sounds over a room stream.
@@ -1239,6 +1281,7 @@ func (p *Player) fill(buf []byte) {
 			p.linked.Throttle(heat)
 		}
 		want, _ := p.tone.Load().(asp.Tone)
+		want.Peaks, _ = p.addonTone.Load().([asp.MaxTonePeaks]asp.Peak)
 		want = toneFor(want, p.tuning.FlatAlerts(), p.speaking.Load() > 0, ringing, p.clearer.Load())
 		if want != p.applied {
 			for _, chain := range p.chains {
@@ -1376,11 +1419,13 @@ func ramped(a, b float32, j int) float32 {
 	return a + (b-a)*float32(j+1)/period
 }
 
-// toneFor is the tone the tuning plays: the listener's, flat while words or a ring play where the
-// tuning has it so (asp.Tuning.FlatAlerts), with Clearer speech's cut under words.
+// toneFor is the tone the tuning plays: the listener's shelves and any add-on peaking filters
+// (sound.tone, #927), all flat while words or a ring play where the tuning has it so
+// (asp.Tuning.FlatAlerts), with Clearer speech's cut under words.
 func toneFor(t asp.Tone, flatAlerts, words, ringing, clearer bool) asp.Tone {
 	if flatAlerts && (words || ringing) {
 		t.Bass, t.Treble = 0, 0
+		t.Peaks = [asp.MaxTonePeaks]asp.Peak{}
 	}
 	if clearer && words {
 		t.Speech = asp.SpeechCut
@@ -1551,6 +1596,34 @@ func (p *Player) SetASP(on bool) bool {
 // SetTone hands the write loop the listener's own shelves. It is the tuning's own stage, so it does
 // nothing on a device playing untuned — there is no chain to put it in.
 func (p *Player) SetTone(t asp.Tone) { p.tone.Store(t) }
+
+// SetAddonTone hands the write loop an add-on's peaking filters (sound.tone, #927), applied in the
+// tuning right after Bass and Treble. Kept separate from SetTone so changing Bass or Treble never
+// clears the add-on's filters and vice versa. Passing nil or an empty slice clears them.
+func (p *Player) SetAddonTone(peaks []asp.Peak) {
+	var arr [asp.MaxTonePeaks]asp.Peak
+	n := min(len(peaks), asp.MaxTonePeaks)
+	copy(arr[:n], peaks[:n])
+	p.addonTone.Store(arr)
+}
+
+// AddonTone is the add-on peaking filters currently handed to the write loop, up to the last non-zero
+// slot (nil when flat).
+func (p *Player) AddonTone() []asp.Peak {
+	arr, _ := p.addonTone.Load().([asp.MaxTonePeaks]asp.Peak)
+	n := 0
+	for i, pk := range arr {
+		if pk != (asp.Peak{}) {
+			n = i + 1
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	out := make([]asp.Peak, n)
+	copy(out, arr[:n])
+	return out
+}
 
 // SetClearerSpeech turns Clearer speech on or off: while words play, the tuning's low band comes down
 // (asp.SpeechCut). It is the tuning's own stage, so it does nothing where the tuning is off.
@@ -1864,12 +1937,33 @@ func (p *Player) laneSteps(media int) (queue, under int) {
 	voice, call := LaneStep(media, int(p.voiceOff.Load()), ceil), LaneStep(media, int(p.callOff.Load()), ceil)
 	switch int(p.role.Load()) {
 	case RoleVoice:
-		return voice, call
+		return hushedStep(voice, int(p.voiceHush.Load())), call
 	case RoleCall:
 		return call, call
 	}
 	return media, call
 }
+
+// voiceHushLeast is the lowest step a hush takes a reply to: down, still heard.
+const voiceHushLeast = 2
+
+// hushedStep is a reply's step turned down by hush steps, never under voiceHushLeast unless it was
+// already lower, and never up.
+func hushedStep(step, hush int) int {
+	if hush <= 0 {
+		return step
+	}
+	return max(min(step, voiceHushLeast), step-hush)
+}
+
+// HushVoice turns replies and announcements down by steps from the next block out, and 0 brings them
+// back. It acts on the queue lane's level as the audio goes out, so what is already queued is quieter
+// too, within the output's own buffer. The detector's near miss uses it (#901): a "stop" the device
+// all but heard over its own reply is said again, and the reply gets out of the way for that.
+func (p *Player) HushVoice(steps int) { p.voiceHush.Store(int32(max(0, min(steps, VolumeSteps)))) }
+
+// VoiceSounding is whether a reply or an announcement is what the speaker is playing now.
+func (p *Player) VoiceSounding() bool { return int(p.role.Load()) == RoleVoice && p.Sounding() }
 
 // gainFor is the linear gain for a step on whatever the audio is going to now.
 func (p *Player) gainFor(step int) float32 {
@@ -1998,6 +2092,10 @@ func (b *Bed) Queued() int {
 	defer b.p.mu.Unlock()
 	return len(b.p.bed) / Channels
 }
+
+// Splices counts how many times the track's queue has run dry part way through a buffer: the end of
+// every track, and a gap heard in the music whenever audio arrived later than it played out.
+func (b *Bed) Splices() uint64 { return b.p.bedSplices.Load() }
 
 // Drain discards the track's queue.
 func (b *Bed) Drain() {

@@ -1,6 +1,7 @@
 package speaker
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -37,22 +38,23 @@ func TestAmpGateWakeLeavesTheJacksMute(t *testing.T) {
 // it starts the count again.
 func TestIdleAmpSleepsAfterIdle(t *testing.T) {
 	var a idleAmp
+	idleAfter := ampIdleAfter()
 	t0 := time.Unix(0, 0)
-	if act, hold := a.step(t0, false); act != ampNone || hold {
+	if act, hold := a.step(t0, false, idleAfter); act != ampNone || hold {
 		t.Fatalf("first idle period: %v %v", act, hold)
 	}
-	if act, _ := a.step(t0.Add(idleAfter-time.Millisecond), false); act != ampNone {
+	if act, _ := a.step(t0.Add(idleAfter-time.Millisecond), false, idleAfter); act != ampNone {
 		t.Fatal("asleep before idleAfter")
 	}
-	a.step(t0.Add(idleAfter-time.Millisecond), true) // wanted again: the count starts over
-	if act, _ := a.step(t0.Add(idleAfter), false); act != ampNone {
+	a.step(t0.Add(idleAfter-time.Millisecond), true, idleAfter) // wanted again: the count starts over
+	if act, _ := a.step(t0.Add(idleAfter), false, idleAfter); act != ampNone {
 		t.Fatal("a period that wanted the speaker did not restart the count")
 	}
 	t1 := t0.Add(idleAfter)
-	if act, hold := a.step(t1.Add(idleAfter), false); act != ampSleep || hold {
+	if act, hold := a.step(t1.Add(idleAfter), false, idleAfter); act != ampSleep || hold {
 		t.Fatalf("idleAfter idle: %v %v, want a sleep with nothing held", act, hold)
 	}
-	if act, _ := a.step(t1.Add(2*idleAfter), false); act != ampNone {
+	if act, _ := a.step(t1.Add(2*idleAfter), false, idleAfter); act != ampNone {
 		t.Fatal("a second sleep started while the first was in progress")
 	}
 }
@@ -63,19 +65,19 @@ func TestIdleAmpHoldsTheFirstSoundUntilAwake(t *testing.T) {
 	var a idleAmp
 	now := time.Unix(0, 0)
 	a.settled(ampAsleep)
-	if act, hold := a.step(now, false); act != ampNone || hold {
+	if act, hold := a.step(now, false, ampIdleAfter()); act != ampNone || hold {
 		t.Fatalf("asleep and idle: %v %v", act, hold)
 	}
-	if act, hold := a.step(now, true); act != ampWake || !hold {
+	if act, hold := a.step(now, true, ampIdleAfter()); act != ampWake || !hold {
 		t.Fatalf("asleep and wanted: %v %v, want a wake with the audio held", act, hold)
 	}
 	for range 3 {
-		if act, hold := a.step(now, true); act != ampNone || !hold {
+		if act, hold := a.step(now, true, ampIdleAfter()); act != ampNone || !hold {
 			t.Fatalf("waking: %v %v, want the audio still held and no second wake", act, hold)
 		}
 	}
 	a.settled(ampAwake)
-	if act, hold := a.step(now, true); act != ampNone || hold {
+	if act, hold := a.step(now, true, ampIdleAfter()); act != ampNone || hold {
 		t.Fatalf("awake: %v %v", act, hold)
 	}
 }
@@ -84,14 +86,14 @@ func TestIdleAmpHoldsTheFirstSoundUntilAwake(t *testing.T) {
 func TestIdleAmpHoldsWhatArrivesWhileGoingDown(t *testing.T) {
 	var a idleAmp
 	a.state = ampSleeping
-	if _, hold := a.step(time.Now(), false); hold {
+	if _, hold := a.step(time.Now(), false, ampIdleAfter()); hold {
 		t.Error("going down with nothing to play held something")
 	}
-	if act, hold := a.step(time.Now(), true); act != ampNone || !hold {
+	if act, hold := a.step(time.Now(), true, ampIdleAfter()); act != ampNone || !hold {
 		t.Errorf("going down with audio: %v %v", act, hold)
 	}
 	a.settled(ampAsleep)
-	if act, hold := a.step(time.Now(), true); act != ampWake || !hold {
+	if act, hold := a.step(time.Now(), true, ampIdleAfter()); act != ampWake || !hold {
 		t.Errorf("asleep with audio waiting: %v %v", act, hold)
 	}
 }
@@ -245,5 +247,47 @@ func TestAmpGateMuteOnly(t *testing.T) {
 	}
 	if on, unmute := radarTestGate.wake(false); len(on) != 0 || len(unmute) != 0 {
 		t.Errorf("wake on the jack: on %+v, unmute %+v", on, unmute)
+	}
+}
+
+// ownState is an amplifier's own state as a gate has it (ampGate.state): what it was asked, and the
+// error it answers with.
+type ownState struct {
+	asked []bool
+	fail  error
+}
+
+func (o *ownState) set(play bool) error {
+	o.asked = append(o.asked, play)
+	return o.fail
+}
+
+// A gate that is the amplifier's own state (the Echo Dot 4th gen's, amp_brownie.go) is asked to sleep
+// and to play in place of the mixer's writes, and one that fails is handled as a write that failed:
+// asleep after a sleep, tried again after a wake.
+func TestAmpGateState(t *testing.T) {
+	writesWork(t, true)
+	own := &ownState{}
+	p := &Player{gate: &ampGate{state: own}, out: OutputSpeaker}
+	p.idle.state = ampSleeping
+	p.ampSleep()
+	p.idle.state = ampWaking
+	p.ampWake()
+	if len(own.asked) != 2 || own.asked[0] || !own.asked[1] {
+		t.Fatalf("asked %v, want sleep then play", own.asked)
+	}
+	if p.idle.state != ampAwake {
+		t.Error("the amplifier did not count as awake after its wake")
+	}
+	own.fail = errors.New("no bus")
+	p.idle.state = ampSleeping
+	p.ampSleep()
+	if p.idle.state != ampAsleep {
+		t.Error("a sleep that failed counts as awake")
+	}
+	p.idle.state = ampWaking
+	p.ampWake()
+	if p.idle.state != ampAsleep {
+		t.Error("a wake that failed counts as awake")
 	}
 }

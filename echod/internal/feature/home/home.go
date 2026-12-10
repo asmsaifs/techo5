@@ -171,6 +171,13 @@ type Feature struct {
 	// byScript a stream taken for a station that way: the name the text gives may still be the station
 	// before, so a name arriving just after replaces it, and the stream is put back by its url.
 	claimByScript, byScript bool
+	// stepsAhead counts the stations asked for while an earlier one's stream had still not started
+	// (quick back and forward taps, D935), and stepStreams the streams still to come for them once
+	// one was taken: each of those is the next step's station, not something else (liveURL).
+	stepsAhead, stepStreams int
+	// claimAsked is a claim made for a station asked for here (askStation), not named by Home
+	// Assistant: only those count as steps.
+	claimAsked bool
 	// stationGen counts the stations asked for and forgotten, so a put-back waiting its seconds can
 	// tell a Stop or another station came in between (putBack).
 	stationGen uint64
@@ -247,9 +254,15 @@ type Feature struct {
 	slideshowIdleNum *esphome.Number
 
 	// slideshowEveryNum is how long one photo stays up; slideshowFolderTxt names the folder the
-	// photos come from, which is picked on the screen or with the home_slideshow action.
-	slideshowEveryNum  *esphome.Number
-	slideshowFolderTxt *esphome.TextSensor
+	// photos come from, slideshowSourceTxt edits its primary source id, slideshowSourcesTxt edits
+	// extra source ids, slideshowExcludeTxt edits the excluded folders, and slideshowScanTxt reports
+	// what the last gather found.
+	slideshowEveryNum   *esphome.Number
+	slideshowFolderTxt  *esphome.TextSensor
+	slideshowSourceTxt  *esphome.Text
+	slideshowSourcesTxt *esphome.Text
+	slideshowExcludeTxt *esphome.Text
+	slideshowScanTxt    *esphome.TextSensor
 
 	// slideshowShuffleSw and slideshowSubfoldersSw are how the photos are picked from the source.
 	slideshowShuffleSw *esphome.Switch
@@ -266,13 +279,16 @@ type Feature struct {
 	slideshowWeatherSw *esphome.Switch
 	// slideshowCountdownSw draws each photo's time going over the screensaver (#656).
 	slideshowCountdownSw *esphome.Switch
+	// slideshowMemoriesSw turns "On this day" memories and collages on or off.
+	slideshowMemoriesSw *esphome.Switch
 	// immichFavoritesSw, immichPersonTxt, immichFromTxt and immichToTxt narrow an Immich source.
 	immichFavoritesSw *esphome.Switch
 	immichPersonTxt   *esphome.Text
 	immichFromTxt     *esphome.Text
 	immichToTxt       *esphome.Text
 
-	slideshow slideshowState
+	slideshow     slideshowState
+	slideshowScan SlideshowScan
 	// slideshowGen counts the slideshow's changes of source (changeSlideshow, ResetImmich), so a list
 	// gathered for the source before is not kept for the one after.
 	slideshowGen uint64
@@ -378,7 +394,16 @@ func Get() *Feature {
 		})
 		media.Get().OnEnd.Listen(shared.ended)
 		media.Get().OnUnplayable.Listen(shared.unplayable)
-		media.Get().OnNowPlaying.Listen(func(struct{}) { shared.pokeNowPlaying() })
+		media.Get().OnNowPlaying.Listen(func(struct{}) {
+			shared.pokeNowPlaying()
+			// If a station was being followed and the player stopped or switched to something that is
+			// not live radio (Bluetooth, AirPlay, DLNA, Spotify, Music Assistant, white noise, or an
+			// add-on track, none of which fires OnPlay or OnStop), wake the metadata loop so it clears
+			// the stale station and radio sensors at once rather than waiting for the next poll.
+			if !mediaLive() && shared.followingMeta() {
+				shared.pokeMeta()
+			}
+		})
 		media.Get().OnResumeRemote.Listen(func(struct{}) { safe.Go("resume music assistant", resumeMusicAssistant) })
 		media.Get().OnTakeOver.Listen(func(struct{}) { safe.Go("leave the group", leaveGroup) })
 	})
@@ -407,32 +432,41 @@ func (f *Feature) played(url string) {
 	}()
 }
 
-// nameStream finds a station name for a stream URL in the lists Home Assistant keeps —
-// favorites and the last search — and falls back to the stream's host.
-func (f *Feature) nameStream(url string) {
-	name := ""
-	if hass.Get().Ready() {
-		for _, entity := range []string{"sensor.radio_favorites", "sensor.radio_search_results"} {
-			st, err := hass.Get().State(entity)
-			if err != nil {
-				continue
-			}
-			for _, key := range []string{"favorites", "results"} {
-				items, _ := st.Attributes[key].([]any)
-				for _, it := range items {
-					m, _ := it.(map[string]any)
-					if u, _ := m["url"].(string); u == url {
-						if n, _ := m["name"].(string); n != "" {
-							name = n
-						}
+// findListedStation looks up a stream URL in Home Assistant's radio favorites and search result
+// entities; a variable for tests.
+var findListedStation = func(url string) string {
+	if !hass.Get().Ready() {
+		return ""
+	}
+	for _, entity := range []string{"sensor.radio_favorites", "sensor.radio_search_results"} {
+		st, err := hass.Get().State(entity)
+		if err != nil {
+			continue
+		}
+		var name string
+		for _, key := range []string{"favorites", "results"} {
+			items, _ := st.Attributes[key].([]any)
+			for _, it := range items {
+				m, _ := it.(map[string]any)
+				if u, _ := m["url"].(string); u == url {
+					if n, _ := m["name"].(string); n != "" {
+						name = n
 					}
 				}
 			}
-			if name != "" {
-				break
-			}
+		}
+		if name != "" {
+			return name
 		}
 	}
+	return ""
+}
+
+// nameStream finds a station name for a stream URL in the lists Home Assistant keeps —
+// favorites and the last search — and falls back to the stream's host.
+func (f *Feature) nameStream(url string) {
+	name := findListedStation(url)
+	fromList := name != ""
 	// A file of Home Assistant's own - rain to sleep to - is not a station, and without a name of
 	// its own the page would fall back to the house's "last station" text: the rain named after
 	// whatever some other speaker last played.
@@ -443,10 +477,19 @@ func (f *Feature) nameStream(url string) {
 	// own address, which is not a station. Unknown stays unknown and the page falls back to the
 	// "last station" text or what was tapped.
 	f.mu.Lock()
-	if f.url == url {
+	same := f.url == url
+	if same {
 		f.urlName = name
 	}
 	f.mu.Unlock()
+	if same && fromList {
+		// A URL found in Home Assistant's radio station lists is a station even when it started
+		// without a prior claim here: mark the track live and wake the metadata poller so it fills
+		// title and artist right away.
+		if markLive(url) {
+			f.pokeMeta()
+		}
+	}
 	f.Changed.Emit(struct{}{})
 }
 
@@ -522,6 +565,10 @@ func (f *Feature) Restore(c config.Config) {
 		f.slideshowIdleNum.Set(float32(idle))
 		f.slideshowEveryNum.Set(float32(slideshowInterval(c.Home.Slideshow) / time.Second))
 		f.slideshowFolderTxt.Set(slideshowFolderName(c.Home.Slideshow.Source))
+		f.slideshowSourceTxt.Set(haTextLimit(c.Home.Slideshow.Source))
+		f.slideshowSourcesTxt.Set(haTextTruncate(FormatSlideshowSources(c.Home.Slideshow.Sources)))
+		f.slideshowExcludeTxt.Set(haTextTruncate(FormatSlideshowExcludes(c.Home.Slideshow.Exclude)))
+		f.slideshowScanTxt.Set(formatSlideshowScan(f.SlideshowScan()))
 		f.slideshowShuffleSw.Set(!c.Home.Slideshow.InOrder)
 		f.slideshowArtSw.Set(c.Home.Slideshow.Art)
 		f.slideshowSubfoldersSw.Set(!c.Home.Slideshow.TopOnly)
@@ -530,6 +577,7 @@ func (f *Feature) Restore(c config.Config) {
 		f.slideshowCaptionSw.Set(c.Home.Slideshow.Caption)
 		f.slideshowWeatherSw.Set(c.Home.Slideshow.Weather)
 		f.slideshowCountdownSw.Set(c.Home.Slideshow.Countdown)
+		f.slideshowMemoriesSw.Set(c.Home.Slideshow.Memories)
 		f.immichFavoritesSw.Set(c.Home.Slideshow.ImmichFavorites)
 		f.immichPersonTxt.Set(c.Home.Slideshow.ImmichPerson)
 		f.immichFromTxt.Set(c.Home.Slideshow.ImmichFrom)
@@ -818,14 +866,24 @@ func (f *Feature) Radio() Radio {
 	// the group, and a Stop only reaches Music Assistant's player while this device is carrying its
 	// stream. A grouped Music Assistant player with a station of this device's playing is not reached.
 	r.Grouped = f.Grouped() && media.Get().Carried()
+	ownPlaying, ownPaused := mediaPlaying()
+	ownActive := ownPlaying || ownPaused
+	live := mediaLive()
 	f.mu.Lock()
 	r.Chosen = f.chosen
-	r.Now = f.urlName
-	r.Title, r.Artist, r.Album = f.meta.now.Title, f.meta.now.Artist, f.meta.now.Album
-	r.Art, r.Thumb, r.Logo, r.Music = f.meta.art, f.meta.thumb, f.meta.artLogo, f.meta.st.Music
+	if !ownActive || live || (!media.Get().NoisePlaying() && f.url != "" && f.url != f.ownURL) {
+		r.Now = f.urlName
+	}
+	if !ownActive || live {
+		r.Title, r.Artist, r.Album = f.meta.now.Title, f.meta.now.Artist, f.meta.now.Album
+		r.Art, r.Thumb, r.Logo, r.Music = f.meta.art, f.meta.thumb, f.meta.artLogo, f.meta.st.Music
+	}
 	f.mu.Unlock()
-	// The stream's own name wins; Home Assistant's "last station" text is the fallback.
-	if r.Now == "" && h.Now != "" {
+	// The stream's own name wins; Home Assistant's "last station" text is the fallback while the
+	// radio is what plays (or while nothing of this player's own is loaded yet, as during the cue
+	// before a station's stream arrives). A non-radio stream on this player — a plain media URL from
+	// play_media, a TTS file, or generated noise — must not inherit whatever station played last.
+	if r.Now == "" && h.Now != "" && (!ownActive || live) {
 		r.Now = t.State(h.Now)
 		if r.Now == "unknown" || r.Now == "unavailable" {
 			r.Now = ""
@@ -834,6 +892,10 @@ func (f *Feature) Radio() Radio {
 
 	return withFollowed(carried(r))
 }
+
+// mediaPlaying is whether this player's own track is playing or paused (media.Player.Playing); a
+// variable for the tests.
+var mediaPlaying = func() (playing, paused bool) { return media.Get().Playing() }
 
 // carried puts what a remote is playing on the page, over whatever this device chose. It is the last
 // word wherever the page is built: everything before it says what this device picked, and that is what
@@ -889,6 +951,7 @@ func carriedFrom(r Radio, s playingSnapshot) Radio {
 	case playingHeld:
 		// A remote's track paused from here is still the page's, with play on it, after the remote
 		// has let it go.
+		r.Chosen = ""
 		r.Playing, r.Now = false, maSourceLine(maScreenName(s.maService), s.heldTitle, s.heldArtist, s.heldAlbum, s.heldLive)
 		r.NowBase, r.MA = maScreenName(s.maService), true
 		r.Title, r.Artist, r.Album = s.heldTitle, byline(s.heldArtist, s.heldAlbum), s.heldAlbum

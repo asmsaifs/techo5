@@ -395,3 +395,14 @@ func TestConfirmedCandidateHistoryReachesBeforeTheAskAndHoldsEndpoint(t *testing
 		t.Fatal("quiet after the post-ask request did not end the turn")
 	}
 }
+
+// The microphones' history reaches back over the longest a candidate wake can wait to be confirmed and
+// decided, and ConfirmHistory before it: a late confirm from a slow server (#795) still sends the lead-in
+// and the first words of the request. The candidate's settle is mic.CandidateFor, which is detect's
+// CandidateFor (detect imports voice, so this package cannot import it).
+func TestHeldCoversTheSlowestConfirm(t *testing.T) {
+	worst := mic.CandidateFor + confirmStartFor + confirmFor + decideMost + mic.ConfirmHistory
+	if mic.Held < worst {
+		t.Fatalf("mic.Held is %v, a late confirmed turn reaches back %v", mic.Held, worst)
+	}
+}

@@ -1,9 +1,10 @@
 //go:build panel
 
 // Package screen owns the panel of a device with a screen. On a TECHO5 Panel that is the app's surface:
-// the canvas is the size the app asked for (lib/panelscreen), landscape and at most a Show 8's width
-// so the Show's layouts fit it as drawn, and Present sends the rectangle that changed since the last
-// frame rather than the whole of it. The app scales the canvas up to the tablet's own pixels.
+// the canvas is the size the app asked for (lib/panelscreen), landscape and at most a Skylight's width
+// (1920 pixels) so layouts draw at native sharpness on 1080p panels, and Present sends the rectangle that
+// changed since the last frame rather than the whole of it. The app scales the canvas to the tablet's
+// own pixels.
 package screen
 
 import (
@@ -11,6 +12,8 @@ import (
 	"fmt"
 	"image"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/panelscreen"
 )
@@ -36,7 +39,16 @@ type Device struct {
 	// filter is laid over every row on its way to the app (SetFilter, filter.go), as on an Echo's
 	// panel: a skin's one color reaches the app's surface the same way.
 	filter rowFilter
+
+	// dialFailed is when Present last found no app to send to (nil for never), so Wants asks for a
+	// frame to dial with only every wantRedial. Kept from time.Now with its monotonic reading: a step
+	// back of the wall clock does not hold the redials off until the clock catches up again.
+	dialFailed atomic.Pointer[time.Time]
 }
+
+// wantRedial is how often Wants asks for a frame while no app is connected: each Present then dials
+// the app for up to panelscreen.DialWait holding its lock, too much to do every frame of a still clock.
+const wantRedial = 5 * time.Second
 
 // Open connects to the app and makes a canvas the size it asked for.
 func Open() (*Device, error) {
@@ -70,12 +82,27 @@ func (d *Device) source() *image.RGBA { return d.filter.over(d.canvas) }
 // Settle is for the same calls as on an Echo's panel (screen.go): Present here is done when it returns.
 func (d *Device) Settle() error { return nil }
 
+// Wants is whether the app needs a frame though nothing on the canvas changed: one connected since the
+// last frame went, whose surface starts blank, or none connected, which Present dials, at most every
+// wantRedial. The display's frame loop, which skips the frames of a clock that has not changed,
+// presents then all the same.
+func (d *Device) Wants() bool {
+	c := panelscreen.Current()
+	if c == nil {
+		failed := d.dialFailed.Load()
+		return failed == nil || time.Since(*failed) >= wantRedial
+	}
+	return c != d.sent
+}
+
 // Present sends the smallest rectangle holding every pixel that changed, after the filter.
 func (d *Device) Present() error {
 	img := d.source()
 	w, h, stride := img.Rect.Dx(), img.Rect.Dy(), img.Stride
 	c, err := panelscreen.Get()
 	if err != nil {
+		now := time.Now()
+		d.dialFailed.Store(&now)
 		return fmt.Errorf("screen: %w", err)
 	}
 	if c != d.sent {

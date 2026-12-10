@@ -184,6 +184,22 @@ func head(w http.ResponseWriter) {
  details.card[open]>summary{border-bottom:1px solid var(--line);border-radius:12px 12px 0 0}
  details.card>.in{margin:0;padding:.9rem 1rem 1rem}
  details.card>.in>:first-child{margin-top:0} details.card>.in>:last-child{margin-bottom:0}
+ .addons{border-top:1px solid var(--edge);margin:.4rem 0 .8rem}
+ details.addon{border:0;border-bottom:1px solid var(--edge);border-radius:0;margin:0;background:transparent}
+ details.addon>summary{padding:.55rem .2rem;min-height:var(--tap);flex-wrap:nowrap;gap:.7rem}
+ details.addon>summary .ttl{font-weight:600;min-width:0;flex:0 1 auto}
+ details.addon>summary .sum{flex:1 1 0;min-width:0;color:var(--dimtext);font-size:.9rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ details.addon>summary .ver{flex:0 1 auto;min-width:0;color:var(--dimtext);font-size:.8rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ details.addon[open]>summary .sum,details.addon[open]>summary .ver{display:none}
+ details.addon>summary::after{flex:none;font-size:1.1rem;line-height:1}
+ details.addon>.in{margin:0;padding:.2rem .2rem .9rem}
+ details.addon>.in>:first-child{margin-top:0} details.addon>.in>:last-child{margin-bottom:0}
+ @media (max-width:44rem){details.addon>summary .ver{display:none}}
+ dialog.addon-dlg{max-width:32rem;width:calc(100%% - 2rem);padding:1rem 1.1rem;border-radius:12px;background:var(--bg);color:var(--text);border:1px solid var(--edge)}
+ dialog.addon-dlg::backdrop{background:rgba(0,0,0,.55)}
+ dialog.addon-dlg .addon-warn{margin:0} dialog.addon-dlg .addon-warn>:first-child{margin-top:0} dialog.addon-dlg .addon-warn>:last-child{margin-bottom:0}
+ dialog.addon-dlg .btns{margin:.8rem 0 0}
+ details.addon .btns{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}
  .when{font-weight:600;font-variant-numeric:tabular-nums;min-width:4.6rem}
  .what{flex:1;min-width:8rem}
  .where{color:var(--dimtext);font-size:.85rem}
@@ -211,6 +227,12 @@ func head(w http.ResponseWriter) {
  .top{display:flex;justify-content:space-between;align-items:flex-start;gap:1rem} .top form{flex:none}
  span.busy{margin-left:.6rem} button:disabled{opacity:.6;cursor:default}
  label.show{margin:.3rem 0 0} label.show[hidden]{display:none} p.secret{margin:.2rem 0 .6rem} p.secret label{margin:0}
+ .picker{border:1px solid var(--line);border-radius:10px;padding:.8rem 1rem;margin:.8rem 0;background:var(--drawer)}
+ ul.folders{list-style:none;padding:0;margin:.6rem 0 0;display:flex;flex-direction:column;gap:.2rem}
+ ul.folders a{display:block;padding:.45rem .6rem;border-radius:8px;text-decoration:none}
+ ul.folders a:hover{background:var(--field)}
+ .checks{display:flex;flex-wrap:wrap;gap:.3rem 1.2rem;margin:.4rem 0 .8rem}
+ .checks label{display:flex;align-items:center;margin:0;min-height:var(--tap);color:var(--text)}
 </style>`, htmlLang(), html.EscapeString(tr("web_page_title")), c[0], c[1], c[2], c[3], c[4], ok, bad, scheme)
 }
 
@@ -243,13 +265,16 @@ var tabFor = map[string]string{
 
 	"brain": "voice", "replyplayer": "voice", "realtime": "voice", "listening": "voice",
 	"house": "voice", "house-add": "voice", "house-send": "voice", "house-cancel": "voice", "house-decline": "voice", "house-join": "voice", "house-join-stop": "voice",
-	"phonebook": "voice", "wakecall": "voice", "wakeword-remove": "voice",
+	"phonebook": "voice", "wakecall": "voice", "wakeword-remove": "voice", "wakeword-remove-stock": "voice", "wakeword-restore": "voice",
 	"wakewords": "voice", "takes": "voice", "history": "voice", "wakeclips": "voice", "wakeclips-test": "voice", "wakeclips-trust": "voice", "wakeclips-keep": "voice", "scores": "voice",
 
 	"alarm_add": "alarms", "alarm_edit": "alarms", "alarm_prefs": "alarms",
 	"timer_cancel": "alarms", "snoozes_cancel": "alarms", "haalarms": "alarms",
 
-	"screen": "screen", "themes": "screen", "theme-colors": "screen", "font-remove": "screen", "fonts": "screen",
+	"screen": "screen", "photosource": "screen", "photosource-pick": "screen",
+	"photosource-add": "screen", "photosource-remove": "screen",
+	"photosource-unhide": "screen", "photosource-unhide-all": "screen",
+	"themes": "screen", "theme-colors": "screen", "font-remove": "screen", "fonts": "screen",
 	"dashpanel": "screen", "dashboard": "screen", "calendar-look": "screen", "todo": "screen",
 	"immich": "screen", "immich-album": "screen", "immich-show": "screen", "immich-forget": "screen",
 	"photos-remove": "screen", "photos": "screen", "video": "screen",

@@ -15,6 +15,7 @@ type rule struct {
 	byDay      []byDay
 	byMonthDay []int
 	byMonth    []int
+	wkst       time.Weekday // the day a week starts on, Monday unless WKST says
 }
 
 // byDay is a weekday, and for a month or a year which one of them: 2 is the second, -1 the last, 0 every.
@@ -27,7 +28,7 @@ var weekdays = map[string]time.Weekday{"SU": time.Sunday, "MO": time.Monday, "TU
 	"WE": time.Wednesday, "TH": time.Thursday, "FR": time.Friday, "SA": time.Saturday}
 
 func parseRule(s string, loc *time.Location) (rule, bool) {
-	r := rule{interval: 1}
+	r := rule{interval: 1, wkst: time.Monday}
 	for _, part := range strings.Split(s, ";") {
 		k, v, ok := strings.Cut(part, "=")
 		if !ok {
@@ -76,6 +77,10 @@ func parseRule(s string, loc *time.Location) (rule, bool) {
 				if n, err := strconv.Atoi(strings.TrimSpace(m)); err == nil && n >= 1 && n <= 12 {
 					r.byMonth = append(r.byMonth, n)
 				}
+			}
+		case "WKST":
+			if wd, ok := weekdays[strings.ToUpper(strings.TrimSpace(v))]; ok {
+				r.wkst = wd
 			}
 		}
 	}
@@ -127,8 +132,13 @@ func (v *vevent) occurrences(to time.Time) []time.Time {
 
 	switch r.freq {
 	case "DAILY":
+		// BYDAY limits the days: one it leaves out is not an occurrence and does not count.
 		for i := 0; ; i++ {
-			if !emit(at(s.Year(), s.Month(), s.Day()+i*r.interval)) {
+			t := at(s.Year(), s.Month(), s.Day()+i*r.interval)
+			if onWeekday(r.byDay, t.Weekday()) && !emit(t) {
+				return out
+			}
+			if i > maxOccurrences {
 				return out
 			}
 		}
@@ -138,12 +148,14 @@ func (v *vevent) occurrences(to time.Time) []time.Time {
 		if len(days) == 0 {
 			days = []byDay{{day: s.Weekday()}}
 		}
-		// The week the event starts in, from its Monday (the default week start).
-		monday := s.Day() - (int(s.Weekday())+6)%7
+		// The week the event starts in, from its first day (WKST, Monday by default): with an INTERVAL
+		// it is which weeks are skipped, so every other week on Tuesday and Sunday is other Sundays when
+		// weeks start on Sunday.
+		first := s.Day() - (int(s.Weekday())-int(r.wkst)+7)%7
 		for w := 0; ; w++ {
 			var week []time.Time
 			for _, d := range days {
-				week = append(week, at(s.Year(), s.Month(), monday+w*7*r.interval+(int(d.day)+6)%7))
+				week = append(week, at(s.Year(), s.Month(), first+w*7*r.interval+(int(d.day)-int(r.wkst)+7)%7))
 			}
 			sortTimes(week)
 			for _, t := range week {
@@ -192,15 +204,16 @@ func (v *vevent) occurrences(to time.Time) []time.Time {
 }
 
 // monthDays is the starts in one month: by weekday (the nth, or every), by day of the month (from
-// the end when negative), or the start's own day. A day the month does not have is not moved into
-// the next: the 31st does not happen in April.
+// the end when negative, and with BYDAY too only on those weekdays, whichever nth they are), or the
+// start's own day. A day the month does not have is not moved into the next: the 31st does not
+// happen in April.
 func monthDays(r rule, y int, m time.Month, s time.Time, at func(int, time.Month, int) time.Time) []time.Time {
 	first := time.Date(y, m, 1, 0, 0, 0, 0, s.Location())
 	y, m = first.Year(), first.Month() // a month past December is next year's
 	last := first.AddDate(0, 1, -1).Day()
 	var out []time.Time
 	switch {
-	case len(r.byDay) > 0:
+	case len(r.byDay) > 0 && len(r.byMonthDay) == 0:
 		for _, d := range r.byDay {
 			var matches []int
 			for day := 1; day <= last; day++ {
@@ -224,7 +237,7 @@ func monthDays(r rule, y int, m time.Month, s time.Time, at func(int, time.Month
 			if d < 0 {
 				d = last + 1 + d
 			}
-			if d >= 1 && d <= last {
+			if d >= 1 && d <= last && onWeekday(r.byDay, time.Date(y, m, d, 0, 0, 0, 0, s.Location()).Weekday()) {
 				out = append(out, at(y, m, d))
 			}
 		}
@@ -235,6 +248,19 @@ func monthDays(r rule, y int, m time.Month, s time.Time, at func(int, time.Month
 	}
 	sortTimes(out)
 	return out
+}
+
+// onWeekday is whether wd is one of the days, or true when there are none.
+func onWeekday(days []byDay, wd time.Weekday) bool {
+	if len(days) == 0 {
+		return true
+	}
+	for _, d := range days {
+		if d.day == wd {
+			return true
+		}
+	}
+	return false
 }
 
 func sortTimes(ts []time.Time) {

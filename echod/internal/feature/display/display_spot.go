@@ -48,6 +48,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/babymon"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/btaudio"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/camstream"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/doorbell"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/firstrun"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/hastate"
@@ -169,8 +170,11 @@ type Display struct {
 	// on it.
 	clockUp bool
 	// saverUp is the last frame having been the screensaver's photos, where a swipe turns to the next
-	// photo or the one before (#502).
-	saverUp bool
+	// photo or the one before (#502). bgPhotoUp is a real slideshow photo in Background mode, and
+	// photoHide is the long-press hide sheet (photo_hide_spot.go).
+	saverUp   bool
+	bgPhotoUp bool
+	photoHide *photoHideView
 	// camTime is how long a camera opened from the screen stays up, and answerTime how long a turn's
 	// words do once it is over.
 	camTime    *esphome.Select
@@ -230,7 +234,8 @@ type Display struct {
 	dashHoldPt    image.Point
 	autoOn        bool
 	level         float64
-	settled       bool // level has reached the target; settle steps it there between readings
+	settled       bool    // level has reached the target; settle steps it there between readings
+	dimLux        luxHold // the room's light auto-brightness goes by, held a moment before it dims
 	view          voice.State
 	viewAt        time.Time
 	link          linkWatch // whether Home Assistant and the Wi-Fi are there, for the clock faces to say
@@ -435,12 +440,19 @@ func build() *Display {
 	// First run's language step sets the clock too, on the screen or the setup page.
 	firstrun.OnClock(func(on bool) { setClockFormat(d.clock, on, config.Get().Screen.NoAMPM); d.wake() })
 	d.clockStyleSel = clockStyleSelect(d)
+	d.addonFaceStart(component.NewOptions(d.clockStyleSel))
 	d.clockPos = clockPositionSelect(d.wake)
 	d.fontSel, d.fontOpts = fontSelect(d)
 	fonts.Changed.Listen(func(struct{}) { d.syncFonts(); d.wake() })
 	d.textSizeSel = textSizeSelect(d)
 	setup.SetScreen(&setup.ScreenChoices{Styles: clockStyleOptions(), Current: clockStyleIndex, Choose: d.setClockStyle,
-		Skins: skinOptions(), SkinNow: skinIndex, ChooseSkin: func(i int) { setSkin(d.skinSl, i); d.wake() },
+		StyleList: clockStyleOptions, StyleNow: func() string { return clockStyleChosen().label },
+		ChooseStyle: func(l string) { d.setClockStyleNamed(l) },
+		Skins:       skinOptions(), SkinList: skinOptions, SkinNow: func() string { return skinChosen().label }, ChooseSkin: func(l string) {
+			if setSkinNamed(d.skinSl, l) {
+				d.wake()
+			}
+		},
 		Fonts: fonts.Names, FontNow: fontIndex, ChooseFont: d.setFont,
 		OwnFonts: ownFonts, AddFont: d.addOwnFont, RemoveFont: d.removeOwnFont, MaxFont: fonts.MaxOwnFile,
 		Taps: clockTapOptions(), TapNow: clockTapIndex, ChooseTap: func(i int) { setClockTap(d.clockTap, i) },
@@ -453,6 +465,7 @@ func build() *Display {
 	d.turnStyle = turnStyleSelect(d.wake)
 	d.addonTurnStart(component.NewOptions(d.turnStyle))
 	d.skinSl = skinSelect(d.wake)
+	d.addonSkinStart(component.NewOptions(d.skinSl))
 	d.callBtn = callButtonSwitch(d.wake)
 	d.micOffSw = micOffPillSwitch(d.wake)
 	d.saverBtn, d.saverHideBtn = screensaverButton(d), screensaverHideButton(d)
@@ -503,6 +516,8 @@ func build() *Display {
 		d.relight(true) // and while the room is listened to: the mark that says so has to be seen
 		d.wake()
 	})
+	// An add-on starting or stopping room audio (mic1) updates the top listening mark pill at once.
+	addonhost.MicListeningChanged.Listen(func(struct{}) { d.wake() })
 	d.watchRoom()
 	talkback.Get().Changed.Listen(func(struct{}) { d.wake() })
 	onMissed(d.wake)
@@ -564,14 +579,14 @@ func (d *Display) Restore(c config.Config) {
 	setScreenLang(d.lang, c.Screen.Language)
 	d.roomSw.Set(c.Screen.IgnoreRoomLights)
 	d.describeScreen()
-	d.clockStyleSel.Set(clockStyles[clockStyleIndex()].label)
+	d.clockStyleSel.Set(clockStyleChosen().label)
 	d.clockPos.Set(clockPositions[clockPositionIndex()].label)
 	d.restoreFonts()
 	d.textSizeSel.Set(textSizeOptions()[textSizeIndex()])
 	d.camTime.Set(cameraTimes[cameraTimeIndex()].label)
 	d.answerTime.Set(answerTimes[answerTimeIndex()].label)
 	d.turnStyle.Set(currentTurnStyle().label)
-	d.skinSl.Set(skins[skinIndex()].label)
+	d.skinSl.Set(skinChosen().label)
 	setCallButton(d.callBtn, c.Screen.CallButton)
 	setMicOffPill(d.micOffSw, !c.Screen.NoMicOffPill)
 	d.styleSwipeSw.Set(!c.Screen.NoStyleSwipe)
@@ -615,7 +630,7 @@ func (d *Display) apply(on bool, pct int, save bool) {
 		d.nightDark = false
 	}
 	d.mu.Unlock()
-	d.relight(true)
+	d.relightNow()
 
 	if d.light != nil {
 		d.light.Set(esphome.LightState{On: on, Brightness: float32(pct) / 100, ColorMode: esphome.ColorModeBrightness})
@@ -641,7 +656,7 @@ func (d *Display) setAuto(on bool, save bool) {
 	d.autoOn = on
 	d.mu.Unlock()
 	d.auto.Set(on)
-	d.relight(true)
+	d.relightNow()
 	if save {
 		if err := config.Set().Screen().Auto(on); err != nil {
 			slog.Error("saving the auto-brightness setting failed", "err", err)
@@ -649,7 +664,19 @@ func (d *Display) setAuto(on bool, save bool) {
 	}
 }
 
+// relight works out the backlight from the ceiling, the room and whether the face is on, and
+// applies it. jump skips the smoothing while keeping any active dimLux hold.
 func (d *Display) relight(jump bool) {
+	d.relightMode(jump, false)
+}
+
+// relightNow is relight with jump and a reset dimLux hold, for a setting change that should show
+// itself whole against the room as it is right now rather than waiting out dimHold.
+func (d *Display) relightNow() {
+	d.relightMode(true, true)
+}
+
+func (d *Display) relightMode(jump, resetHold bool) {
 	if jump {
 		presence.Hush() // a sudden change of the screen's light, not somebody
 	}
@@ -666,14 +693,20 @@ func (d *Display) relight(jump bool) {
 	}
 	d.wasNight = night
 	target := 0.0
+	if resetHold || !d.on {
+		// A setting change is shown whole against the room as it is, and a screen coming on starts
+		// fresh. Other jumps keep the hold so a hand reaching for the face does not shade the sensor
+		// and drop the panel straight to the dark-room level.
+		d.dimLux = luxHold{}
+	}
 	if d.on {
 		pct := float64(d.ceiling)
 		if night {
 			pct = math.Min(pct, nightCeiling)
 		}
 		if d.autoOn {
-			if lux, _, ok := ambient.Get().Current(); ok {
-				pct *= allowed(lux)
+			if lux, ok := roomLux(); ok {
+				pct *= allowed(d.dimLux.lux(lux, time.Now()))
 			}
 		}
 		target = backlightMin + (screen.BacklightMax-backlightMin)*math.Min(math.Max(pct, 0), 100)/100
@@ -732,6 +765,7 @@ func (d *Display) lux(float64) {
 }
 
 func (d *Display) changed(s voice.State) {
+	goHome := false
 	d.mu.Lock()
 	newHeard := s.Heard != "" && s.Heard != d.view.Heard
 	newTurn := s.Phase == "listening" && d.view.Phase != "listening"
@@ -769,6 +803,7 @@ func (d *Display) changed(s voice.State) {
 			}
 			go home.Get().HideCamera()
 			go stopMusic()
+			goHome = true
 			slog.Info("screen: home by voice")
 		}
 	}
@@ -781,6 +816,9 @@ func (d *Display) changed(s voice.State) {
 		}
 	}
 	d.mu.Unlock()
+	if goHome {
+		dashboard.Get().ClearOverride()
+	}
 	if newTurn {
 		resetAddonTurnPhase()
 	}
@@ -1037,6 +1075,10 @@ func (d *Display) gesture(g touch.Gesture) {
 		d.menuGesture(g)
 		return
 	}
+	// The hide-photo sheet over a slideshow photo takes every finger while it is open.
+	if d.photoHideGestureSpot(g) {
+		return
+	}
 	// A cue turn's captions over the dashboard, the music or the clock: a tap on them puts them away,
 	// and anywhere else is the face's (turn_cue.go).
 	if d.captionsTap(g) {
@@ -1083,14 +1125,14 @@ func (d *Display) gesture(g touch.Gesture) {
 			return
 		case touch.SwipeLeft:
 			// A captioned view is a notification's, and stepping to the next camera would replace it
-			// without a word to Home Assistant; it stays, and a tap still dismisses it.
-			if v.Caption == nil {
-				go stepCamera(v.Entity, +1)
+			// without a word to Home Assistant; it stays, and a tap still dismisses it (canStepCamera).
+			if canStepCamera(v) {
+				go stepCameraView(v, +1)
 			}
 			return
 		case touch.SwipeRight:
-			if v.Caption == nil {
-				go stepCamera(v.Entity, -1)
+			if canStepCamera(v) {
+				go stepCameraView(v, -1)
 			}
 			return
 		case touch.Hold:
@@ -1103,6 +1145,12 @@ func (d *Display) gesture(g touch.Gesture) {
 	}
 	// An add-on's card on the clock: its chips, the way to its page, and a swipe to put it away.
 	if d.addonCardGesture(g) {
+		return
+	}
+	// An add-on home face: taps go to its blocks and do nothing elsewhere; sideways swipes step
+	// Clock style when "Swipe between clock styles" is on, or go to the add-on as swipe; a hold
+	// still opens the ring menu below.
+	if g.Kind != touch.Hold && d.addonFaceShowing() && d.addonFaceGesture(g) {
 		return
 	}
 	if d.musicFaceUp() {
@@ -1201,6 +1249,9 @@ func (d *Display) gesture(g touch.Gesture) {
 			d.stepClockStyle(-1)
 		}
 	case touch.Hold:
+		if !g.Moved && d.openPhotoHideSpot(g.X, g.Y) {
+			return
+		}
 		d.mu.Lock()
 		d.openMenu(modeMain, itemTalk)
 		d.spinning, d.spinAngle = true, fingerAngle(g.X, g.Y)
@@ -1639,6 +1690,7 @@ func (d *Display) Run(ctx context.Context) error {
 }
 
 func (d *Display) frame() (next time.Duration) {
+	began := time.Now()
 	// What of the add-ons is in view is settled as the frame ends, whichever way it ends.
 	d.addonFrameBegin()
 	defer d.addonSettle()
@@ -1776,6 +1828,7 @@ func (d *Display) frame() (next time.Duration) {
 	s.nightInfo = s.redClock && config.Get().Screen.NightInfo
 	d.mu.Unlock()
 	if !on {
+		d.addonFaceOff()
 		d.saverDown() // a dark face returns below before the screensaver is looked for
 	}
 	if !on && !video.Get().State().Active() {
@@ -1833,6 +1886,7 @@ func (d *Display) frame() (next time.Duration) {
 	s.linkDown = d.link.down(now)
 	s.noIdleRing = idleRingHidden.Load()
 	s.listening = babymon.Shown()
+	s.addonListening = !s.muted && addonMicListening()
 	// A stream this player is carrying is the room's when it is what is being heard: the face names it,
 	// and says what it is doing, though the audio never passes through this player's own stream. Both,
 	// not just playing: the face tests paused first, so a station left paused underneath would label
@@ -2006,6 +2060,8 @@ func (d *Display) frame() (next time.Duration) {
 		}
 		if s.slideshow == nil {
 			s.slideshowTrouble = home.Get().SlideshowTrouble()
+		} else if !home.Get().SlideshowArt() {
+			s.slideshowCollageTitle = home.Get().SlideshowCollageTitle(screenLang())
 		}
 	}
 	wait := home.Get().SlideshowIdleTimeout()
@@ -2032,6 +2088,7 @@ func (d *Display) frame() (next time.Duration) {
 		s.saverWeather = home.Get().SlideshowWeather()
 		if s.slideshowScreensaver != nil && !home.Get().SlideshowArt() {
 			s.slideshowCaptions = home.Get().SlideshowCaptions()
+			s.slideshowCollageTitle = home.Get().SlideshowCollageTitle(screenLang())
 			var whole time.Duration
 			s.saverDone, whole, s.saverCountdown = home.Get().SlideshowTimeGone(now)
 			s.saverStep = countdownStep(whole, countdownRing)
@@ -2061,7 +2118,21 @@ func (d *Display) frame() (next time.Duration) {
 		d.addon.framePage = addonShown{}
 		d.mu.Unlock()
 	}
+	d.addonFaceSceneSpot(&s, now)
 	d.addonCardSceneSpot(&s)
+	bgPhoto := boring && s.slideshow != nil && !home.Get().SlideshowArt() && s.slideshowScreensaver == nil &&
+		!s.redClock && s.sunrise == 0 && !s.showDash && s.addonFace == nil
+	saverPhoto := boring && s.slideshowScreensaver != nil && !home.Get().SlideshowArt() &&
+		!s.redClock && s.sunrise == 0 && !s.showDash
+	d.mu.Lock()
+	d.bgPhotoUp = bgPhoto
+	d.mu.Unlock()
+	s.photoHide = d.photoHideSceneSpot(now, (saverPhoto || bgPhoto) && !d.answerUp(now))
+	if s.photoHide != nil {
+		// Drawn again when it times out, or a still photo would leave it up long past photoHideIdle.
+		left := photoHideIdle - now.Sub(s.photoHide.opened) + 10*time.Millisecond
+		defer func() { next = min(next, max(left, 0)) }()
+	}
 	holding := addonHoldingNow()
 	d.mu.Lock()
 	if !holding && s.showDash && d.dashHeld {
@@ -2097,7 +2168,7 @@ func (d *Display) frame() (next time.Duration) {
 	d.callShown = d.r.callDrawn
 	d.mu.Unlock()
 	painted := time.Now()
-	plain := s.nightClockFace() || s.muted || s.cameraLive
+	plain := s.nightClockFace() || s.muted || s.cameraLive || s.addonListening
 	unskinned(d.dev, plain)
 	if err := d.dev.Present(); err != nil {
 		slog.Warn("presenting the frame failed", "err", err)
@@ -2123,6 +2194,11 @@ func (d *Display) frame() (next time.Duration) {
 		// its own pace.
 		defer func() { next = min(next, cueFrame) }()
 	}
+	if (s.slideshow != nil || s.slideshowScreensaver != nil) && home.Get().SlideshowTransitioning() {
+		// A new photo fading in over the last: drawn at the fade's pace, not the idle second, or the fade
+		// is a jump or two.
+		defer func() { next = min(next, home.SlideshowFrame) }()
+	}
 	if every, ok := d.r.packOverEvery(s); ok {
 		// An add-on's pictures over the face, as fast as their frames play (render_pack_over_spot.go).
 		defer func() { next = min(next, every) }()
@@ -2139,7 +2215,7 @@ func (d *Display) frame() (next time.Duration) {
 		return radarStep
 	case s.menuOpen && s.menuMode == modeWeather && s.sky != fxNone:
 		if wait := fxPace(s.sky, now); wait > 0 && wait < idleFrame {
-			return wait
+			return skyPace(wait, time.Since(began))
 		}
 		return time.Until(now.Truncate(idleFrame).Add(idleFrame))
 	case s.sheetOpen:
@@ -2151,7 +2227,7 @@ func (d *Display) frame() (next time.Duration) {
 	case s.showDash && !s.menuOpen:
 		return time.Second // what arrives for it wakes the loop itself
 	case d.r.artDrawn:
-		return artFxFrame // rain or snow is falling over the weather art on the screen
+		return skyPace(artFxFrame, time.Since(began)) // rain or snow is falling over the weather art on the screen
 	case s.eq != nil && !s.showVolume && !s.menuOpen && !s.sheetOpen && !s.showCamera && s.call.Phase == phone.Idle &&
 		!s.ringing.any() && !s.setupAsking && !s.announceRecording && !s.showReminder && !s.showAnnouncement && !s.showNotification &&
 		!s.showAlert && !(s.phase == "lingering" && s.eq.quiet && faceSettled(s.eq) && turnPackSettled(s.eq, s.failed != "", s.now)):

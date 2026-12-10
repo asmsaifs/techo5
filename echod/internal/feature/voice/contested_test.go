@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
 )
 
 // contest stands in for feature/nearest's decision on a confirmed wake (#685): it records what was
@@ -13,13 +14,13 @@ type contest struct {
 	slot    int
 	at      time.Time
 	clarity float64
-	decide  chan func(bool, bool)
+	decide  chan func(bool, bool, bool)
 }
 
 func withContest(t *testing.T) *contest {
 	t.Helper()
-	ct := &contest{decide: make(chan func(bool, bool), 1)}
-	SetConfirmedContest(func(slot int, at time.Time, clarity, _ float64, settled func(bool), decide func(bool, bool)) {
+	ct := &contest{decide: make(chan func(bool, bool, bool), 1)}
+	SetConfirmedContest(func(slot int, at time.Time, clarity, _ float64, settled func(bool), decide func(bool, bool, bool)) {
 		ct.slot, ct.at, ct.clarity = slot, at, clarity
 		ct.decide <- decide
 	})
@@ -38,7 +39,7 @@ func (w *watcher) decisionClaimed(ct *contest, answer, claimed bool) {
 	w.t.Helper()
 	select {
 	case decide := <-ct.decide:
-		decide(answer, claimed)
+		decide(answer, claimed, false)
 	case <-time.After(2 * time.Second):
 		w.t.Fatal("the confirmed wake was never claimed")
 	}
@@ -350,5 +351,78 @@ func TestACandidatePromotesOnPeerConfirmationOrDuplicateAndOpensFreshRun(t *test
 				t.Fatalf("started runs %q, want one fresh run with empty phrase", started)
 			}
 		})
+	}
+}
+
+// Home Assistant's check of the word (D912) saying no while the devices decide on a wake it confirmed:
+// the run is stopped and the decision, when it comes, opens nothing.
+func TestARejectedWakeWhileDecidingOpensNothing(t *testing.T) {
+	ct := withContest(t)
+	w := newWatcher(t, config.OnHA{Confirm: true})
+	w.confirmedWake()
+	if w.deciding == nil || w.phase != phaseIdle {
+		t.Fatalf("not deciding: deciding %+v, phase %s", w.deciding, w.phase)
+	}
+	w.handle(event{kind: evWakeRejected})
+	if w.deciding != nil || !w.draining {
+		t.Fatalf("rejected while deciding: deciding %+v, draining %v; want the run stopped", w.deciding, w.draining)
+	}
+	w.decision(ct, true)
+	if w.phase != phaseIdle || w.woke {
+		t.Fatalf("a decision after the rejection opened a turn: phase %s, woke %v", w.phase, w.woke)
+	}
+}
+
+// A peer's confirmed claim names the word as feature/nearest sends it, without a trial version on the
+// end (wakeword.SharedName): a device whose own word is a trial build ("hey_alfred_v8test") still joins
+// that decision, and one on another word does not (#832).
+func TestAPeerConfirmationMatchesATrialWord(t *testing.T) {
+	for _, tc := range []struct {
+		peer string
+		join bool
+	}{
+		{wakeword.SharedName("hey_alfred_v7test"), true},
+		{"hey_alfred_v8test", true},
+		{"okay_nabu", false},
+	} {
+		t.Run(tc.peer, func(t *testing.T) {
+			withAsking(t)
+			withContest(t)
+			w := newWatcher(t, config.OnHA{Confirm: true})
+			words := []string{"hey_alfred_v8test"}
+			w.words.Store(&words)
+			w.handle(event{kind: evCandidate, slot: 0, peak: 0.71})
+			if w.watch == nil || w.watch.mode != watchConfirm {
+				t.Fatal("candidate was not asked about")
+			}
+			w.handle(event{kind: evPeerConfirmed, text: tc.peer})
+			if joined := w.deciding != nil; joined != tc.join {
+				t.Fatalf("peer %q: joined %v, want %v", tc.peer, joined, tc.join)
+			}
+		})
+	}
+}
+
+// A WAKE_WORD_REJECTED while the question is still open is its answer: the question closes at once,
+// rather than waiting out confirmFor, and nothing opens.
+func TestARejectionWhileAskingClosesTheQuestion(t *testing.T) {
+	w := newWatcher(t, config.OnHA{Confirm: true})
+	w.handle(event{kind: evCandidate, slot: 0, peak: 0.71})
+	if w.watch == nil || w.watch.mode != watchConfirm {
+		t.Fatal("candidate was not asked about")
+	}
+	unheard := w.unheard
+	w.handle(event{kind: evWakeRejected})
+	if w.watch != nil && !w.watch.closing {
+		t.Fatal("the question stayed open after Home Assistant said no")
+	}
+	if w.phase != phaseIdle || w.woke || w.deciding != nil {
+		t.Fatalf("a rejected question opened something: phase %s, woke %v, deciding %+v", w.phase, w.woke, w.deciding)
+	}
+	if w.unheard != unheard {
+		t.Errorf("a rejection was counted as not heard: %d", w.unheard)
+	}
+	if !w.nextConfirm.After(w.at) {
+		t.Errorf("the next question is not spaced out: next %v, now %v", w.nextConfirm, w.at)
 	}
 }

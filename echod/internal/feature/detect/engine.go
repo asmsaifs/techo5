@@ -197,8 +197,9 @@ const MinCandidate = 0.5
 
 // CandidateFor is the longest an utterance stays a candidate before it is asked about anyway. A word
 // over the line falls back within a few frames; one that stays there is a sound that goes on, and
-// waiting on it would hold the question back for as long as it lasts.
-const CandidateFor = 600 * time.Millisecond
+// waiting on it would hold the question back for as long as it lasts. Its value is mic's, where voice
+// reads it too.
+const CandidateFor = mic.CandidateFor
 
 // New describes an engine. Nothing is built until Start.
 func New(slots int, source *mic.Source) *Engine {
@@ -412,6 +413,19 @@ func (e *Engine) Crossing(n int) float64 {
 		return 0
 	}
 	return e.slots[n].crossing
+}
+
+// Detection is the score a slot's latest detection crossed its threshold at, and the cutoff it was
+// judged against. Both stay fixed while the hold after a detection runs, even if the slot's
+// threshold changes once playback starts.
+func (e *Engine) Detection(n int) (probability, cutoff float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if n < 0 || n >= len(e.slots) {
+		return 0, 0
+	}
+	return e.slots[n].crossing, e.slots[n].crossCutoff
 }
 
 // Margin is how far a slot's latest detection crossed over the cutoff it was judged against, so that words

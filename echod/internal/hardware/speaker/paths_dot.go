@@ -38,6 +38,10 @@ func boardPaths(radar bool, files []string) ([]kctl, map[Output][]kctl, []kctl) 
 	return radarInit, radarPaths(speaker, jack), radarHeadphoneOff
 }
 
+// The Echo 2nd gen's amplifier hisses for as long as it is awake after a sound (techo5-dot#93), so it
+// sleeps sooner than the other gated boards' (ampIdleAfter).
+func init() { hissingAmp = layout.Radar }
+
 // onRadar picks the Echo 2nd gen's value over the Dot's.
 func onRadar[T any](radar, dot T) T {
 	if layout.Radar() {
@@ -117,7 +121,8 @@ const gainOnPath = true
 // config.SpeakerGainMax (+6 dB, level 12), well short of where one Dot speaker variant was reported
 // far too loud (+29, EchoMuse #630).
 //
-// The echo canceller needs nothing for it. Its reference is the card's loopback (softRef is off),
+// The echo canceller needs nothing for it. Its reference is the card's loopback (the software one on the
+// Echo 2nd gen, softRef), either way
 // the digital stream ahead of this analog gain, so the reference neither grows nor clips with it;
 // the canceller is normalized to the reference and learns the louder path as it learns any other.
 // What grows is the echo at the microphones, by db at every volume step, with whatever distortion
@@ -212,8 +217,10 @@ const DRAMHold = ""
 // the restart storm the Show's had (paths_cronos.go).
 const startFull = false
 
-// softRef is off: the card's own loopback is the echo reference.
-const softRef = false
+// softRef is on for the Echo 2nd gen, whose loopback carries the room as well as the speaker
+// (mic/softref_radar.go): the speaker feeds the software reference it takes instead. The Echo Dot 2nd
+// gen keeps the card's loopback.
+var softRef = layout.Radar()
 
 // openSequence is empty: the playback device opens with the card as the kernel left it.
 var openSequence []kctl
@@ -229,7 +236,7 @@ const AmpSwitch = "Ext_Speaker_Amp_Switch"
 var MuteSwitch = onRadar(radarMute, "")
 
 // idleGate is the Echo 2nd gen's amplifier mute (radarMute), held while nothing has wanted the speaker
-// for idleAfter (idle.go) and let go before the next sound. Its amplifier, left unmuted, makes an
+// for ampIdleAfter (idle.go) and let go before the next sound. Its amplifier, left unmuted, makes an
 // audible hiss in a quiet room at any volume; with MFP Gpio Mute On by hand on a unit (2026-11-14,
 // TECHO5 Dot #44) the room was quiet. Ext_Speaker_Amp_Switch is left on: the mute alone ends the hiss.
 // The Dot has no hiss reported and keeps its amplifier as AmpSwitch leaves it.

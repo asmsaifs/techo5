@@ -173,16 +173,25 @@ if mount -t pstore pstore /sys/fs/pstore 2>/dev/null || [ -d /sys/fs/pstore ]; t
 fi
 # The wake word models the image carries, any this unit does not have yet: a fresh unit gets them
 # all, and one set up before a model joined the image gets it at its next update, so every unit
-# offers the same words. Nothing on the unit is replaced or removed (a purged one comes back here).
-if [ -d /usr/share/techo5/models ]; then
-	mkdir -p /data/misc/techo5/models
+# offers the same words. Nothing on the unit is replaced or removed, and a word the owner removed
+# or replaced on the setup page (<id>.removed) stays gone.
+copy_image_models() {
+	src=$1 dst=$2
+	[ -d "$src" ] || return 0
+	mkdir -p "$dst"
 	n=0
-	for f in /usr/share/techo5/models/*; do
-		[ -e "/data/misc/techo5/models/${f##*/}" ] && continue
-		cp "$f" /data/misc/techo5/models/ && n=$((n + 1))
+	for f in "$src"/*; do
+		[ -e "$f" ] || continue
+		base=${f##*/}
+		[ -e "$dst/$base" ] && continue
+		[ -e "$dst/${base%.*}.removed" ] && continue
+		cp "$f" "$dst/" && n=$((n + 1))
 	done
-	[ $n -gt 0 ] && log "wake word models: $n files added from the image"
-fi
+	if [ $n -gt 0 ]; then
+		log "wake word models: $n files added from the image"
+	fi
+}
+copy_image_models /usr/share/techo5/models /data/misc/techo5/models
 : > /run/boot.log
 
 echo /sbin/mdev > /proc/sys/kernel/hotplug
@@ -336,6 +345,10 @@ if [ -n "${WIFI_DRIVER_CONF:-}" ]; then
 		log "wifi: the store could not be made writable for the driver settings"
 	fi
 fi
+# On MT7668 boards (mt76x8_wlan.ko), keep P2P/AP interfaces disabled at probe so nearby Apple
+# devices' AirDrop/AWDL frames do not flood p2p0 and panic the kernel (#917). /etc/techo5/wifi-ap.sh
+# reloads the driver with RegP2pIfAtProbe 1 only when someone starts the sign-in hotspot.
+t5_wifi_p2p_off "$WIFI_MODULE"
 # The screen is the daemon's, which starts only once this script ends, so the boot gives Wi-Fi a short
 # while here: 20 s to join, 10 for a lease. A network that takes longer is waited for by the supplicant
 # and the DHCP client, which go on in the background, and the keeper below sets the clock once the
@@ -377,6 +390,9 @@ t5_bt_up "$BT_MODULE" /var/log
 		[ -e /run/techo5/wifi-setup ] && { down=0; lost=0; continue; }
 		# Wi-Fi quiet hours (echod, feature/wifiquiet): off the network on purpose until they end.
 		[ -e /run/techo5/wifi-quiet ] && { down=0; lost=0; continue; }
+		# A Wi-Fi driver reload is in progress (e.g. switching mt76x8_wlan for the sign-in hotspot):
+		# skip this round so the keeper does not race with rmmod or t5_wifi_up.
+		t5_wifi_reloading && { down=0; lost=0; continue; }
 		# A lease stays on wlan0 after the link is lost, until it runs out, hours later: an address
 		# is not a network. Not associated for three minutes in a row counts as down (#111).
 		if t5_wifi_joined; then lost=0; else lost=$((lost+1)); fi

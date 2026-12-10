@@ -5,7 +5,6 @@ package display
 import (
 	"fmt"
 	"image"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -108,7 +107,11 @@ func tabLabel(id int) string {
 func (r *renderer) drawer(s scene) {
 	fc := r.faces()
 	r.pending = r.pending[:0]
-	r.dimAll(0.55)
+	if r.underDimmed {
+		r.underDimmed = false // put back dimmed already (under_drawer.go)
+	} else {
+		r.dimAll(underDim)
+	}
 	// The press is the drawer's now (draw kept it off the page under it), and under an open list not
 	// its rows' buttons'.
 	r.press = s.press
@@ -116,9 +119,10 @@ func (r *renderer) drawer(s scene) {
 
 	panel := image.Rect(r.w-r.cardIn()-r.drawerW(), r.cardIn(), r.w-r.cardIn(), r.h-r.cardIn())
 	r.addZone(zone{r: image.Rect(0, 0, panel.Min.X-r.s(4), r.h), kind: zoneDone}) // the dimmed clock closes it
-	r.roundShadow(panel, r.cardRad(), r.sf(26), r.s(8), shadowAlpha()*1.2)
-	r.roundFill(panel, r.cardRad(), surface(3), surface(2))
-	r.roundHighlight(panel, r.cardRad())
+	crad := r.cardRadius(panel, r.cardRad())
+	r.roundShadow(panel, crad, r.sf(26), r.s(8), shadowAlpha()*1.2)
+	r.cardTwo(panel, r.cardRad(), surface(3), surface(2))
+	r.roundHighlight(panel, crad)
 
 	// Cameras | Radio, a segmented switch with the open one raised.
 	pad := r.s(22)
@@ -167,8 +171,10 @@ func (r *renderer) drawer(s scene) {
 			y += r.s(36)
 		}
 	}
-	under := slices.Clone(r.dst.Pix)
-	maxScroll := r.rowList(panel, list, rows, s.drawerScroll, surface(2), under)
+	// The frame as it is before the rows, to put back over what of them falls outside the list: kept in
+	// a buffer of the renderer's own, not a new copy of the screen each frame.
+	r.drawerUnder = append(r.drawerUnder[:0], r.dst.Pix...)
+	maxScroll := r.rowList(panel, list, rows, s.drawerScroll, surface(2), r.drawerUnder)
 
 	pickMax := 0
 	if s.drawerPick != "" {

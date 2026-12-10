@@ -17,13 +17,36 @@ import (
 // with Ext_Speaker_Amp_Switch On (amp_gpio hi) the room was quiet.
 //
 // So on a board with an ampGate the amplifier sleeps once nothing has wanted the speaker for
-// idleAfter, and wakes before the next sound is let out. Everything else stays as it was: the stream
+// ampIdleAfter, and wakes before the next sound is let out. Everything else stays as it was: the stream
 // keeps running on silence, and only the amplifier and the line-out's mute change.
 
-// idleAfter is how long the speaker has to be wanted by nothing before its amplifier sleeps: long
-// enough that the gaps inside a turn (a wake chime, then the reply) and between a ring's chimes do not
-// put it to sleep and wake it again, which would cost a settle at the start of each.
-const idleAfter = 10 * time.Second
+// The idle wait (ampIdleAfter) is how long the speaker has to be wanted by nothing before its
+// amplifier sleeps. A ring wants the speaker for as long as it goes, and a reply's claim wakes the
+// amplifier before its audio arrives (Hold), so a gap inside a turn costs nothing heard; what a longer
+// wait costs is the amplifier's own hiss, which an Echo 2nd gen lets out for as long as it is awake
+// after every sound (techo5-dot#93: ten seconds of static after each one, heard on a unit 2026-12-06).
+//
+// idleAfterHiss is the Echo 2nd gen's (hissingAmp), where three seconds was heard on a unit: no pop,
+// starts intact, a voice turn clean. The other gated boards (the 1st gen Show 5, checkers) keep the ten
+// seconds they were tried with until a unit of each has been heard on the shorter wait; the jack's
+// sleep has its own (jackIdleAfter).
+const (
+	idleAfterDefault = 10 * time.Second
+	idleAfterHiss    = 3 * time.Second
+)
+
+// hissingAmp is whether this board's amplifier hisses while it is awake, so it sleeps after
+// idleAfterHiss: the Echo 2nd gen's, set by its paths (paths_dot.go). Read when used, not at start,
+// so a test can set the board.
+var hissingAmp = func() bool { return false }
+
+// ampIdleAfter is the idle wait on this board, worked out each time it is used.
+func ampIdleAfter() time.Duration {
+	if hissingAmp() {
+		return idleAfterHiss
+	}
+	return idleAfterDefault
+}
 
 // wakeSettle is how long the amplifier sits enabled behind the muted line-out before the mute is let
 // go, so its own start-up is not heard: muteSettle, the Echo 2nd gen's (paths_radar_dot.go). Tried on
@@ -45,6 +68,23 @@ type ampGate struct {
 	mute    string
 	muted   string
 	unmuted string
+	// state, where set, is an amplifier the card has no control to sleep by: its own state, written
+	// behind the driver (the Echo Dot 4th gen's TAS5805M over I2C, amp_brownie.go), with false to
+	// sleep and true to wake. control and mute are empty there, and nothing is written to the mixer.
+	state interface{ set(play bool) error }
+}
+
+// set puts an amplifier with a state of its own (state) to sleep or back to playing, and says whether
+// it went; true where the gate has none.
+func (g *ampGate) set(play bool) bool {
+	if g.state == nil {
+		return true
+	}
+	if err := g.state.set(play); err != nil {
+		slog.Warn("speaker: the amplifier's state was not written", "play", play, "err", err)
+		return false
+	}
+	return true
 }
 
 // muteKctl is the gate's mute set to hold (true) or let go (false).
@@ -64,6 +104,9 @@ func (g *ampGate) muteKctl(hold bool) kctl {
 // sleep is the order that does not pop going down: the line-out muted first, so the amplifier is
 // switched off with nothing reaching it, then the amplifier.
 func (g *ampGate) sleep() []kctl {
+	if g.state != nil {
+		return nil
+	}
 	seq := []kctl{g.muteKctl(true)}
 	if g.control != "" {
 		seq = append(seq, kctl{name: g.control, value: g.off})
@@ -78,7 +121,7 @@ func (g *ampGate) wake(speaker bool) (on, unmute []kctl) {
 	if g.control != "" {
 		on = []kctl{{name: g.control, value: g.on}}
 	}
-	if speaker {
+	if speaker && g.state == nil {
 		unmute = []kctl{g.muteKctl(false)}
 	}
 	return on, unmute
@@ -113,12 +156,13 @@ type idleAmp struct {
 	since time.Time
 }
 
-// step is one period of the write loop, which wants the speaker (busy) or not. It says what to start,
+// step is one period of the write loop, which wants the speaker (busy) or not, and sleeps after wait
+// wanted by nothing (ampIdleAfter, jackIdleAfter). It says what to start,
 // and whether to hold the queues back this period and write silence instead: from the moment a sound
 // is waiting for an amplifier that is not on yet until the amplifier is on and settled, so the first
 // syllable is late by the wake rather than lost to it. Going down holds nothing back unless something
 // arrives meanwhile, which then waits for the wake after it.
-func (a *idleAmp) step(now time.Time, busy bool) (act ampAct, hold bool) {
+func (a *idleAmp) step(now time.Time, busy bool, wait time.Duration) (act ampAct, hold bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch a.state {
@@ -130,7 +174,7 @@ func (a *idleAmp) step(now time.Time, busy bool) (act ampAct, hold bool) {
 		if a.since.IsZero() {
 			a.since = now
 		}
-		if now.Sub(a.since) < idleAfter {
+		if now.Sub(a.since) < wait {
 			return ampNone, false
 		}
 		a.state = ampSleeping
@@ -191,7 +235,7 @@ func (p *Player) wanted() bool {
 // idleStep is the write loop's turn at the gated amplifier, once a period: it starts a sleep or a wake
 // where one is due and reports whether this period's audio must wait (idleAmp.step).
 func (p *Player) idleStep() bool {
-	act, hold := p.idle.step(time.Now(), p.wanted())
+	act, hold := p.idle.step(time.Now(), p.wanted(), ampIdleAfter())
 	switch act {
 	case ampSleep:
 		safe.Go("speaker amplifier sleep", p.ampSleep)
@@ -204,7 +248,7 @@ func (p *Player) idleStep() bool {
 // ampSleep switches the gated amplifier off, line-out first. Only on the speaker: with the jack the
 // output, the line-out's mute is the headphone path's and is left alone, and the amplifier stays as
 // it is; and not while a switch to the jack drains, which writes the path itself after (setOutput).
-// Declining counts as awake, so it is tried again idleAfter later. So does a sleep overtaken while it
+// Declining counts as awake, so it is tried again ampIdleAfter later. So does a sleep overtaken while it
 // waited for pathMu: by a wake (amp, from a path change) or by something wanting the speaker again,
 // which would otherwise go out through an amplifier switched off under it. A sleep whose writes fail
 // leaves the amplifier on, so it counts as awake too.
@@ -218,7 +262,7 @@ func (p *Player) ampSleep() {
 	// Asleep even when a write failed: half a sleep (the line-out muted, the amplifier left on, or the
 	// other way round) counted as awake would never be undone, and a ring would play into it unheard.
 	// Asleep, the next sound runs the whole wake, which puts both back.
-	if !gateWrite(p, p.gate.sleep()) {
+	if !gateWrite(p, p.gate.sleep()) || !p.gate.set(false) {
 		slog.Warn("speaker: putting the amplifier to sleep failed; the next sound wakes it in full")
 	}
 	p.idle.settled(ampAsleep)
@@ -231,7 +275,7 @@ func (p *Player) ampWake() {
 	p.pathMu.Lock()
 	defer p.pathMu.Unlock()
 	on, unmute := p.gate.wake(p.out == OutputSpeaker && !p.draining)
-	if !gateWrite(p, on) {
+	if !gateWrite(p, on) || !p.gate.set(true) {
 		// The amplifier may still be off: left awake, a ring or an alarm would play into it unheard.
 		// Asleep, the next period that wants the speaker tries the wake again, the audio held meanwhile;
 		// after wakeTries in a row the audio is let out anyway rather than held for good.

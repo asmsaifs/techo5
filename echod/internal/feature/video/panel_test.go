@@ -35,6 +35,45 @@ func TestErrorAboutAVideoGoneIsIgnored(t *testing.T) {
 	}
 }
 
+// The sensor loop reads a video as playing and then clears the error: an error that came in between is
+// that video's, and is not blanked by a clear read before it.
+func TestAnErrorAfterTheStateWasReadStays(t *testing.T) {
+	f := build()
+	f.appState(4, Playing)
+	st := f.State()
+	f.appError(4, "the stream died")
+	f.clearErr(st.ID)
+	if got := f.lastErr.Get(); got != "the stream died" {
+		t.Errorf("error sensor %q, want the video's failure", got)
+	}
+	f.appState(5, Playing)
+	f.clearErr(5)
+	if got := f.lastErr.Get(); got != "" {
+		t.Errorf("error sensor %q once the next video plays, want empty", got)
+	}
+}
+
+// appError and stalled release f.mu before calling setErr: if a newer video starts playing and
+// clearErr runs in that gap, the older video's late setErr must not overwrite the sensor.
+func TestStaleSetErrDoesNotOverwriteANewerVideo(t *testing.T) {
+	f := build()
+	f.appState(4, Playing)
+	f.appError(4, "old failure")
+	f.appState(5, Playing)
+	f.clearErr(5)
+	// Video 4's setErr lands after video 5 is already playing and cleared the sensor.
+	f.setErr(4, "old failure")
+	if got := f.lastErr.Get(); got != "" {
+		t.Errorf("stale setErr overwrote a playing video's sensor with %q", got)
+	}
+	// If video 5 then fails on its own, a late setErr from video 4 must not replace video 5's error.
+	f.appError(5, "new failure")
+	f.setErr(4, "old failure")
+	if got := f.lastErr.Get(); got != "new failure" {
+		t.Errorf("stale setErr replaced newer failure with %q, want %q", got, "new failure")
+	}
+}
+
 // ParseFloat takes "NaN", "Inf" and "-3" for numbers; a player is not owed the courtesy, and a
 // negative duration would make every seek unseekable in a strange way.
 func TestPosThatIsNotANumberIsIgnored(t *testing.T) {

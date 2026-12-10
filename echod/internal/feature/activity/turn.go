@@ -49,6 +49,7 @@ const (
 	Interrupted       Reason = "interrupted"        // a new turn took its place
 	CutOff            Reason = "cut_off"            // another sound took the speaker from the reply
 	AnsweredElsewhere Reason = "answered_elsewhere" // another device heard the wake word first
+	WakeRejected      Reason = "wake_rejected"      // Home Assistant's check of the wake word said no
 )
 
 // Trigger is what opened a turn.
@@ -314,8 +315,9 @@ func (t *Turn) send() {
 	if name := config.Get().Device.Name; name != "" {
 		fields["device"] = name
 	}
-	events.post(component.Event{Name: TurnEvent, Data: fields})
-	events.post(component.Event{Name: LegacyTurnEvent, Data: legacy})
+	s := events
+	s.post(component.Event{Name: TurnEvent, Data: fields})
+	s.post(component.Event{Name: LegacyTurnEvent, Data: legacy})
 }
 
 // sender sends finished turns from a goroutine of its own, started with the first.

@@ -293,10 +293,60 @@ press before a photo has arrived does nothing); from **Background** a photo is a
       data: { option: "Off" }
 ```
 
-The same settings are entities in Home Assistant, and the folder can be set with the
-[`home_slideshow` action](actions.md#set-the-slideshows-photo-source). Given the folder that is
-already showing, the action reads it again, for photos added since; the photo up stays until the
-next one from the new list is ready. Otherwise the device reads the list again every hour.
+The same settings are entities in Home Assistant, and the folders, exclusions, memories and hidden
+items can be managed in three places:
+
+- **On the setup page** (Show and Spot), under **Screen → Photo source**:
+  - Browse folders with **Browse folders**, choose **Use this folder** for the primary source, or
+    **Add this folder too** to combine multiple folders or albums into one slideshow. Extra sources
+    are listed with a **Remove** button each.
+  - Toggle **Include subfolders** and **On this day (memories)**, enter folder paths to exclude (one
+    per line) or tick any of the primary source's top-level subfolders to leave them out, and check
+    the last scan summary underneath (counting all sources together).
+  - Manage **Hidden photos and folders** with per-item **Unhide** buttons or **Unhide all**.
+- **As entities in Home Assistant**: `text.<node>_slideshow_source` (**Slideshow source**) sets the
+  primary media source ID, `text.<node>_slideshow_sources` (**Slideshow extra sources**,
+  comma-separated) sets additional source IDs, `text.<node>_slideshow_exclude` (**Slideshow
+  exclude**, comma-separated; a folder with a comma in its name goes in on the setup page, one per
+  line) sets excluded folders relative to each source and rescans right away,
+  `switch.<node>_slideshow_memories` (**Slideshow on this day**) turns memories on or off,
+  `sensor.<node>_slideshow_folder` shows the primary folder's name, and
+  `sensor.<node>_slideshow_scan` shows the combined scan summary (photos found, folders walked,
+  folders left out, and time). Home Assistant caps text entities at 255 characters: when a list saved
+  on the setup page is longer, the entity shows as much as fits ending with `…` and ignores Home
+  Assistant echoing that shortened value back, so longer lists are always kept safely from the setup
+  page.
+- **With the [`home_slideshow` action](actions.md#set-the-slideshows-photo-source)**, which also
+  has the exclude rules, the list of NAS system folders skipped automatically (`@eaDir`, `#recycle`,
+  `.@__thumb`, snapshots, trash folders, and similar), and a script example for setting the source
+  and excludes on several Shows at once.
+
+**Hiding a photo or folder on the screen.** Press and hold on any slideshow photo (Screensaver or
+Background mode; on the Show, when **Hold on the clock** is off on Background mode) to open a small
+sheet with **Hide this photo**, **Hide this folder** (only for a photo inside a folder of the
+source, not one straight in it), and **Cancel** (plus **Menu** on the Spot's Background clock so
+the ring menu stays reachable). Hiding a photo or folder saves it immediately,
+moves the screen on at once, and leaves it out of future scans (hidden folders are not walked into).
+Unhide individual items or all of them from the setup page under **Screen → Photo source**.
+
+**On this day (memories).** Turn on **Slideshow on this day** (Home Assistant switch or the setup
+page checkbox) to highlight photos taken on today's date in earlier years — or within ±3 days if
+fewer than four photos match today exactly. Dates are read without opening the image files: from
+the filename (`IMG_20180512_…`, `PXL_20180512_…`, `2018-05-12 …`, `20180512_…`), else from its
+folder path (`…/2018/05/12/…`, `…/2018-05-12 …/`), else from Immich's listing date. When memories
+exist for today, the slideshow plays them first on the first look after 05:00 local time and again
+about once an hour, then returns to its normal rotation where it left off. Each memories run shows
+collages first (up to 6 photos per collage on Shows with orientation-aware layouts and a top title
+strip such as `On this day · 2018 · 2015`; 2 photos side by side inside the circle on the Spot,
+paging until every memory has appeared once), followed by each memory photo alone with a localized
+caption such as `8 years ago` (added to the normal caption when captions are on, or shown alone when
+captions are off).
+
+Given the folder that is already showing, `home_slideshow` (or setting `slideshow_source` to the
+same value) reads it again, for photos added since; the photo up stays until the next one from the
+new list is ready. Otherwise the device reads the list again every hour. Larger libraries (more than
+20,000 photos) are sampled uniformly across all configured sources so every part of the library
+shows up.
 
 ## 3. Weather
 
@@ -614,12 +664,14 @@ HTTP.
   Settings → Sound, on the setup page (Sound), or in Home Assistant. What they play shows as
   now playing, with the song's cover from Spotify. The Spotify app's volume slider and the device's
   volume are one: the slider sets the device to where it is, and the device's buttons, Home Assistant
-  and night volume move the slider. With AirPlay, play, pause, next and previous on the device's
-  screen, and play and pause from Home Assistant, reach the iPhone, and the song stays on the screen
-  while it is paused, until half an hour after the iPhone lets go of the device (it does a few seconds
-  after a pause); a pause or a play on the phone shows on the device too, and Stop pauses the phone as
-  well. With Spotify Connect, and with an AirPlay app that gives the device no way back to it, a pause
-  on the device stops the stream there; the phone keeps going until it is paused too. Anyone on the
+  and night volume move the slider. With classic AirPlay (the **AirPlay 2** switch off), play, pause,
+  next and previous on the device's screen, and play and pause from Home Assistant, reach the iPhone,
+  and the song stays on the screen while it is paused, until half an hour after the iPhone lets go of
+  the device (it does a few seconds after a pause); a pause or a play on the phone shows on the device
+  too, and Stop pauses the phone as well. AirPlay 2 gives the device no way back to the phone: next and
+  previous on the device do nothing, and a pause on the device stops the stream there while the phone
+  keeps playing until it is paused too. The phone's volume still reaches the device. The same goes for
+  Spotify Connect, and for an AirPlay app that gives the device no way back to it. Anyone on the
   same network can play to the device while one is on, as with any AirPlay or Spotify speaker, and
   Spotify Connect keeps the login a phone hands it until it is turned off.
 
@@ -632,7 +684,8 @@ HTTP.
   A way around it: Music Assistant's Spotify Connect plugin with Spotify's own Soloist engine, playing
   to the device as a Sendspin player. Choose the Music Assistant device in the Spotify app, and set the
   plugin's **Spotify App volume behavior** to **Synchronize Spotify App volume** for the phone's volume
-  slider to work.
+  slider to work. When the device sees this error, it says so on its screen and on the setup page's
+  **Play to this device** card.
 
   Every image from v1.6.8 and dot-v1.0.35 carries the AirPlay 2 receiver, so an iPhone can group the
   device with other AirPlay 2 speakers (a HomePod, a Sonos) and play to all of them at once. Where it
@@ -830,7 +883,8 @@ HTTP.
 - **Radio.** The Radio drawer and its favorites are set with
   [the radio actions](actions.md#wire-up-the-radio-page). While a station plays, the **Radio station**,
   **Radio artist** and **Radio title** sensors say what's on (the artist and title when the station's
-  service reports them), for an automation or a dashboard to use.
+  service reports them), for an automation or a dashboard to use. On a Show, the previous and next
+  buttons on Now Playing and the music strip step through the current station list.
 - **Now playing.** What the device is playing has sensors of its own, for an automation or a dashboard
   to use, since the media player itself cannot carry a song's name: **Now playing source** (AirPlay,
   Spotify, DLNA, Music Assistant, Bluetooth or Radio), **Now playing title**, **Now playing artist**,
@@ -1052,7 +1106,9 @@ other Shows don't have the switches.
   (three under a running timer or a missed alarm) and, when more are coming, turns to the next ones
   every 10 seconds. Swipe left or right
   across the clock for the next style or the one before; its name shows for a moment, and a swipe
-  the other way puts the last style back. The night clock keeps its own look. Also in Home Assistant
+  the other way puts the last style back. Installed add-ons that offer a home face (`screen.face`)
+  appear at the end of the list as *Name (Add-on)*, falling back to *Classic* whenever the add-on is
+  not running. The night clock keeps its own look. Also in Home Assistant
   and on the setup page's Screen tab.
 - **Sunrise entity** and **Sunset entity** (setup page, Screen tab, under Clock style; empty by
   default): Home Assistant timestamp sensors with the times the sun really comes up and goes down at
@@ -1069,7 +1125,11 @@ other Shows don't have the switches.
 - **Auto-brightness** (Settings > Display, or **Screen auto-brightness** in Home Assistant): on a
   device with a light sensor, the screen follows the room's light, up to the brightness you set. On
   the Show, **Dimmest** (**Auto-brightness dimmest** in Home Assistant) sets how dark it goes in a
-  dark room.
+  dark room. Both are shares of **Brightness**, not levels of their own: with the **Screen** light at
+  10%, the screen stays at or under 10% however bright the room is. A brighter room is followed at
+  once, a darker one only once it has lasted three seconds, so a hand reaching for the screen and
+  shading the sensor doesn't dim it. It is the backlight itself that changes, not a layer drawn over
+  the picture.
 - **Dim after idle** (Show and Panel, Never by default; Settings > Display, or **Dim after idle** in Home
   Assistant): after 1 to 30 minutes with no touch, no voice turn and, with Presence detection on,
   nobody seen near, the screen fades down to its **Dimmest** share of the brightness. A touch, a turn
@@ -1251,6 +1311,41 @@ other Shows don't have the switches.
 - **Idle ring** (Spot, in Home Assistant): the gray ring around the screen while nothing else is on it.
   Turn it off for a dashboard or a clock without it. Mute, listening, replies, timers and Bluetooth
   pairing still show on the rim.
+
+### Dashboards
+
+Show a Home Assistant dashboard on a Show, a Spot, a Skylight or a Panel — drawn on the device,
+streamed through dashcast, or laid out in Tessera. See [Dashboards](dashboards.md) for the full
+setup.
+
+**Opening one view in another mode.** You do not need to change the saved **Dashboard** setting to
+mix modes (for example, keeping a fast Drawn dashboard as your main screen while opening one custom
+card view in Streamed mode). Call [`esphome.<node>_dashboard_show_view`](actions.md#show-or-hide-the-dashboard)
+with `path` and `mode` (`drawn`, `streamed` or `tessera`):
+
+- The view opens in that mode without changing your saved **Dashboard** setting or path. Only one
+  renderer runs at a time; leaving the view closes it and restores the saved mode.
+- When `mode` differs from your saved mode (and your saved mode is not **Off**), the view is a
+  **secondary view** with a **two-level swipe**: swiping in from the left edge (or tapping the
+  handle; on a Spot, picking **Clock** in the ring menu) returns to your saved dashboard first, and
+  a second swipe goes back to the clock. Calling `dashboard_show_view` with `mode` again replaces the
+  secondary view (always one level, never a stack). `dashboard_hide`, "go home" and **Dashboard
+  returns to the clock after** end the secondary view and go straight back to the clock. If your
+  saved mode is **Off**, a single swipe goes straight to the clock.
+- A dashboard card can call the action directly with no script in between — for example, a Mushroom
+  card on a Drawn dashboard opening a Streamed view:
+
+```yaml
+type: custom:mushroom-template-card
+primary: Second view
+icon: mdi:view-dashboard
+tap_action:
+  action: perform-action
+  perform_action: esphome.office_dashboard_show_view
+  data:
+    path: dashboard-example/second-view
+    mode: streamed
+```
 
 ### Calendar
 
@@ -1976,13 +2071,25 @@ before TECHO5 scored it this way moves over by itself the next time the device c
 **Wake word threshold** may want setting again.
 
 Only microWakeWord models are taken (`"type": "micro"` in the `.json`), with a `.tflite` of at most
-1 MB, and up to 20 sent this way. **Remove** takes one sent from the page off the device; the wake
-words that came with the device or from Home Assistant can't be removed there. A wake word the device
-is listening for can't be removed or sent again either: pick another one first. Neither can one
-chosen as the [stop word](#two-wake-words-two-assistants), the [volume down
+1 MB, and up to 20 sent this way. **Remove** takes a word sent from the page or a stock word that
+came with the device off the device; words downloaded from Home Assistant aren't removed there (use
+**Purge cache** in Home Assistant to clear unused words downloaded from Home Assistant — it leaves
+the stock words, words sent from the setup page, and any word currently in use alone). A removed
+stock word stays gone across reboots; **Put the stock words back** brings any missing stock words
+back from the image straight away without touching your own words (on TECHO5 Panel they come back
+the next time the app starts).
+
+You can also replace a stock word with one of your own: sending a model whose phrase matches a stock
+word's id (for example "Hey Jarvis", `hey_jarvis`) replaces the stock file under that same id, so
+Home Assistant's Voice Support still matches it by id. Removing that upload brings the stock word
+back.
+
+A wake word the device is listening for can't be removed or replaced: pick another one first.
+Neither can one chosen as the [stop word](#two-wake-words-two-assistants), the [volume down
 word](#the-volume-down-word), the [volume up or next song word](#the-volume-up-and-next-song-words)
 or the [hang-up word](phone.md#a-hang-up-word), even while it's off (for being a wake word too, or
-with no music or call): set that word's list to **None**, **Stop** or another word first. The page says "listening for that wake word" in each case.
+with no music or call): set that word's list to **None**, **Stop** or another word first. The page
+says "listening for that wake word" in each case.
 
 Or, through Home Assistant:
 
@@ -2339,7 +2446,7 @@ voices: keep them on your own machine.
 The last 10 voice requests the device took are listed on the setup page, under **Voice**, after
 **Record takes of a word**, on a device with microphones. Newest first, each line shows the time, which
 assistant (slot) answered, the wake word's score, what was heard, the reply, how it ended (completed,
-stopped, interrupted, cut_off or answered_elsewhere, or no_speech or error), and how long listening,
+stopped, interrupted, cut_off, answered_elsewhere or wake_rejected, or no_speech or error), and how long listening,
 thinking and replying took, where the device has those times. Refresh brings it up to date, and Clear
 empties it.
 
@@ -2480,6 +2587,26 @@ A bridge to another system's satellites can take part too: it advertises itself 
 (`_techo5._tcp`) and answers `POST /nearest`. If its record carries the TXT entry `calls=0`, it takes
 part in Nearest device and nothing else: no device offers it for intercom calls, announcements or
 settings sharing, and the setup pages don't list it among the house's devices.
+
+### Voice Support (Home Assistant 2026.12)
+
+Home Assistant 2026.12's Voice Support app checks a satellite's wake word a second time on the
+server: it hears the wake word again and ends a wake that wasn't the word, and when several
+satellites of any make hear one wake word, it lets the one that heard it most clearly answer and
+quiets the others. There is nothing to set on the device. Every TECHO5 device with microphones tells
+Home Assistant it can take part. Home Assistant asks for it only when the Voice Support app is
+running and every wake word active on the device is one the app checks ("Okay Nabu", "Hey Jarvis"
+and "Hey Mycroft" in its 0.3.0). A device whose wake word the app doesn't know works exactly as
+before.
+
+When Home Assistant asks, a turn opened by the device's own wake word sends the two seconds that led
+up to the word ahead of the command, with the word's id and how surely the device heard it. The
+device's own end of speech, its "did you say anything" check and turn recordings leave those two
+seconds out. A wake the app turns down ends quietly, with no error sound or red light. During a call,
+or just after one, the device sends no wake audio when less than a second of it is free of the call.
+The log says "home assistant requested wake word audio" when Home Assistant asks for it and "stopped
+requesting" when it no longer does. Nearest device answers keeps working beside it: the devices
+still decide among themselves first, so Voice Support sees one of them.
 
 ### Adding a device to the house
 
@@ -2900,9 +3027,11 @@ What it can and can't reach:
 - Nothing is written to the device's storage, and the logs say only when it started and stopped and
   how many phones joined.
 
-Which devices: the Echo Show 5 1st gen has been tried. The Echo Show 8 1st gen has the same Wi-Fi chip
-and should work. Others get the button only if their Wi-Fi has the second interface it needs (`ap0`);
-on a device where it won't start, the screen says so once and from then on shows only the notice. The
+Which devices: the Echo Show 5 1st gen has been tried. The Echo Show 5 2nd gen and Echo Show 8 1st gen
+have the same MT7668 Wi-Fi chip. On MT7668 boards the Wi-Fi driver runs without its Wi-Fi Direct side
+(which nearby Apple devices' AirDrop flooded, #917) and switches it on when you start the hotspot, which
+takes about half a minute. Others get the button only if their Wi-Fi has the second interface it needs
+(`ap0`); on a device where it won't start, the screen says so once and from then on shows only the notice. The
 Echo Spot does the same on its round screen, with the code, the network's name and the password one
 above the other. Its network is on the same channel as the Spot's own Wi-Fi, so on a 5 GHz network the
 phone joins it on 5 GHz, and on one of the 5 GHz channels shared with weather radar it can't start (the
@@ -3448,7 +3577,11 @@ full what an add-on needs and how it is reviewed. In short, it needs:
   each is signed under its own text, so neither's signature passes for the other's.
 
 We look it over, as with techo5-sound-ai and techo5-netbird, add an entry for that version to the
-catalog and sign it. `go run ./cmd/mkcatalog -manifest addon.json` (from `echod`) checks a manifest the
+catalog and sign it. A version requesting `mic.listen` (`"requires": ["api1", "mic1"]`) is listed
+only if it analyzes the audio on the device and sends results, not audio (short alert clips may be
+played back on the local network once the owner turns that on; see [Room audio](addon-api.md)), and
+keeps nothing on flash except what the owner explicitly asks it to save; its README must say what it
+detects, what it sends and whether it keeps alert clips. `go run ./cmd/mkcatalog -manifest addon.json` (from `echod`) checks a manifest the
 way a device does. Each new version gets a new entry: a version is never trusted because an earlier
 one was. A listing that has to come out stays in the catalog marked withdrawn, with the reason: devices
 that have it say it's no longer listed and suggest removing it, but don't remove it themselves.

@@ -31,6 +31,26 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 )
 
+var (
+	// replyWait bounds one request: a page flip waits for vblank, a 13 MP development is the longest.
+	replyWait = 3 * time.Second
+	// liftWait bounds a lift: at most one frame drawn again and its page flip.
+	liftWait = 500 * time.Millisecond
+)
+
+// kbaseWait is both waits where the GPU is behind Arm's kbase driver (/dev/mali0: the MT8163 Shows and
+// the Spot). A helper that does not answer is stopped (SIGKILL), and its GPU context ended with it; kbase
+// hard-stops a job that runs on after 5 s and resets the GPU, and ending a context while that reset is
+// under way can crash the vendor 4.9 kernel's driver (an oops in kbasep_js_kctx_term, seen on a Spot,
+// 2026-12-06). Waiting past the hard stop lets the helper's job be stopped and answered first.
+const kbaseWait = 8 * time.Second
+
+func init() {
+	if _, err := os.Stat("/dev/mali0"); err == nil {
+		replyWait, liftWait = kbaseWait, kbaseWait
+	}
+}
+
 // helperPath is where the root filesystem puts the helper; the 2nd gen Show 8's carries it and Mesa.
 var helperPath = "/usr/local/bin/techo5-gpu"
 
@@ -50,14 +70,11 @@ const (
 	opBlank        = 6
 	opColor        = 8
 	opLift         = 9
+	opSync         = 10
 
-	// replyWait bounds one request: a page flip waits for vblank, a 13 MP development is the longest.
-	replyWait = 3 * time.Second
 	// helloWait bounds the first reply: the helper compiles its shaders before it answers, which with
 	// an empty shader cache (a new unit, or a Mesa update) takes several seconds.
 	helloWait = 30 * time.Second
-	// liftWait bounds a lift: at most one frame drawn again and its page flip.
-	liftWait = 500 * time.Millisecond
 
 	// maxSide is the most a picture's side can be: the helper refuses more.
 	maxSide = 8192
@@ -713,21 +730,79 @@ var errNoColor = errors.New("gpu: the panel's pipeline has no such color block")
 // Panel is the panel's size as the helper drives it.
 func (d *Display) Panel() image.Point { return d.panel }
 
+// Lost is whether the helper d last gave its picture to is no longer the one running: it exited, was
+// stopped, or another took its place, which knows nothing of d. The panel is the kernel's console's
+// meanwhile, or the new helper's, until d is presented again. Asks nothing of the helper.
+func (d *Display) Lost() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	h := running
+	if h == nil || d.shown == nil || d.shown.sent != h {
+		return true
+	}
+	select {
+	case <-h.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // Present shows src, the canvas or the staging picture (or a picture of the canvas's size, copied into
 // the staging one), returning once the page flip is done. A helper that was restarted since is given
 // the display again first.
 func (d *Display) Present(src *image.RGBA) error {
-	_, err := d.present(src, false)
+	_, err := d.present(src, 0)
 	return err
 }
 
 // PresentMeasured is Present, also returning the picture's brightest red, green or blue value (0 to
 // 255), which the helper reads before drawing it; -1 from a helper that cannot.
 func (d *Display) PresentMeasured(src *image.RGBA) (int, error) {
-	return d.present(src, true)
+	return d.present(src, presentMeasure)
 }
 
-func (d *Display) present(src *image.RGBA, measure bool) (int, error) {
+// PresentAhead is Present returning as soon as the helper has copied the picture, where the helper
+// can (the framebuffer's panel): the picture may be drawn on again at once, while the frame is drawn
+// and waits for the panel's refresh. The next call on the display waits for the frame to be on the
+// panel, as Sync does, and it is that call that fails if the frame did. Where the helper cannot, this
+// is Present.
+func (d *Display) PresentAhead(src *image.RGBA) error {
+	_, err := d.present(src, presentAhead)
+	return err
+}
+
+// Sync returns once the frame a PresentAhead began is on the panel, and says if it failed.
+func (d *Display) Sync() error {
+	_, h, err := callRunning(request{op: opSync}, nil, replyWait)
+	if errors.Is(err, syscall.ENOSYS) {
+		return nil // a helper from before OP_SYNC answers no present ahead
+	}
+	// No helper (ErrNoHelper) is an error too: the frame given ahead went with it.
+	if err != nil {
+		return err
+	}
+	// Another caller may have found the helper gone and started the next one, which knows of no frame
+	// and answers at once: the frame given ahead was the one before's, and is not on the panel.
+	mu.Lock()
+	same := d.shown != nil && d.shown.sent == h
+	mu.Unlock()
+	if !same {
+		return errFrameLost
+	}
+	return nil
+}
+
+// errFrameLost is a frame given ahead to a helper that is gone.
+var errFrameLost = errors.New("gpu: the frame given ahead went with the helper that had it")
+
+// OP_PRESENT's flags.
+const (
+	presentMeasure = 1
+	presentAhead   = 2
+)
+
+func (d *Display) present(src *image.RGBA, flags uint32) (int, error) {
 	b, err := d.bufferOf(src)
 	if err != nil {
 		return -1, err
@@ -735,15 +810,11 @@ func (d *Display) present(src *image.RGBA, measure bool) (int, error) {
 	if err := d.reopen(b); err != nil {
 		return -1, err
 	}
-	var flags uint32
-	if measure {
-		flags = 1
-	}
 	r, err := doRunning(request{op: opPresent, a: [7]uint32{flags}}, nil, replyWait)
 	if err != nil {
 		return -1, err
 	}
-	if !measure {
+	if flags&presentMeasure == 0 {
 		return -1, nil
 	}
 	return int(r.wire.a[0]) - 1, nil

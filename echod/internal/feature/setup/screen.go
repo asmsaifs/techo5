@@ -1,11 +1,13 @@
 package setup
 
 import (
+	"context"
 	"fmt"
 	"html"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,7 +16,31 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
+
+func init() {
+	saves["photosource"] = savePhotoSource
+	saves["photosource-pick"] = savePhotoSourcePick
+	saves["photosource-add"] = savePhotoSourceAdd
+	saves["photosource-remove"] = savePhotoSourceRemove
+	saves["photosource-unhide"] = savePhotoSourceUnhide
+	saves["photosource-unhide-all"] = savePhotoSourceUnhideAll
+}
+
+// browsePhotoFolder lists a media folder for the setup page's Photo source picker; a test replaces it.
+var browsePhotoFolder = func(ctx context.Context, id string) (hass.Media, error) {
+	return home.Get().BrowseFolder(ctx, id)
+}
+
+type photoFolderList struct {
+	folders []string
+	err     error
+}
+
+// photoFolders caches the current slideshow source's top-level subfolders so drawing the Screen tab
+// does not stall when Home Assistant is slow or unreachable.
+var photoFolders = lookup[photoFolderList]{ask: 10 * time.Second}
 
 // The screen's own settings that a device far from its owner still needs set from a phone: how the
 // clock looks, the font of the screen's words, what a tap on it does, the slideshow, and weather art in place of its photos. On the
@@ -27,12 +53,23 @@ type ScreenChoices struct {
 	Styles  []string
 	Current func() int
 	Choose  func(int)
+	// StyleList, StyleNow and ChooseStyle, when set, offer the clock styles by name rather than by
+	// position so add-on home faces (face1, display/addon_face.go) coming or going between page draw
+	// and save cannot shift a chosen style onto its neighbor.
+	StyleList   func() []string
+	StyleNow    func() string
+	ChooseStyle func(string)
 
 	// Skins are the screen's full-screen skins (display/skin.go), where offered (the Show and the Spot),
-	// with the one in force and how to choose one (which saves it and tells Home Assistant).
+	// with the one in force and how to choose one (which saves it and tells Home Assistant), each by
+	// its name: an add-on's skins can change the list between the page being drawn and saved, so a
+	// place in it could name another skin by then.
 	Skins      []string
-	SkinNow    func() int
-	ChooseSkin func(int)
+	SkinNow    func() string
+	ChooseSkin func(string)
+	// SkinList, when set, is the skins as they are now, read in place of Skins: an add-on's skins
+	// come and go with it (display/addon_skin.go).
+	SkinList func() []string
 
 	// Fonts are the fonts the screen's words can be drawn in, with the one in force and how to choose
 	// one (which tells Home Assistant too). Evaluated on each render and save so newly uploaded fonts of
@@ -152,21 +189,39 @@ func screenSection(w http.ResponseWriter, token string) {
 	if s == nil {
 		return
 	}
-	cur := s.Current()
-	sectionOpen(w, "screen", tr("web_screen_title"), screenSummary(s.Styles, cur, home.Get().SlideshowMode(), home.Get().SlideshowArt())...)
+	styles := s.styleNames()
+	byName := s.StyleNow != nil && s.ChooseStyle != nil
+	var cur int
+	var curName string
+	if byName {
+		curName = s.StyleNow()
+	} else {
+		cur = s.Current()
+		if cur >= 0 && cur < len(styles) {
+			curName = styles[cur]
+		}
+	}
+	sectionOpen(w, "screen", tr("web_screen_title"), screenSummaryName(curName, home.Get().SlideshowMode(), home.Get().SlideshowArt())...)
 	fmt.Fprint(w, `<form method="post" action="/setup/save">`)
 	hidden(w, token, "screen")
 	fmt.Fprintf(w, `<label for="clockstyle">%s</label><select id="clockstyle" name="clockstyle">`, tr("web_screen_clock_style"))
-	for i, l := range s.Styles {
+	for i, l := range styles {
 		// The World style is marked, for the page to show its places only while it is the one chosen
 		// (.worldonly, tabs.go).
 		world := ""
 		if l == worldStyle {
 			world = ` class="world"`
 		}
-		fmt.Fprintf(w, `<option value="%d"%s%s>%s</option>`, i, world, selected(i == cur), html.EscapeString(l))
+		if byName {
+			fmt.Fprintf(w, `<option value="%s"%s%s>%s</option>`, html.EscapeString(l), world, selected(l == curName), html.EscapeString(l))
+		} else {
+			fmt.Fprintf(w, `<option value="%d"%s%s>%s</option>`, i, world, selected(i == cur), html.EscapeString(l))
+		}
 	}
 	fmt.Fprint(w, `</select>`)
+	if byName {
+		fmt.Fprintf(w, `<input type="hidden" name="was_clockstyle" value="%s">`, html.EscapeString(curName))
+	}
 	var fontList []string
 	if s.Fonts != nil {
 		fontList = s.Fonts()
@@ -180,14 +235,14 @@ func screenSection(w http.ResponseWriter, token string) {
 		fmt.Fprintf(w, `</select><input type="hidden" name="was_font" value="%d"><input type="hidden" name="font_count" value="%d">
 	 <p class="note">%s</p>`, now, len(fontList), tr("web_screen_font_note"))
 	}
-	if len(s.Skins) > 0 && s.SkinNow != nil && s.ChooseSkin != nil {
+	if skins := s.skinNames(); len(skins) > 0 && s.SkinNow != nil && s.ChooseSkin != nil {
 		fmt.Fprintf(w, `<label for="skin">%s</label><select id="skin" name="skin">`, tr("skin"))
 		now := s.SkinNow()
-		for i, l := range s.Skins {
-			fmt.Fprintf(w, `<option value="%d"%s>%s</option>`, i, selected(i == now), html.EscapeString(opt(l)))
+		for _, l := range skins {
+			fmt.Fprintf(w, `<option value="%s"%s>%s</option>`, html.EscapeString(l), selected(l == now), html.EscapeString(opt(l)))
 		}
-		fmt.Fprintf(w, `</select><input type="hidden" name="was_skin" value="%d">
-	 <p class="note">%s</p>`, now, tr("web_screen_skin_note"))
+		fmt.Fprintf(w, `</select><input type="hidden" name="was_skin" value="%s">
+	 <p class="note">%s</p>`, html.EscapeString(now), tr("web_screen_skin_note"))
 	}
 	places := strings.Join(config.Get().Screen.WorldClocks, ", ")
 	fmt.Fprintf(w, `<div class="worldonly"><label for="world">%s</label>
@@ -283,7 +338,348 @@ func screenSection(w http.ResponseWriter, token string) {
 		checked(home.Get().SlideshowCountdown()), tr("web_screen_saver_countdown"), tr("web_screen_saver_swipe_note"))
 	alsoOnRow(w, token, "screen")
 	fmt.Fprintf(w, `<p><button type="submit">%s</button></p></form>`, tr("web_save"))
+	if hasScreen {
+		photoSourcePart(w, token)
+	}
 	sectionClose(w)
+}
+
+// photoSourcePart is the Photo source area of the Screen card (Show and Spot only): the current
+// source(s) and scan summary, a folder picker driven by ?folder=, the include-subfolders, memories
+// and exclude controls, and the list of hidden photos and folders. Everything works without script.
+func photoSourcePart(w http.ResponseWriter, token string) {
+	source, _, subfolders := home.Get().SlideshowSettings()
+	extras := home.Get().SlideshowSources()
+	excludes := home.Get().SlideshowExclude()
+	memories := home.Get().SlideshowMemories()
+	hiddenItems := home.Get().SlideshowHidden()
+	scan := home.Get().SlideshowScan()
+	var browseID string
+	var finding bool
+	if sw, ok := w.(*sectionWriter); ok {
+		browseID, finding = sw.photoBrowse, sw.finding
+	}
+
+	fmt.Fprintf(w, `<h4>%s</h4>`, html.EscapeString(tr("web_photosource_title")))
+	fmt.Fprintf(w, `<p>%s: <strong>%s</strong></p>`,
+		html.EscapeString(tr("web_photosource_current")), html.EscapeString(photoSourceLabel(source)))
+	if len(extras) > 0 {
+		fmt.Fprintf(w, `<p class="note" style="margin-bottom:.3rem">%s</p><ul class="folders">`,
+			html.EscapeString(tr("web_photosource_sources")))
+		if source != "" {
+			fmt.Fprintf(w, `<li><strong>%s</strong> <span class="chip">%s</span></li>`,
+				html.EscapeString(photoSourceLabel(source)), html.EscapeString(tr("web_photosource_primary")))
+		}
+		for _, extra := range extras {
+			fmt.Fprintf(w, `<li style="display:flex;align-items:center;gap:.6rem;flex-wrap:wrap"><span>%s</span>`,
+				html.EscapeString(photoSourceLabel(extra)))
+			fmt.Fprint(w, `<form method="post" action="/setup/save" style="margin:0">`)
+			hidden(w, token, "photosource-remove")
+			fmt.Fprintf(w, `<input type="hidden" name="source" value="%s"><button type="submit" class="quiet">%s</button></form></li>`,
+				html.EscapeString(extra), html.EscapeString(tr("web_remove")))
+		}
+		fmt.Fprint(w, `</ul>`)
+	}
+	if line := photoScanLine(scan); line != "" {
+		fmt.Fprintf(w, `<p class="note">%s</p>`, html.EscapeString(line))
+	}
+
+	if browseID == "" {
+		start := home.MediaRoot
+		if source != "" && source != home.LocalPhotos {
+			start = source
+		}
+		fmt.Fprintf(w, `<p><a href="%s">%s</a></p>`,
+			html.EscapeString(photoBrowseURL(start)), html.EscapeString(tr("web_photosource_browse")))
+	} else if !finding {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		m, err := browsePhotoFolder(ctx, browseID)
+		cancel()
+		title := photoSourceLabel(browseID)
+		if err == nil && m.Title != "" && browseID != home.MediaRoot {
+			title = m.Title
+		}
+		fmt.Fprintf(w, `<div class="picker"><p><strong>%s</strong></p>`, html.EscapeString(title))
+		fmt.Fprint(w, `<div class="btns">`)
+		if err == nil {
+			fmt.Fprint(w, `<form method="post" action="/setup/save">`)
+			hidden(w, token, "photosource-pick")
+			fmt.Fprintf(w, `<input type="hidden" name="source" value="%s"><button type="submit">%s</button></form>`,
+				html.EscapeString(browseID), html.EscapeString(tr("web_photosource_use_folder")))
+			if source != "" && browseID != source && !slices.Contains(extras, browseID) {
+				fmt.Fprint(w, `<form method="post" action="/setup/save">`)
+				hidden(w, token, "photosource-add")
+				fmt.Fprintf(w, `<input type="hidden" name="source" value="%s"><button type="submit" class="quiet">%s</button></form>`,
+					html.EscapeString(browseID), html.EscapeString(tr("web_photosource_add_folder")))
+			}
+		}
+		if up := photoParentID(browseID); up != "" {
+			fmt.Fprintf(w, `<a href="%s">%s</a>`,
+				html.EscapeString(photoBrowseURL(up)), html.EscapeString(tr("web_photosource_up")))
+		}
+		fmt.Fprintf(w, `<a href="%s">%s</a></div>`,
+			html.EscapeString(photoBrowseURL("")), html.EscapeString(tr("web_photosource_close")))
+		if err != nil {
+			fmt.Fprintf(w, `<p class="note bad">%s</p>`,
+				html.EscapeString(trf("web_photosource_open_failed_s", err.Error())))
+		} else {
+			var kids []hass.Media
+			for _, ch := range m.Children {
+				if ch.CanExpand && !hass.SystemFolder(ch) {
+					kids = append(kids, ch)
+				}
+			}
+			if len(kids) == 0 {
+				fmt.Fprintf(w, `<p class="note">%s</p>`, html.EscapeString(tr("web_photosource_no_subfolders")))
+			} else {
+				fmt.Fprint(w, `<ul class="folders">`)
+				for _, ch := range kids {
+					name := strings.Trim(ch.Title, "/")
+					if name == "" || name == "." {
+						name = home.MediaFolderSegment(ch.ID)
+					}
+					if name == "" {
+						name = ch.ID
+					}
+					fmt.Fprintf(w, `<li><a href="%s">%s</a></li>`,
+						html.EscapeString(photoBrowseURL(ch.ID)), html.EscapeString(name))
+				}
+				fmt.Fprint(w, `</ul>`)
+			}
+		}
+		fmt.Fprint(w, `</div>`)
+	}
+
+	var topFolders []string
+	if source != "" && source != home.LocalPhotos && !home.IsImmich(source) {
+		if res, ok := photoFolders.get(waitFor(context.Background(), w), lookupKey(source), func(ctx context.Context) photoFolderList {
+			m, err := browsePhotoFolder(ctx, source)
+			if err != nil {
+				return photoFolderList{err: err}
+			}
+			var names []string
+			for _, ch := range m.Children {
+				if !ch.CanExpand || hass.SystemFolder(ch) {
+					continue
+				}
+				name := strings.Trim(ch.Title, "/")
+				if name == "" || name == "." {
+					name = home.MediaFolderSegment(ch.ID)
+				}
+				if name != "" {
+					names = append(names, name)
+				}
+			}
+			return photoFolderList{folders: names}
+		}); ok && res.err == nil {
+			topFolders = res.folders
+		}
+	}
+
+	// Exact top-level folder excludes are represented by their checkboxes below so unticking a folder
+	// actually removes it; nested paths, wildcards and any unlisted folders stay in the textarea.
+	shownLower := make(map[string]bool, len(topFolders))
+	for _, name := range topFolders {
+		shownLower[strings.ToLower(name)] = true
+	}
+	excludedLower := make(map[string]bool, len(excludes))
+	var textLines []string
+	for _, pat := range excludes {
+		low := strings.ToLower(pat)
+		excludedLower[low] = true
+		if !shownLower[low] {
+			textLines = append(textLines, pat)
+		}
+	}
+
+	fmt.Fprint(w, `<form method="post" action="/setup/save">`)
+	hidden(w, token, "photosource")
+	fmt.Fprintf(w, `<p><label><input type="checkbox" name="subfolders" value="yes" style="width:auto"%s> %s</label></p>`,
+		checked(subfolders), html.EscapeString(tr("web_photosource_subfolders")))
+	fmt.Fprintf(w, `<p><label><input type="checkbox" name="memories" value="yes" style="width:auto"%s> %s</label></p>`,
+		checked(memories), html.EscapeString(tr("web_photosource_memories")))
+	fmt.Fprintf(w, `<label for="photoexclude">%s</label><textarea id="photoexclude" name="exclude" rows="4">%s</textarea>
+	 <p class="note">%s</p>`,
+		html.EscapeString(tr("web_photosource_exclude")),
+		html.EscapeString(strings.Join(textLines, "\n")),
+		html.EscapeString(tr("web_photosource_exclude_note")))
+	if len(topFolders) > 0 {
+		fmt.Fprintf(w, `<label>%s</label><div class="checks">`, html.EscapeString(tr("web_photosource_exclude_folders")))
+		for _, name := range topFolders {
+			fmt.Fprintf(w, `<label><input type="checkbox" name="exclude_folder" value="%s" style="width:auto"%s> %s</label>`,
+				html.EscapeString(name), checked(excludedLower[strings.ToLower(name)]), html.EscapeString(name))
+		}
+		fmt.Fprint(w, `</div>`)
+	}
+	fmt.Fprintf(w, `<p><button type="submit">%s</button></p></form>`, tr("web_save"))
+
+	if len(hiddenItems) > 0 {
+		fmt.Fprintf(w, `<h4>%s</h4><ul class="folders">`, html.EscapeString(tr("web_photosource_hidden")))
+		for _, id := range hiddenItems {
+			name, folder := home.HiddenItemDisplay(id)
+			fmt.Fprintf(w, `<li style="display:flex;align-items:center;gap:.6rem;flex-wrap:wrap"><span><strong>%s</strong>`,
+				html.EscapeString(name))
+			if folder != "" {
+				fmt.Fprintf(w, ` <span class="note">%s</span>`, html.EscapeString(trf("web_photosource_in_s", folder)))
+			}
+			fmt.Fprint(w, `</span><form method="post" action="/setup/save" style="margin:0">`)
+			hidden(w, token, "photosource-unhide")
+			fmt.Fprintf(w, `<input type="hidden" name="id" value="%s"><button type="submit" class="quiet">%s</button></form></li>`,
+				html.EscapeString(id), html.EscapeString(tr("web_photosource_unhide")))
+		}
+		fmt.Fprint(w, `</ul><form method="post" action="/setup/save" style="margin-top:.6rem">`)
+		hidden(w, token, "photosource-unhide-all")
+		fmt.Fprintf(w, `<button type="submit" class="quiet">%s</button></form>`,
+			html.EscapeString(tr("web_photosource_unhide_all")))
+	}
+}
+
+func photoSourceLabel(id string) string {
+	if id == "" {
+		return tr("web_photosource_none")
+	}
+	if id == home.LocalPhotos {
+		return tr("web_photosource_on_device")
+	}
+	if home.IsImmich(id) {
+		return home.ImmichSourceName(id)
+	}
+	if name := home.MediaFolderSegment(id); name != "" {
+		return name
+	}
+	return tr("web_photosource_all")
+}
+
+func photoScanLine(s home.SlideshowScan) string {
+	if s.At.IsZero() {
+		return ""
+	}
+	photos := trf("web_photosource_s_photos", home.FormatInt(s.Photos))
+	if s.Photos == 1 {
+		photos = tr("web_photosource_one_photo")
+	}
+	folders := trf("web_photosource_s_folders", home.FormatInt(s.Folders))
+	if s.Folders == 1 {
+		folders = tr("web_photosource_one_folder")
+	}
+	when := s.At.Format("15:04")
+	if s.LeftOut > 0 {
+		left := trf("web_photosource_s_left_out", home.FormatInt(s.LeftOut))
+		if s.LeftOut == 1 {
+			left = tr("web_photosource_one_left_out")
+		}
+		return trf("web_photosource_scan_left_s_s_s_s", photos, folders, left, when)
+	}
+	return trf("web_photosource_scan_s_s_s", photos, folders, when)
+}
+
+func photoBrowseURL(id string) string {
+	q := url.Values{"tab": {"screen"}, "open": {"screen"}}
+	if id != "" {
+		q.Set("folder", id)
+	}
+	return "/setup?" + q.Encode() + "#sec-screen"
+}
+
+// photoParentID is the folder above id for the picker's Up link, or empty at the top.
+func photoParentID(id string) string {
+	if id == "" || id == home.MediaRoot {
+		return ""
+	}
+	if id == home.ImmichAll {
+		return home.MediaRoot
+	}
+	if strings.HasPrefix(id, home.ImmichAlbumPrefix) {
+		return home.ImmichAll
+	}
+	rest, ok := strings.CutPrefix(id, "media-source://")
+	if !ok {
+		return home.MediaRoot
+	}
+	rest = strings.TrimRight(rest, "/")
+	for strings.HasSuffix(rest, "/.") {
+		rest = strings.TrimRight(strings.TrimSuffix(rest, "/."), "/")
+	}
+	i := strings.LastIndex(rest, "/")
+	if i < 0 {
+		return home.MediaRoot
+	}
+	parent := "media-source://" + rest[:i]
+	if parent == home.MediaRoot {
+		return home.MediaRoot
+	}
+	// A media_dirs root under media_source has one segment after media_source/ and uses "/." in
+	// Home Assistant's browse IDs.
+	if sub, ok := strings.CutPrefix(parent, home.MediaRoot+"/"); ok && !strings.Contains(sub, "/") {
+		return parent + "/."
+	}
+	return parent
+}
+
+func savePhotoSource(r *http.Request) string {
+	if !hasScreen {
+		return tr("web_screen_no_screen")
+	}
+	subfolders := r.PostFormValue("subfolders") == "yes"
+	memories := r.PostFormValue("memories") == "yes"
+	excludes := home.ParseSlideshowExcludeLines(r.PostFormValue("exclude"))
+	excludes = append(excludes, r.PostForm["exclude_folder"]...)
+	excludes = home.CleanSlideshowExcludes(excludes)
+	home.Get().SetSlideshowSubfolders(subfolders)
+	home.Get().SetSlideshowMemories(memories)
+	home.Get().SetSlideshowExclude(excludes)
+	slog.Info("setup page: slideshow photo source saved", "subfolders", subfolders, "memories", memories, "excludes", len(excludes))
+	return ""
+}
+
+func savePhotoSourcePick(r *http.Request) string {
+	if !hasScreen {
+		return tr("web_screen_no_screen")
+	}
+	source := strings.TrimSpace(r.PostFormValue("source"))
+	home.Get().SetSlideshowSource(source)
+	photoFolders.forget()
+	slog.Info("setup page: slideshow photo source chosen", "source", source)
+	return ""
+}
+
+func savePhotoSourceAdd(r *http.Request) string {
+	if !hasScreen {
+		return tr("web_screen_no_screen")
+	}
+	source := strings.TrimSpace(r.PostFormValue("source"))
+	home.Get().AddSlideshowSource(source)
+	slog.Info("setup page: slideshow photo source added", "source", source)
+	return ""
+}
+
+func savePhotoSourceRemove(r *http.Request) string {
+	if !hasScreen {
+		return tr("web_screen_no_screen")
+	}
+	source := strings.TrimSpace(r.PostFormValue("source"))
+	home.Get().RemoveSlideshowSource(source)
+	slog.Info("setup page: slideshow photo source removed", "source", source)
+	return ""
+}
+
+func savePhotoSourceUnhide(r *http.Request) string {
+	if !hasScreen {
+		return tr("web_screen_no_screen")
+	}
+	id := strings.TrimSpace(r.PostFormValue("id"))
+	home.Get().UnhideSlideshowItem(id)
+	slog.Info("setup page: slideshow item unhidden", "id", id)
+	return ""
+}
+
+func savePhotoSourceUnhideAll(*http.Request) string {
+	if !hasScreen {
+		return tr("web_screen_no_screen")
+	}
+	home.Get().UnhideAllSlideshow()
+	slog.Info("setup page: all slideshow items unhidden")
+	return ""
 }
 
 // sunSensors are the sunrise and sunset entities, under the clock style: the Sun style's arc follows
@@ -298,11 +694,11 @@ func sunSensors(w http.ResponseWriter) {
 		tr("web_screen_sunset_entity"), html.EscapeString(h.SunsetEntity), tr("web_screen_sun_note"))
 }
 
-// screenSummary is the line on the shut card: the clock style, and what the slideshow does.
-func screenSummary(styles []string, cur int, slideshow string, art bool) []string {
+// screenSummaryName is the line on the shut card: the clock style, and what the slideshow does.
+func screenSummaryName(style, slideshow string, art bool) []string {
 	var out []string
-	if cur >= 0 && cur < len(styles) {
-		out = append(out, trf("web_screen_s_clock", styles[cur]))
+	if style != "" {
+		out = append(out, trf("web_screen_s_clock", style))
 	}
 	switch {
 	case slideshow == config.SlideshowBackground && art:
@@ -324,9 +720,26 @@ func saveScreen(r *http.Request) string {
 	if s == nil {
 		return tr("web_screen_no_screen")
 	}
-	i, err := strconv.Atoi(r.PostFormValue("clockstyle"))
-	if err != nil || i < 0 || i >= len(s.Styles) {
-		return tr("web_screen_not_a_clock_style")
+	byName := s.StyleNow != nil && s.ChooseStyle != nil
+	styleIdx := -1
+	styleName := ""
+	styleLog := ""
+	if byName {
+		v := r.PostFormValue("clockstyle")
+		styleLog = v
+		if was, ok := r.PostForm["was_clockstyle"]; !ok || v != was[0] {
+			if !slices.Contains(s.styleNames(), v) {
+				return tr("web_screen_not_a_clock_style")
+			}
+			styleName = v
+		}
+	} else {
+		i, err := strconv.Atoi(r.PostFormValue("clockstyle"))
+		if err != nil || i < 0 || i >= len(s.Styles) {
+			return tr("web_screen_not_a_clock_style")
+		}
+		styleIdx = i
+		styleLog = s.Styles[i]
 	}
 	mode := r.PostFormValue("slideshow")
 	known := false
@@ -363,13 +776,15 @@ func saveScreen(r *http.Request) string {
 		}
 		fnt = f
 	}
-	sk := -1
-	if skinVals, sent := r.PostForm["skin"]; sent && len(s.Skins) > 0 && s.SkinNow != nil && s.ChooseSkin != nil {
-		v, err := strconv.Atoi(strings.TrimSpace(skinVals[0]))
-		if err != nil || v < 0 || v >= len(s.Skins) {
-			return tr("web_screen_not_a_skin")
-		}
-		if was, ok := r.PostForm["was_skin"]; !ok || strconv.Itoa(v) != strings.TrimSpace(was[0]) {
+	sk := ""
+	if skinVals, sent := r.PostForm["skin"]; sent && s.SkinNow != nil && s.ChooseSkin != nil {
+		// By name, from one reading of the list: the skin the page offered or none, never the one
+		// that has come to its place since.
+		v := skinVals[0]
+		if was, ok := r.PostForm["was_skin"]; !ok || v != was[0] {
+			if !slices.Contains(s.skinNames(), v) {
+				return tr("web_screen_not_a_skin")
+			}
 			sk = v
 		}
 	}
@@ -418,13 +833,17 @@ func saveScreen(r *http.Request) string {
 			}
 		}
 	}
-	if i != s.Current() {
-		s.Choose(i)
+	if byName {
+		if styleName != "" && styleName != s.StyleNow() {
+			s.ChooseStyle(styleName)
+		}
+	} else if styleIdx != s.Current() {
+		s.Choose(styleIdx)
 	}
 	if fnt >= 0 && fnt != s.FontNow() {
 		s.ChooseFont(fnt)
 	}
-	if sk >= 0 && sk != s.SkinNow() {
+	if sk != "" && sk != s.SkinNow() {
 		s.ChooseSkin(sk)
 	}
 	if tap >= 0 && tap != s.TapNow() {
@@ -487,7 +906,7 @@ func saveScreen(r *http.Request) string {
 		h.SetSlideshowWeather(r.PostFormValue("saverweather") == "yes")
 		h.SetSlideshowCountdown(r.PostFormValue("savercountdown") == "yes")
 	}
-	slog.Info("setup page: screen set", "clock style", strings.ToLower(s.Styles[i]), "slideshow", mode, "art", h.SlideshowArt())
+	slog.Info("setup page: screen set", "clock style", strings.ToLower(styleLog), "slideshow", mode, "art", h.SlideshowArt())
 	return ""
 }
 
@@ -510,4 +929,20 @@ func worldZones(typed string) ([]string, string) {
 		return nil, trf("web_screen_world_room_d", maxWorldPlaces)
 	}
 	return out, ""
+}
+
+// styleNames is the clock styles on offer now: StyleList's, or Styles where it is not set.
+func (s *ScreenChoices) styleNames() []string {
+	if s.StyleList != nil {
+		return s.StyleList()
+	}
+	return s.Styles
+}
+
+// skinNames is the skins on offer now: SkinList's, or Skins where it is not set.
+func (s *ScreenChoices) skinNames() []string {
+	if s.SkinList != nil {
+		return s.SkinList()
+	}
+	return s.Skins
 }

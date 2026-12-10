@@ -56,16 +56,35 @@ const (
 	BlockStepper  = "stepper"
 	BlockToggle   = "toggle"
 	BlockDots     = "dots"
+	BlockCanvas   = "canvas"
 )
 
 // BlockTypes is every block a scene may hold.
 var BlockTypes = []string{BlockColumn, BlockRow, BlockList, BlockCard, BlockText, BlockImage, BlockButton,
-	BlockChip, BlockProgress, BlockDivider, BlockSpacer, BlockStepper, BlockToggle, BlockDots}
+	BlockChip, BlockProgress, BlockDivider, BlockSpacer, BlockStepper, BlockToggle, BlockDots, BlockCanvas}
 
 // CardBlocks are the blocks a card over the clock may hold: words, a chip, a progress and one image,
 // arranged in rows and columns. Nothing in it scrolls or is a button: the card is a glance at the clock,
 // and the add-on's page is where it is used. Nor are page dots on it: a card has no pages to turn.
 var CardBlocks = []string{BlockColumn, BlockRow, BlockText, BlockChip, BlockProgress, BlockImage, BlockSpacer, BlockStepper, BlockToggle}
+
+// Card forms: how the card over the clock is drawn, the form scene.set may ask for it (SceneSet.Form).
+// With none it is the card it has always been, a box along the foot under the add-on's name. A version
+// whose add-on asks for one requires LevelCard1 in the catalog.
+const (
+	// FormLine is the card as one line by the clock: the add-on's mark at its start in place of its
+	// name, then what it holds, a few words and a picture in one row, with no box around it and as wide
+	// as that needs.
+	FormLine = "line"
+)
+
+// CardForms are the forms a card may ask for.
+var CardForms = []string{FormLine}
+
+// LineBlocks are the blocks a line card may hold: words and one picture, in one row or on their own.
+// Nothing on it is pressed but the whole line, which brings the add-on's page up: a line by the clock
+// is read from across a room, and a chip on it would be a target too small to aim at.
+var LineBlocks = []string{BlockRow, BlockText, BlockImage, BlockSpacer}
 
 // Text sizes, from the theme's fonts.
 const (
@@ -132,6 +151,8 @@ const (
 	// most a text block may have.
 	MaxLines     = 20
 	MaxCardLines = 3
+	// MaxLineDepth is how deeply a line card's blocks may nest: a row and what is in it.
+	MaxLineDepth = 2
 	// MaxWeight is the largest share of a row's or a column's room a child may ask for.
 	MaxWeight = 12
 	// MaxImages is how many images a page may hold, and a card one.
@@ -273,6 +294,14 @@ type Block struct {
 	// do not fit whole beside the way out (a long name, the Spot's round face), the daemon draws them
 	// instead as a row at the top of the page, as the add-on would have, and the page starts under it.
 	Bar []Block `json:"bar,omitempty"`
+
+	// Image, Font and Slots are a canvas block's (look1, look.go): only valid as the root of a home
+	// face (screen.face) or a full-screen page (screen.full). Image names a background put with
+	// image.put (drawn cover), Font picks one of the device's shipped fonts (LookFonts), and Slots
+	// place existing simple blocks in fractional screen boxes.
+	Image string `json:"image,omitempty"`
+	Font  string `json:"font,omitempty"`
+	Slots []Slot `json:"slots,omitempty"`
 }
 
 // Section is one part of a list: a heading, if it likes, a color from SectionColors for that heading,
@@ -301,6 +330,7 @@ var blockFields = map[string][]string{
 	BlockStepper:  {"label", "value", "min", "max", "step", "unit", "size"},
 	BlockToggle:   {"label", "on"},
 	BlockDots:     {"count", "value"},
+	BlockCanvas:   {"image", "font", "slots"},
 }
 
 // Pressable is whether a block of this type can be tapped, and so must have an id: a button and a chip,
@@ -346,8 +376,10 @@ var iconName = iconPattern
 // sceneCheck is one scene being checked: its target's limits, and what it has counted so far.
 type sceneCheck struct {
 	card   bool
+	line   bool // the card in FormLine
 	timer  func(string) bool
 	ids    map[string]bool
+	slotID string // direct canvas slot's id, so slot.id == slot.block.id is not flagged as duplicate
 	blocks int
 	images int
 }
@@ -364,10 +396,24 @@ func ValidTarget(on string) bool { return on == OnPage || on == OnCard }
 // timers, for a progress tied to one; nil leaves that to the daemon. A refusal is an *Error: too_large
 // for a limit, bad_request for anything else.
 func ValidScene(on string, root Block, timer func(string) bool) error {
+	return ValidSceneForm(on, "", root, timer)
+}
+
+// ValidSceneForm is ValidScene for a card drawn in form (CardForms; "" for none, the card as it has
+// always been): a line card (FormLine) holds only LineBlocks, one row deep, its words a line each in
+// the small or the body size. Only the card has a form.
+func ValidSceneForm(on, form string, root Block, timer func(string) bool) error {
 	if !ValidTarget(on) {
 		return badScene("a scene is shown on the %q or the %q", OnPage, OnCard)
 	}
-	c := &sceneCheck{card: on == OnCard, timer: timer, ids: map[string]bool{}}
+	switch {
+	case form == "":
+	case on != OnCard:
+		return badScene("only the card has a form, not the %s", on)
+	case !slices.Contains(CardForms, form):
+		return badScene("a card's form is %s, or none", strings.Join(CardForms, ", "))
+	}
+	c := &sceneCheck{card: on == OnCard, line: form == FormLine, timer: timer, ids: map[string]bool{}}
 	if err := c.block(&root, 1, ""); err != nil {
 		return err
 	}
@@ -386,6 +432,8 @@ func ValidScene(on string, root Block, timer func(string) bool) error {
 }
 
 func (c *sceneCheck) block(b *Block, depth int, parent string) error {
+	ownSlot := parent == BlockCanvas && b.ID != "" && b.ID == c.slotID
+	c.slotID = ""
 	what := "a " + b.Type
 	if b.Type == BlockImage {
 		what = "an image"
@@ -396,6 +444,9 @@ func (c *sceneCheck) block(b *Block, depth int, parent string) error {
 	maxDepth, maxBlocks := MaxSceneDepth, MaxBlocks
 	if c.card {
 		maxDepth, maxBlocks = MaxCardDepth, MaxCardBlocks
+	}
+	if c.line {
+		maxDepth = MaxLineDepth
 	}
 	if c.blocks++; c.blocks > maxBlocks {
 		return tooLarge("a %s holds at most %d blocks", c.target(), maxBlocks)
@@ -409,6 +460,10 @@ func (c *sceneCheck) block(b *Block, depth int, parent string) error {
 		return badScene("a block has no type")
 	case !ok:
 		return badScene("there is no block %q; there are %s", b.Type, strings.Join(BlockTypes, ", "))
+	case c.line && !slices.Contains(LineBlocks, b.Type):
+		return badScene("a line card holds only %s, not %s", strings.Join(LineBlocks, ", "), what)
+	case c.line && b.Type == BlockRow && depth > 1:
+		return badScene("a line card is one row: %s does not go inside it", what)
 	case c.card && !slices.Contains(CardBlocks, b.Type):
 		return badScene("a card over the clock holds only %s, not %s", strings.Join(CardBlocks, ", "), what)
 	}
@@ -421,7 +476,7 @@ func (c *sceneCheck) block(b *Block, depth int, parent string) error {
 		if !ValidName(b.ID) {
 			return badScene("the block id %q is not a name (lowercase letters, digits and underscores, starting with a letter)", b.ID)
 		}
-		if c.ids[b.ID] {
+		if !ownSlot && c.ids[b.ID] {
 			return badScene("the block id %s is given twice in one scene", b.ID)
 		}
 		c.ids[b.ID] = true
@@ -433,6 +488,11 @@ func (c *sceneCheck) block(b *Block, depth int, parent string) error {
 	}
 	if b.Weight < 0 || b.Weight > MaxWeight {
 		return badScene("%s's weight is from 1 to %d", what, MaxWeight)
+	}
+	if c.line && b.Weight != 0 {
+		// A share of the room would stretch the line across the card's whole width, and a line is as wide
+		// as what it holds.
+		return badScene("%s has a weight, which nothing on a line card has: the line is as wide as what it holds", what)
 	}
 	if b.Spacing != "" && !slices.Contains(Spacings, b.Spacing) {
 		return badScene("%s's spacing is one of %s", what, strings.Join(Spacings, ", "))
@@ -501,6 +561,12 @@ func (c *sceneCheck) block(b *Block, depth int, parent string) error {
 			return badScene("%s's size is one of %s", what, strings.Join(TextSizes, ", "))
 		case c.card && b.Size == SizeHuge:
 			return badScene("a card's words are at most %s", SizeTitle)
+		case c.line && b.Size != "" && b.Size != SizeSmall && b.Size != SizeBody:
+			return badScene("a line card's words are %s or %s", SizeSmall, SizeBody)
+		case c.line && strings.Contains(b.Text, "\n"):
+			return badScene("%s is one line on a line card, with no line break", what)
+		case c.line && b.MaxLines > 1:
+			return badScene("%s is one line on a line card, so max_lines is at most 1", what)
 		case b.Align != "" && !slices.Contains(Aligns, b.Align):
 			return badScene("%s's align is one of %s", what, strings.Join(Aligns, ", "))
 		case b.MaxLines < 0 || b.MaxLines > lines:
@@ -536,6 +602,8 @@ func (c *sceneCheck) block(b *Block, depth int, parent string) error {
 		case b.Timer != "" && c.timer != nil && !c.timer(b.Timer):
 			return badScene("%s names %q, which is not one of the add-on's timers", what, b.Timer)
 		}
+	case BlockCanvas:
+		return c.canvas(b, depth)
 	}
 	return nil
 }
@@ -705,11 +773,16 @@ func digitKeys(root *Block) error {
 				n++
 			}
 		}
-		if digitKeypad(barFirst(b.Bar, b.Children)) {
+		if digitKeypad(barFirst(b.Bar, b.Children)) || canvasDigitKeypad(b.Slots) {
 			return badScene("a scene may not have %d rows of three buttons or chips, %d or more of them digits or drawn like digits: that is a PIN pad, which is the device's own", MaxKeypadRows, MinKeypadDigits)
 		}
 		for i := range b.Children {
 			if err := walk(&b.Children[i]); err != nil {
+				return err
+			}
+		}
+		for i := range b.Slots {
+			if err := walk(&b.Slots[i].Block); err != nil {
 				return err
 			}
 		}
@@ -777,6 +850,48 @@ func digitKeypad(blocks []Block) bool {
 			rows++
 			digits += inRow
 		}
+	}
+	return rows >= MaxKeypadRows && digits >= MinKeypadDigits
+}
+
+// canvasDigitKeypad reports whether a canvas's slots form a keypad of digits: MaxKeypadRows or
+// more horizontal rows of three or more short-labeled button or chip keys (icon-only keys aside),
+// with MinKeypadDigits or more of those keys digit-like. A key joins a row when its center lies
+// within half the shorter key's height of the first key's center, so overlapping boxes or a tall
+// decoy key spanning rows cannot merge rows together, and extra keys in a row cannot hide a keypad.
+func canvasDigitKeypad(slots []Slot) bool {
+	var keys []Slot
+	for _, s := range slots {
+		b := &s.Block
+		if (b.Type == BlockButton || b.Type == BlockChip) && keyLabel(b.Label) {
+			keys = append(keys, s)
+		}
+	}
+	if len(keys) < MaxKeypadRows*3 {
+		return false
+	}
+	mid := func(s Slot) float64 { return s.Box[1] + s.Box[3]/2 }
+	slices.SortFunc(keys, func(a, b Slot) int {
+		if c := cmp.Compare(mid(a), mid(b)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Box[0], b.Box[0])
+	})
+	rows, digits := 0, 0
+	for i := 0; i < len(keys); {
+		j := i + 1
+		for j < len(keys) && mid(keys[j])-mid(keys[i]) <= min(keys[i].Box[3], keys[j].Box[3])/2 {
+			j++
+		}
+		if j-i >= 3 {
+			rows++
+			for _, k := range keys[i:j] {
+				if digitLike(k.Block.Label) {
+					digits++
+				}
+			}
+		}
+		i = j
 	}
 	return rows >= MaxKeypadRows && digits >= MinKeypadDigits
 }
@@ -1034,6 +1149,14 @@ func (b *Block) Find(id string) (*Block, bool) {
 			return f, true
 		}
 	}
+	for i := range b.Slots {
+		if b.Slots[i].ID == id {
+			return &b.Slots[i].Block, true
+		}
+		if f, ok := b.Slots[i].Block.Find(id); ok {
+			return f, true
+		}
+	}
 	for s := range b.Sections {
 		for i := range b.Sections[s].Items {
 			if f, ok := b.Sections[s].Items[i].Find(id); ok {
@@ -1060,6 +1183,14 @@ func (b Block) Clone() Block {
 			bar[i] = b.Bar[i].Clone()
 		}
 		b.Bar = bar
+	}
+	if b.Slots != nil {
+		slots := make([]Slot, len(b.Slots))
+		for i, s := range b.Slots {
+			s.Block = s.Block.Clone()
+			slots[i] = s
+		}
+		b.Slots = slots
 	}
 	if b.Sections != nil {
 		ss := make([]Section, len(b.Sections))
@@ -1115,6 +1246,11 @@ func (b *Block) isItem(id string) bool {
 			return true
 		}
 	}
+	for i := range b.Slots {
+		if b.Slots[i].Block.isItem(id) {
+			return true
+		}
+	}
 	for s := range b.Sections {
 		for i := range b.Sections[s].Items {
 			it := &b.Sections[s].Items[i]
@@ -1134,8 +1270,14 @@ func (b *Block) Images() []string {
 		if x.Name != "" && !slices.Contains(out, x.Name) {
 			out = append(out, x.Name)
 		}
+		if x.Image != "" && !slices.Contains(out, x.Image) {
+			out = append(out, x.Image)
+		}
 		for i := range x.Children {
 			walk(&x.Children[i])
+		}
+		for i := range x.Slots {
+			walk(&x.Slots[i].Block)
 		}
 		for s := range x.Sections {
 			for i := range x.Sections[s].Items {
@@ -1254,6 +1396,9 @@ func (b *Block) URLs() []string {
 		for i := range x.Children {
 			walk(&x.Children[i])
 		}
+		for i := range x.Slots {
+			walk(&x.Slots[i].Block)
+		}
 		for s := range x.Sections {
 			for i := range x.Sections[s].Items {
 				walk(&x.Sections[s].Items[i])
@@ -1274,6 +1419,9 @@ func (b *Block) Timers() []string {
 		}
 		for i := range x.Children {
 			walk(&x.Children[i])
+		}
+		for i := range x.Slots {
+			walk(&x.Slots[i].Block)
 		}
 		for s := range x.Sections {
 			for i := range x.Sections[s].Items {

@@ -56,6 +56,13 @@ type paint struct {
 
 	// glass holds what is behind a raindrop on the glass while it is drawn (weatherfx_glass.go).
 	glass []uint8
+	// onBackdrop is drawing the cards that sit on the backdrop, between frostBegin and frostEnd, and
+	// frostPix the backdrop's blur, which they show when the skin's cards are frosted (skin_frost.go).
+	onBackdrop bool
+	frostPix   []uint8
+	frostKept  *frostKept // the blur frostPix is, and the fills worked out over it
+	// kept is the skin pack cards drawn lately, to copy back rather than draw again (card_keep.go).
+	kept cardKeep
 
 	// marked is a mark in a color that means something drawn in the frame being drawn: the header's
 	// "microphone off" pill, Talk red while live. The Show takes the skin's filter off for that frame
@@ -75,11 +82,13 @@ type paint struct {
 
 	// The drawn dashboard's tiles where they were last drawn, and how far it can scroll; bigTiles is
 	// the Dashboard tiles setting asking for them larger, and nameBelow the Dashboard tile layout asking
-	// for the name under the badge, for the frame being drawn.
-	dashTiles   []dashTile
-	dashContent int
-	bigTiles    bool
-	nameBelow   bool
+	// for the name under the badge, for the frame being drawn. dashSlideshow holds the Show's active
+	// slideshow photo while drawing a dashboard whose skin asks for a slideshow background.
+	dashTiles     []dashTile
+	dashContent   int
+	bigTiles      bool
+	nameBelow     bool
+	dashSlideshow *image.RGBA
 
 	// The color sheet's parts and the sheet itself where they were last drawn, under zmu: empty while
 	// no sheet is up (color_sheet.go).
@@ -435,7 +444,8 @@ type zone struct {
 	opt  int
 
 	label string // a row's name, for the PIN pad when the row is behind the settings lock
-	value string // a row's value as drawn, for a held stepper to see whether its step changed it
+	value string // a row's value as drawn, for a held stepper to see whether its step changed it; an
+	// option's words as drawn, for a list that can change under the finger (the skins)
 }
 
 // pickerView is a list of choices open over the card: one is picked, or a tap elsewhere puts it away.
@@ -689,9 +699,10 @@ func (r *paint) picker(p pickerView, scroll int) int {
 		scroll = 0
 	}
 
-	r.roundShadow(card, r.cardRad(), r.sf(26), r.s(10), shadowAlpha()*1.2)
-	r.roundFill(card, r.cardRad(), surface(4), surface(3))
-	r.roundHighlight(card, r.cardRad())
+	crad := r.cardRadius(card, r.cardRad())
+	r.roundShadow(card, crad, r.sf(26), r.s(10), shadowAlpha()*1.2)
+	r.cardTwo(card, r.cardRad(), surface(4), surface(3))
+	r.roundHighlight(card, crad)
 	// The card before its choices go on, to clip a scrolled list back to its window after.
 	var under []uint8
 	if scrolls {
@@ -731,7 +742,7 @@ func (r *paint) picker(p pickerView, scroll int) int {
 		if scrolls {
 			zr = zr.Intersect(list)
 		}
-		r.addZone(zone{r: zr, kind: zoneOption, opt: i, label: p.title})
+		r.addZone(zone{r: zr, kind: zoneOption, opt: i, label: p.title, value: o})
 	}
 	if scrolls {
 		r.restore(under, image.Rect(card.Min.X, card.Min.Y-optH, card.Max.X, list.Min.Y))
@@ -1201,7 +1212,13 @@ func (r *paint) icon(c category, cx, cy int, col color.RGBA) {
 }
 
 // surface is the ground raised by level steps: lighter on a dark theme, darker on a light one.
+// When the skin pack in force gives a card color of its own, surface(3) returns it.
 func surface(level int) color.RGBA {
+	if level == 3 {
+		if p := skinPack(); p != nil && p.Colors.CardSet {
+			return rgb(p.Colors.Card)
+		}
+	}
 	if dark() {
 		return shift(walnut, 6*level)
 	}
@@ -1340,12 +1357,51 @@ func (r *paint) roundStroke(b image.Rectangle, rad, w float64, c color.RGBA) {
 }
 
 func (r *paint) roundStrokeF(x0, y0, x1, y1, rad, w float64, c color.RGBA) {
+	// Only the pixels near the edge can be covered by a stroke w wide inside it. Each row skips the
+	// middle stretch whose pixels are all deeper inside than w and a pixel and a half (strokeSkip),
+	// where the coverage below works out to nothing and the pixel is left alone anyway: the same
+	// pixels as working every one out, at the cost of the edge rather than of the whole card.
 	for y := int(y0) - 1; y <= int(y1)+1; y++ {
+		skipFrom, skipTo := strokeSkip(float64(y)+0.5, x0, y0, x1, y1, rad, w)
 		for x := int(x0) - 1; x <= int(x1)+1; x++ {
+			if x == skipFrom && skipTo >= skipFrom {
+				x = skipTo
+				continue
+			}
 			d := rrDist(float64(x)+0.5, float64(y)+0.5, x0, y0, x1, y1, rad)
 			r.blendAt(x, y, c, clamp01(0.5-(math.Abs(d+w/2)-w/2)))
 		}
 	}
+}
+
+// strokeSkip is the run of pixels x, skipFrom up to and including skipTo, on the row whose pixel
+// centers are at py, that lie deeper inside the rounded rectangle than w and a pixel and a half
+// (rrDist at most -(w+1.5)), so that a stroke w wide inside its edge covers none of them; skipFrom is
+// past skipTo when there is no such run. Where qy (rrDist's) is not positive, the distance is
+// max(qx, qy) - rad for any qx; where it is positive, only for qx not positive: so a pixel is that
+// deep when qx and qy are both at most rad - (w+1.5), and one of them is not positive.
+func strokeSkip(py, x0, y0, x1, y1, rad, w float64) (skipFrom, skipTo int) {
+	if w < 0 || math.IsNaN(w) || math.IsNaN(rad) {
+		return 1, 0
+	}
+	limit := rad - (w + 1.5)
+	qy := math.Abs(py-(y0+y1)/2) - ((y1-y0)/2 - rad)
+	if qy > limit {
+		return 1, 0
+	}
+	lx := limit
+	if qy > 0 {
+		lx = min(limit, 0)
+	}
+	// qx at most lx: |px - cx| at most m.
+	m := (x1-x0)/2 - rad + lx
+	if !(m >= 0) { // NaN too
+		return 1, 0
+	}
+	cx := (x0 + x1) / 2
+	// px = x + 0.5 within [cx-m, cx+m]; a whole pixel short at each end, so rounding cannot take in
+	// one that is covered.
+	return int(math.Ceil(cx-m-0.5)) + 1, int(math.Floor(cx+m-0.5)) - 1
 }
 
 // roundHighlight is the light catching a raised surface's top edge.
@@ -1377,11 +1433,23 @@ func (r *paint) roundShadowIn(b image.Rectangle, rad, blur float64, dy int, alph
 	covered := b.Inset(int(rad) + 2)
 	area := image.Rect(b.Min.X-pad, b.Min.Y+dy-pad, b.Max.X+pad, b.Max.Y+dy+pad).Intersect(clip)
 	for y := area.Min.Y; y < area.Max.Y; y++ {
+		// Along the straight stretch of the row the distance is the row's alone (shadowFlat): it is
+		// worked out once, by rrDist at the stretch's first pixel, rather than at every pixel of it.
+		flatFrom, flatTo := shadowFlat(float64(y)+0.5, x0, y0, x1, y1, rad)
+		flatD := 0.0
+		if flatFrom <= flatTo {
+			flatD = rrDist(float64(flatFrom)+0.5, float64(y)+0.5, x0, y0, x1, y1, rad)
+		}
 		for x := area.Min.X; x < area.Max.X; x++ {
 			if y >= covered.Min.Y && y < covered.Max.Y && x == covered.Min.X {
 				x = covered.Max.X // jump the covered middle of the row
 			}
-			d := rrDist(float64(x)+0.5, float64(y)+0.5, x0, y0, x1, y1, rad)
+			var d float64
+			if x >= flatFrom && x <= flatTo {
+				d = flatD
+			} else {
+				d = rrDist(float64(x)+0.5, float64(y)+0.5, x0, y0, x1, y1, rad)
+			}
 			f := 1 - clamp01((d+blur*0.3)/(blur*1.3))
 			a := alpha * f * f
 			if mask != nil {
@@ -1390,6 +1458,24 @@ func (r *paint) roundShadowIn(b image.Rectangle, rad, blur float64, dy int, alph
 			r.blendAt(x, y, black, a)
 		}
 	}
+}
+
+// shadowFlat is the run of pixels x, flatFrom up to and including flatTo, on the row whose pixel
+// centers are at py, where rrDist is the same for every pixel: where qx is at most qy and at most 0,
+// ox is 0 and max(qx, qy) is qy, so rrDist works out the very same expression on the row's qy at every
+// x. A pixel short at each end, so a rounding of qx at the edge of the run cannot take in one where it
+// is not. flatFrom is past flatTo when the row has no such run.
+func shadowFlat(py, x0, y0, x1, y1, rad float64) (flatFrom, flatTo int) {
+	if math.IsNaN(rad) {
+		return 1, 0
+	}
+	qy := math.Abs(py-(y0+y1)/2) - ((y1-y0)/2 - rad)
+	m := (x1-x0)/2 - rad + min(qy, 0) - 1
+	if m < 0 || math.IsNaN(m) {
+		return 1, 0
+	}
+	cx := (x0 + x1) / 2
+	return int(math.Ceil(cx-m-0.5)) + 1, int(math.Floor(cx+m-0.5)) - 1
 }
 
 // rule is a thin horizontal line in the rules color.

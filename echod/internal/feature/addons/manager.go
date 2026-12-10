@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addons/catalog"
@@ -173,7 +174,7 @@ type APIGrant struct {
 func (g APIGrant) Capabilities() []string {
 	var out []string
 	for _, c := range g.Man.Capabilities {
-		if c == addonapi.CapScreenHold && layout.Skylight() {
+		if c == addonapi.CapScreenHold && noVolumeKeys() {
 			continue
 		}
 		if slices.Contains(g.Agreed.Capabilities, c) {
@@ -183,10 +184,16 @@ func (g APIGrant) Capabilities() []string {
 	return out
 }
 
+// noVolumeKeys is whether this device cannot release a held screen from its buttons: the Skylight
+// Calendar 15, whatever its kernel reports. Its two volume keys are adc-keys on one ADC channel (a
+// resistor ladder), and Linux adc-keys reports only the key nearest the voltage read, so both are never
+// down together. The Shows all have both; a variable for tests.
+var noVolumeKeys = layout.Skylight
+
 // capProblem reports why caps cannot be granted on this device, or "" when every capability is supported.
 func (m *Manager) capProblem(caps []string) string {
-	if (layout.Skylight() || m.device().Board == "skylight") && slices.Contains(caps, addonapi.CapScreenHold) {
-		return "holds the screen, and the Skylight Calendar 15 has no volume buttons to release it"
+	if d := m.device(); (d.NoVolumeKeys || d.Board == "skylight") && slices.Contains(caps, addonapi.CapScreenHold) {
+		return "holds the screen, and this device's volume buttons cannot release it"
 	}
 	return ""
 }
@@ -258,6 +265,7 @@ type Manager struct {
 	addons  map[string]*addon
 	busy    *job
 	lastJob string // how the last install, update or removal ended, when it did not go through
+	loaded  atomic.Bool
 }
 
 func newManager(root string, c clock, run func(string, ...string) error) *Manager {
@@ -275,7 +283,8 @@ func newManager(root string, c clock, run func(string, ...string) error) *Manage
 
 // thisDevice is what catalog entries are checked against.
 func thisDevice() catalog.Device {
-	return catalog.Device{Family: family, Board: layout.Board, Running: layout.Version, Arch: runtime.GOARCH}
+	return catalog.Device{Family: family, Board: layout.Board, Running: layout.Version, Arch: runtime.GOARCH,
+		NoVolumeKeys: noVolumeKeys()}
 }
 
 func (m *Manager) dir(id string) string { return filepath.Join(m.root, id) }
@@ -313,7 +322,18 @@ func (m *Manager) load() {
 		m.addons[a.rec.ID] = a
 		m.mu.Unlock()
 	}
+	m.loaded.Store(true)
+	m.mu.Lock()
+	api := m.api
+	m.mu.Unlock()
+	if l, ok := api.(interface{ Loaded() }); ok {
+		l.Loaded()
+	}
 }
+
+// Loaded is whether the supervisor has finished reading installed add-ons from disk. Before it is
+// true, callers must not treat a missing add-on (such as a saved add-on home face) as removed.
+func (m *Manager) Loaded() bool { return m.loaded.Load() }
 
 // modes gives an add-on's folders what they need for its user to run it and nothing more: the folder
 // and bin/ searchable by anyone and root's, its extra files readable and not writable, state/ its

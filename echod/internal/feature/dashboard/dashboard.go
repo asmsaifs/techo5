@@ -12,6 +12,7 @@ package dashboard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strconv"
@@ -55,8 +56,8 @@ type Feature struct {
 	// Changed fires when there is something new to draw; listeners must not block.
 	Changed hook.Hook[struct{}]
 
-	// Asked fires when Home Assistant asks for the dashboard: true to put it up (dashboard_show),
-	// false to take it down (dashboard_hide). The screen does the rest.
+	// Asked fires when Home Assistant asks for the dashboard: true to put it up (dashboard_show or
+	// dashboard_show_view), false to take it down (dashboard_hide). The screen does the rest.
 	Asked hook.Hook[bool]
 
 	mode     *esphome.Select
@@ -85,6 +86,16 @@ type Feature struct {
 	navTo string
 	// recent is the last few pictures the drawn page showed, kept between its views.
 	recent recent
+
+	// tempActive, tempMode, tempPath and tempPathSet hold a one-shot view opened by
+	// dashboard_show_view with a mode or path argument, without writing the saved config (#931).
+	// While tempActive is true, tempMode (when not DashboardOff) replaces the saved mode and
+	// tempPath (when tempPathSet is true, including "" for the default view) replaces the saved
+	// path until the view is left, replaced, hidden, or a dashboard setting changes.
+	tempActive  bool
+	tempMode    config.DashboardMode
+	tempPath    string
+	tempPathSet bool
 
 	// When the page last asked for each: a session nobody has asked for in a while is closed, however
 	// the page went away - a turn, the screen going dark, the night.
@@ -527,6 +538,9 @@ func (f *Feature) setMode(m config.DashboardMode) config.DashboardMode {
 		default:
 		}
 	}
+	f.mu.Lock()
+	f.tempActive, f.tempMode, f.tempPath, f.tempPathSet = false, config.DashboardOff, "", false
+	f.mu.Unlock()
 	f.Close()
 	f.CloseDrawn()
 	f.Changed.Emit(struct{}{})
@@ -592,6 +606,121 @@ func (f *Feature) Idle() bool {
 	return config.Get().Dashboard.Idle && f.Mode() != config.DashboardOff
 }
 
+// ActiveMode is the mode currently shown on the screen: the temporary mode opened by
+// dashboard_show_view while one is up, or the saved Dashboard setting otherwise (#931).
+func (f *Feature) ActiveMode() config.DashboardMode {
+	f.mu.Lock()
+	active, tm := f.tempActive, f.tempMode
+	f.mu.Unlock()
+	if active && tm != config.DashboardOff {
+		return modeOf(tm)
+	}
+	return f.Mode()
+}
+
+// ActivePath is the dashboard path currently shown: the temporary path from dashboard_show_view (or a
+// navigate tap made inside a temporary drawn view) while one is up, or the saved path otherwise (#931).
+func (f *Feature) ActivePath() string {
+	f.mu.Lock()
+	active, tp, tpSet := f.tempActive, f.tempPath, f.tempPathSet
+	f.mu.Unlock()
+	if active && tpSet {
+		return tp
+	}
+	return config.Get().Dashboard.Path
+}
+
+// Secondary reports whether a view opened by dashboard_show_view is up in a different mode from the
+// saved setting (#931). Leaving a secondary view returns to the saved mode's dashboard rather than going
+// straight to the clock; when the saved mode is Off there is no saved dashboard to return to, so it
+// is not secondary.
+func (f *Feature) Secondary() bool {
+	f.mu.Lock()
+	active, tm := f.tempActive, f.tempMode
+	f.mu.Unlock()
+	if !active || tm == config.DashboardOff {
+		return false
+	}
+	saved := f.Mode()
+	return saved != config.DashboardOff && modeOf(tm) != saved
+}
+
+// ClearOverride ends any temporary view opened by dashboard_show_view and closes its renderer so only
+// one renderer is ever open and the saved mode's state comes back cleanly (#931). It reports whether a
+// temporary view was active.
+func (f *Feature) ClearOverride() bool {
+	f.mu.Lock()
+	was := f.tempActive
+	f.tempActive, f.tempMode, f.tempPath, f.tempPathSet = false, config.DashboardOff, "", false
+	f.mu.Unlock()
+	if was {
+		f.Close()
+		f.CloseDrawn()
+		f.Changed.Emit(struct{}{})
+	}
+	return was
+}
+
+// Show handles dashboard_show (empty path and mode) and dashboard_show_view (#931). With mode empty
+// it uses the saved Dashboard setting and refuses when Off. With mode set ("drawn", "streamed" or
+// "tessera"), it opens path in that mode without changing the saved setting or writing to flash. Modes
+// this device does not offer (Modes) and streamed mode without a dashcast server are refused without
+// touching what is currently showing.
+func (f *Feature) Show(path, mode string) error {
+	rawMode := strings.ToLower(strings.TrimSpace(mode))
+	reqPath := navPath(path)
+
+	if rawMode == "" {
+		if f.Mode() == config.DashboardOff {
+			return errors.New("the dashboard is off: choose how it is shown in the Dashboard setting first")
+		}
+		f.mu.Lock()
+		hadTemp, wasPath, wasPathSet := f.tempActive, f.tempPath, f.tempPathSet
+		if reqPath == "" {
+			f.tempActive, f.tempMode, f.tempPath, f.tempPathSet = false, config.DashboardOff, "", false
+		} else {
+			f.tempActive, f.tempMode, f.tempPath, f.tempPathSet = true, config.DashboardOff, reqPath, true
+		}
+		f.mu.Unlock()
+		if hadTemp || (reqPath != "" && (!wasPathSet || reqPath != wasPath)) {
+			f.Close()
+			f.CloseDrawn()
+		}
+		slog.Info("dashboard: shown by Home Assistant", "path", reqPath)
+		f.Asked.Emit(true)
+		return nil
+	}
+
+	m := config.DashboardMode(rawMode)
+	if !slices.Contains(config.DashboardModes(), m) {
+		return fmt.Errorf("unknown dashboard mode %q: choose drawn, streamed or tessera", rawMode)
+	}
+	if !slices.Contains(Modes(), m) {
+		return fmt.Errorf("this device does not support the %s dashboard mode", rawMode)
+	}
+	if m == config.DashboardStreamed && config.Get().Dashboard.Server == "" {
+		return errors.New("streaming needs a dashcast server: set one with the dashboard_server action")
+	}
+
+	// Set the temporary state before closing so a frame in between cannot reopen the old mode's
+	// renderer (#931).
+	f.mu.Lock()
+	f.tempActive, f.tempMode, f.tempPath, f.tempPathSet = true, m, reqPath, reqPath != ""
+	f.mu.Unlock()
+	f.Close()
+	f.CloseDrawn()
+	slog.Info("dashboard: shown by Home Assistant", "mode", m, "path", reqPath)
+	f.Asked.Emit(true)
+	return nil
+}
+
+// Hide handles the dashboard_hide action, ending any temporary view and returning to the clock (#931).
+func (f *Feature) Hide() {
+	f.ClearOverride()
+	slog.Info("dashboard: hidden by Home Assistant")
+	f.Asked.Emit(false)
+}
+
 func (f *Feature) Actions() []*esphome.Action {
 	return []*esphome.Action{
 		{
@@ -627,16 +756,26 @@ func (f *Feature) Actions() []*esphome.Action {
 			},
 		},
 		{
-			// The dashboard up, as a swipe in from the left puts it up, until dashboard_hide or a
-			// finger takes it away: an automation that put it up says when it goes.
+			// The saved dashboard up, as a swipe in from the left puts it up, until dashboard_hide or
+			// a finger takes it away: an automation that put it up says when it goes. Kept without
+			// arguments because Home Assistant treats every ESPHome action argument as required; see
+			// dashboard_show_view for choosing a path or mode.
 			Name: "dashboard_show",
 			Run: func(esphome.Call) (any, error) {
-				if f.Mode() == config.DashboardOff {
-					return nil, errors.New("the dashboard is off: choose how it is shown in the Dashboard setting first")
-				}
-				slog.Info("dashboard: shown by Home Assistant")
-				f.Asked.Emit(true)
-				return nil, nil
+				return nil, f.Show("", "")
+			},
+		},
+		{
+			// Open one dashboard view in a chosen mode without changing the saved Dashboard setting or
+			// path (#931). Empty path or mode falls back to the saved setting. Separate from
+			// dashboard_show so automations calling dashboard_show with no data keep working.
+			Name: "dashboard_show_view",
+			Args: []esphome.Arg{
+				{Name: "path", Type: esphome.ArgString},
+				{Name: "mode", Type: esphome.ArgString},
+			},
+			Run: func(c esphome.Call) (any, error) {
+				return nil, f.Show(c.String("path"), c.String("mode"))
 			},
 		},
 		{
@@ -644,8 +783,7 @@ func (f *Feature) Actions() []*esphome.Action {
 			// a while, as it does when the dashboard is swiped away.
 			Name: "dashboard_hide",
 			Run: func(esphome.Call) (any, error) {
-				slog.Info("dashboard: hidden by Home Assistant")
-				f.Asked.Emit(false)
+				f.Hide()
 				return nil, nil
 			},
 		},

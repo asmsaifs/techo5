@@ -72,6 +72,9 @@ type scene struct {
 	// linkDown is what the device has lost, for the header to say: its Wi-Fi or Home Assistant
 	// (link_status.go). Empty while it has both.
 	linkDown string
+	// addonListening is an add-on receiving room audio right now (mic1, addon_mic.go), shown as a
+	// small mark in the header's pill whenever the microphones are not muted.
+	addonListening bool
 
 	// glance is the glance strip's chips (feature/home/glance.go), drawn at the foot of the clock page.
 	glance []home.Chip
@@ -208,9 +211,11 @@ type scene struct {
 	// showDeck is the deck page, deck what it shows (render_deck.go).
 	showDeck bool
 	custom   customView // a custom screen, when custom.name is set (custom_screens.go)
-	// addonPage is an add-on's page, when one is up and nothing more pressing is; addonCard the newest
+	// addonPage is an add-on's page, when one is up and nothing more pressing is; addonFace is an
+	// add-on's page drawn in the clock's place as the home screen (face1); addonCard the newest
 	// add-on's card over the clock or the night clock (addon_screen.go).
 	addonPage *addonPageView
+	addonFace *addonFaceView
 	addonCard *addonCardView
 	deck      deckView
 
@@ -286,6 +291,10 @@ type scene struct {
 	slideshowClockAt string
 	// slideshowCaptions are when and where the screensaver's photos were taken, to write over them.
 	slideshowCaptions []home.PhotoCaption
+	// slideshowCollageTitle is the "On this day · 2018 · 2015" strip for a memories collage.
+	slideshowCollageTitle string
+	// photoHide is the long-press hide sheet over a slideshow photo (photo_hide.go).
+	photoHide *photoHideView
 	// saverWeather puts the weather with the screensaver's clock (#502).
 	saverWeather bool
 	// saverCountdown draws how much of the photo's time has gone, saverDone of it (#656).
@@ -396,6 +405,11 @@ type scene struct {
 // renderer draws scenes onto one canvas. Faces are made once: parsing a font is cheap, but
 // building a face at each size is not something to do per frame.
 type renderer struct {
+	// under is the page kept under the drawer (under_drawer.go), underDimmed whether the frame under
+	// way has it put back dimmed already, and drawerUnder the drawer's copy of the frame before its rows.
+	under       underKept
+	underDimmed bool
+	drawerUnder []byte
 	// sheetFrames counts the settings screens drawn, under zmu, for a held stepper to tell a frame
 	// drawn since its step from one that was under way already (zoneFrameAt). The Show's alone: the
 	// Spot's settings have no held stepper.
@@ -436,6 +450,9 @@ type renderer struct {
 	// cornered is whether the day style in hand is drawn small in a corner at the foot (Clock
 	// position), for the frame in hand.
 	cornered bool
+	// footTop is the top of the clock drawn at the foot in the frame in hand that keeps its place there
+	// (the compact clock, a style's small version), for a line card to sit just above it; 0 for none.
+	footTop int
 	// lcarsDrawn is whether LCARS's frame, its top bar included, was drawn in the frame in hand: only
 	// around the home clock (lcarsFrame).
 	lcarsDrawn bool
@@ -476,6 +493,16 @@ type renderer struct {
 	// artDrawn is weather moving over the art in the frame last drawn, which wants the next one soon.
 	washed   washedArt
 	artDrawn bool
+
+	// skyLast is a frame whose rain or snow over the weather art goes on last, over the page (skyOver);
+	// skyKept is the frame last drawn having kept in skyUnder what it was before the sky went on, so
+	// the frames between that only move the sky lay it again over that, and draw nothing else.
+	skyLast  bool
+	skyKept  bool
+	skyUnder *image.RGBA
+	// plainDrawn is the frame last drawn having been the clock page itself, not a page drawn instead of
+	// it (the sign-in page, a QR scan, a camera test): only such a frame is kept by its key.
+	plainDrawn bool
 
 	// c64Drawn is the Commodore 64 skins' screen in the frame last drawn, whose cursor blinks
 	// (skin_c64.go); c64Faces are its pixel font at the sizes it has drawn in.
@@ -723,6 +750,11 @@ func (r *renderer) useFont() {
 // draw composes a whole frame. Everything is repainted: the canvas is small and a full paint is
 // simpler than tracking what changed.
 func (r *renderer) draw(s scene) {
+	if !s.showDrawer {
+		// What the drawer keeps (under_drawer.go, its copy of the frame) is let go with it, whichever
+		// page comes up after.
+		r.under, r.drawerUnder = underKept{}, nil
+	}
 	// Published at the very end, after every overlay: cleared here, it left the list without its
 	// fingers for as long as each frame took to draw. A finger coming down asks for a frame (the press,
 	// press.go), and a tap lifts before a slow page (the Dashboard style on a Fire tablet) is done, so
@@ -748,6 +780,8 @@ func (r *renderer) draw(s scene) {
 	r.customKept = r.keptCustom(s)
 	defer r.streamingDot(s)  // over everything, the update overlay included: deferred first, drawn last
 	defer r.updateOverlay(s) // Draw update overlay at the end of frame using defer
+	r.skyLast, r.skyKept, r.plainDrawn = false, false, false
+	defer r.skyOver(s) // the weather art's rain or snow, over the page but under those two
 
 	// Where an add-on's page or card was is nothing to tap once something else is drawn there.
 	r.addonClear(s)
@@ -769,6 +803,7 @@ func (r *renderer) draw(s scene) {
 	// A video is over everything it is not covered by (video.go decides which), the night clock
 	// included, and has no header: the picture is the screen.
 	if s.showVideo {
+		r.addonForgetFace(&r.addon, true)
 		r.videoOver = r.videoPage(s)
 		return
 	}
@@ -789,6 +824,14 @@ func (r *renderer) draw(s scene) {
 		}
 	}
 	defer r.turnCue(s)
+	// Clear faceAt whenever this frame does not actually draw the home face (e.g. an early return,
+	// Now Playing, or a big timer), while preserving it across rainbowKept above.
+	faceDrawn := false
+	defer func() {
+		if !faceDrawn {
+			r.addonForgetFace(&r.addon, true)
+		}
+	}()
 	r.artDrawn, r.c64Drawn = false, false
 	r.weatherRight, r.weatherDrawn = false, false
 	r.setWeatherAt(image.Rectangle{})
@@ -866,6 +909,13 @@ func (r *renderer) draw(s scene) {
 		}
 		return
 	}
+	if s.qrscan != nil {
+		r.qrScanPage(s)
+		if s.showVolume {
+			r.volumeBar(s)
+		}
+		return
+	}
 	if s.showWifi {
 		r.wifiPage(s)
 		if s.showVolume {
@@ -907,13 +957,6 @@ func (r *renderer) draw(s scene) {
 		}
 	}()
 
-	if s.qrscan != nil {
-		r.qrScanPage(s)
-		if s.showVolume {
-			r.volumeBar(s)
-		}
-		return
-	}
 	if s.camtest != nil {
 		r.cameraTestPage(s)
 		if s.showVolume {
@@ -1004,7 +1047,12 @@ func (r *renderer) draw(s scene) {
 		return
 	}
 	if s.showDash {
-		r.dashboardPage(s)
+		if s.showDrawer {
+			// Off before the page, as over the clock: a tile pressed under the drawer would be drawn
+			// pressed, and kept so for as long as the page is (under_drawer.go).
+			r.press.on = false
+		}
+		r.underDrawer(s, func() { r.dashboardPage(s) })
 		if s.showDrawer {
 			// Over the dashboard as over the clock: the page stays behind it.
 			r.press.on = false
@@ -1043,67 +1091,98 @@ func (r *renderer) draw(s scene) {
 		// it covers (drawer takes the press back).
 		r.press.on = false
 	}
-	var behind *image.RGBA // the photo behind the idle page, when it has one
-	clock := false         // the clock's own page, whose places to tap show a press (pressClock)
-	switch s.phase {
-	case "listening":
-		r.status(s, tr("ui_listening_turn"), true)
-	case "thinking":
-		r.status(s, tr("ui_thinking_turn"), true)
-		r.words(s.heard, "", 0, r.s(200))
-	case "replying", "lingering":
-		r.cornerClock(s)
-		if line := failedLine(s.failed); line != "" {
-			r.wordsIn(s.heard, line, 1, r.s(70), amber)
-		} else {
-			r.words(s.heard, s.reply, s.said, r.s(70))
-		}
-	default:
-		if s.sunrise > 0 {
-			// The light before an alarm takes the whole screen: the panel is the lamp in the room, and
-			// a screen filled with warm color is worth more than the backlight on its own.
-			r.sunrisePage(s, s.sunrise, s.sunriseFace)
-		} else if s.slideshowScreensaver != nil {
-			// Over a photo, captions and all, a light theme draws as a dark one would (onPhoto).
-			onPhoto(func() { r.slideshowScreensaverPage(s) })
-		} else if s.nowPlaying {
-			r.nowPlaying(s)
-			if s.showDrawer || s.appsPop {
-				// What slides in over the page takes the fingers there: its bar is not one to seek on.
-				r.seekBars.begin()
-			}
-		} else {
-			// walnut is read inside, so the patches are made of the palette onPhoto puts in force.
-			page := func() { r.readableOver(behind, walnut, slideshowWash, func() { r.bigClock(s) }) }
-			if s.slideshow != nil {
-				behind = s.slideshow
-				onPhoto(func() {
-					r.slideshowBackground(s.slideshow)
-					r.artWeather(s)
-					page()
-				})
+	r.underDrawer(s, func() {
+		var behind *image.RGBA // the photo behind the idle page, when it has one
+		clock := false         // the clock's own page, whose places to tap show a press (pressClock)
+		switch s.phase {
+		case "listening":
+			r.status(s, tr("ui_listening_turn"), true)
+		case "thinking":
+			r.status(s, tr("ui_thinking_turn"), true)
+			r.words(s.heard, "", 0, r.s(200))
+		case "replying", "lingering":
+			r.cornerClock(s)
+			if line := failedLine(s.failed); line != "" {
+				r.wordsIn(s.heard, line, 1, r.s(70), amber)
 			} else {
-				page()
+				r.words(s.heard, s.reply, s.said, r.s(70))
 			}
-			if s.callButton {
-				r.callButtonDraw()
+		default:
+			if s.sunrise > 0 {
+				// The light before an alarm takes the whole screen: the panel is the lamp in the room, and
+				// a screen filled with warm color is worth more than the backlight on its own.
+				r.sunrisePage(s, s.sunrise, s.sunriseFace)
+			} else if s.slideshowScreensaver != nil {
+				// Over a photo, captions and all, a light theme draws as a dark one would (onPhoto).
+				onPhoto(func() { r.slideshowScreensaverPage(s) })
+			} else if s.nowPlaying {
+				r.nowPlaying(s)
+				if s.showDrawer || s.appsPop {
+					// What slides in over the page takes the fingers there: its bar is not one to seek on.
+					r.seekBars.begin()
+				}
+			} else if s.addonFace != nil && !(timerStyle() == timerBig && len(runningTimers(s)) > 0) {
+				r.addonFace(s)
+				faceDrawn = true
+				r.addonCard(s)
+				r.alertBadge(s)
+				r.timerCorner(s, timerStyle() == timerCorner)
+				if timersAtFoot(s) {
+					bottom := r.h - r.s(50)
+					if s.strip {
+						bottom = r.stripRect().Min.Y - r.s(14)
+					}
+					if top := r.addonCardTop(s); top > 0 {
+						bottom = min(bottom, top-r.s(14))
+					}
+					r.timersFoot(s, bottom-r.s(16))
+				}
+			} else {
+				// walnut is read inside, so the patches are made of the palette onPhoto puts in force.
+				page := func() { r.readableOver(behind, walnut, slideshowWash, func() { r.bigClock(s) }) }
+				if s.slideshow != nil {
+					behind = s.slideshow
+					onPhoto(func() {
+						r.slideshowBackground(s.slideshow)
+						r.collageTitleStrip(s)
+						// Rain or snow goes over the page, as it is done (skyOver); the rest of the art's
+						// weather under it, as it always was; a calm sky or a photo has nothing moving,
+						// and nothing to keep the frame for.
+						r.skyLast = skyFront(s)
+						if skyBehind(s) {
+							r.artWeather(s)
+						}
+						page()
+					})
+				} else {
+					page()
+				}
+				if s.callButton {
+					r.callButtonDraw()
+				}
+				clock = true
+				r.plainDrawn = true
 			}
-			clock = true
 		}
-	}
-	// The footer's words sit on the photo too, when there is one.
-	if behind != nil {
-		onPhoto(func() { r.readableOver(behind, walnut, slideshowWash, func() { r.footer(s) }) })
-	} else {
-		r.footer(s)
-	}
-	if clock {
-		r.pressClock(s)
-		r.addonCard(s)
-	}
-	if s.strip && s.phase == "idle" && s.sunrise == 0 {
-		r.musicStrip(s)
-	}
+		// The footer's words sit on the photo too, when there is one. An add-on home face owns the
+		// whole screen, so only the missed-call/missed-alarm line is drawn over it.
+		if !faceDrawn {
+			if behind != nil {
+				onPhoto(func() { r.readableOver(behind, walnut, slideshowWash, func() { r.footer(s) }) })
+			} else {
+				r.footer(s)
+			}
+		} else if s.missed != "" {
+			r.text(r.tiny, s.missed, r.margin, r.h-r.s(24), amber)
+		}
+		if clock {
+			r.pressClock(s)
+			r.addonCard(s)
+		}
+		if s.strip && s.phase == "idle" && s.sunrise == 0 {
+			r.musicStrip(s)
+		}
+	})
 	if s.showDrawer {
 		r.drawer(s)
 	}
@@ -1112,6 +1191,10 @@ func (r *renderer) draw(s scene) {
 	}
 	if s.volSlider.open {
 		r.volumeSlider(s)
+	}
+	if s.photoHide != nil {
+		r.plainDrawn = false
+		r.photoHideSheet(s.photoHide)
 	}
 	if s.showVolume {
 		r.volumeBar(s)
@@ -1152,6 +1235,20 @@ func (r *renderer) timeAndDate(now time.Time, base int, dateSuffix string) image
 	return r.timeAndDateAt(now, base, dateSuffix, 0, 0, false, 0)
 }
 
+// cornerLift is, for the compact clock in a Show 8's corner (show8Corner), the gap from its time's
+// baseline to its date's, and how much higher its time stands than the Show 5's at the same base. The
+// gap follows the text size as the faces do (up to 125%, as the time does), so the date stays close
+// under the time at 70% too. The date's line is lower and taller: the time goes up by as much, so the
+// date's foot keeps the margin it had.
+func (r *renderer) cornerLift() (gap, lift int) {
+	pct := r.textSize
+	if pct <= 0 {
+		pct = 100
+	}
+	gap = r.s(64) * min(pct, headlineMost) / 100
+	return gap, gap - r.s(48) + r.s(10)
+}
+
 // timeAndDateAt is timeAndDate lined up across as align says: -1 against left (a left edge), 0
 // centered, 1 against the right margin. Off center it is the compact clock, for a corner: the time at
 // the size of the weather's reading, the date close under it. Centered, it is the digits that are in
@@ -1163,17 +1260,9 @@ func (r *renderer) timeAndDateAt(now time.Time, base int, dateSuffix string, ali
 	if compact {
 		clock, ampmFace, dateGap = r.big, r.small, r.s(48)
 		if r.show8Corner {
-			// The gap follows the text size as the faces do (up to 125%, as the time does), so the date
-			// stays close under the time at 70% too.
-			pct := r.textSize
-			if pct <= 0 {
-				pct = 100
-			}
-			gap := r.s(64) * min(pct, headlineMost) / 100
+			gap, lift := r.cornerLift()
 			clock, ampmFace, dateFace, dateGap, dateRoom = r.cornerTime, r.cornerWords, r.cornerWords, gap, r.w*64/100
-			// The date's line is lower and taller: the time goes up by as much, so the date's foot keeps
-			// the margin it had.
-			base -= gap - r.s(48) + r.s(10)
+			base -= lift
 		}
 	}
 	hour := clockHM(now)
@@ -1271,6 +1360,7 @@ func (r *renderer) clockLeft(hw, gap, aw int) int {
 // timers. With timers the clock moves up to make room. The next alarm, when it is within a day, follows
 // the date.
 func (r *renderer) bigClock(s scene) {
+	r.footTop = 0
 	defer r.styleNameTag(s)
 	defer r.lcarsFrame()
 	bigTimer := timerStyle() == timerBig && len(runningTimers(s)) > 0
@@ -1288,8 +1378,9 @@ func (r *renderer) bigClock(s scene) {
 		return
 	}
 	defer r.timerCorner(s, timerStyle() == timerCorner)
-	// The Sun without sunrise and sunset yet is the classic face, drawn as the classic face is.
-	if style := s.style.style(); style != styleClassic && !(style == styleSun && !s.style.sunOK) {
+	// The Sun without sunrise and sunset yet is the classic face, drawn as the classic face is. An
+	// add-on face whose add-on is not running or has no scene yet falls back to the classic face too.
+	if style := s.style.style(); style != styleClassic && !isAddonFace(style) && !(style == styleSun && !s.style.sunOK) {
 		r.styledClock(s, style)
 		return
 	}
@@ -1362,6 +1453,16 @@ func (r *renderer) bigClock(s scene) {
 		left = r.callButtonRect().Max.X + r.s(24)
 	}
 	r.show8Corner = foot && align != 0 && show8Clock()
+	if foot {
+		// The compact clock's top, for a line card above it: on a Show 8's corner its larger time, which
+		// stands higher (cornerLift).
+		face, top := r.big, base
+		if r.show8Corner {
+			_, lift := r.cornerLift()
+			face, top = r.cornerTime, base-lift
+		}
+		r.footTop = top - capHeight(face)
+	}
 	r.setDateAt(r.timeAndDateAt(s.now, base, suffix, align, left, foot, r.clockRoof(s)).Inset(-r.s(16)))
 	r.show8Corner = false
 	if timers {
@@ -1429,9 +1530,9 @@ func (r *renderer) weatherCornerAt(s scene, right bool) {
 			}
 			left = edge - width
 		}
-		// Muted, the header's "microphone off" pill is on this row too: the temperature alone when the
+		// Muted or listening, the header's pill is on this row too: the temperature alone when the
 		// whole line would run under it.
-		if right && headerLine(s) != "" && !short && w.Temp != "" && left < r.micPillRight(s)+r.s(12) {
+		if right && s.headerShown() && !short && w.Temp != "" && left < r.micPillRight(s)+r.s(12) {
 			short = true
 			continue
 		}
@@ -1665,31 +1766,56 @@ const headerH = 36
 // view or a sunrise. On an ordinary page that fill is the background and nothing shows but the words.
 func (r *renderer) header(s scene) { r.headerAt(s, r.s(4)) }
 
+// headerPillAt returns where header(s) draws the centered status pill when no add-on page is up
+// (such as on the clock or an add-on home face), or empty when there is no pill.
+func (r *renderer) headerPillAt(s scene) image.Rectangle {
+	if s.showSheet {
+		return image.Rectangle{}
+	}
+	pw := r.headerPillWidth(s)
+	if pw == 0 {
+		return image.Rectangle{}
+	}
+	y := r.s(4)
+	return image.Rect((r.w-pw)/2, y, (r.w+pw)/2, y+r.s(28))
+}
+
 // headerAt is the header's pill with its top at y.
 func (r *renderer) headerAt(s scene, y int) {
 	// The settings sheet is the one page that says this better itself: it has a Microphone row,
 	// reading "Muted" or "Listening", with the switch that changes it. A strip over the top of the
 	// sheet would say the same thing worse and cut the top off its card.
 	if s.showSheet {
+		if !s.addonMicShown() {
+			return
+		}
+		// Keep the compact listening mark visible over the settings sheet while room audio flows
+		// to an add-on, without drawing the mute/link text strip that the sheet already shows.
+		pw := r.s(36)
+		pill := image.Rect((r.w-pw)/2, y, (r.w+pw)/2, y+r.s(28))
+		r.roundButton(pill, float64(r.s(14)), walnut)
+		r.drawAddonListeningMark(pill.Min.X+pill.Dx()/2, pill.Min.Y+pill.Dy()/2, r.s(16), colAddonListening)
+		r.marked = true
 		return
 	}
 
-	// The microphone off, and what the device has lost (link_status.go): one pill for both, so two
-	// of them can never overprint each other.
+	// The microphone off, what the device has lost (link_status.go), and an add-on listening to the
+	// room (mic1): one pill for all of them, so they never overprint each other.
+	pw := r.headerPillWidth(s)
+	if pw == 0 {
+		return
+	}
 	line := headerLine(s)
-	if line == "" {
-		return
-	}
 
-	// A pill behind the words rather than a band across the panel. The weather page and the sunrise
-	// draw art that reaches the top edge, and a full-width fill cuts a slot through it; a pill only
-	// takes the space the words need, and on a plain page it is the background and does not show.
-	w := r.width(r.tiny, line)
+	// A pill behind the words (or listening mark) rather than a band across the panel. The weather
+	// page and the sunrise draw art that reaches the top edge, and a full-width fill cuts a slot
+	// through it; a pill only takes the space it needs, and on a plain page it is the background and
+	// does not show.
 	pad := r.s(14)
-	x := (r.w - w) / 2
+	pill := image.Rect((r.w-pw)/2, y, (r.w+pw)/2, y+r.s(28))
 	if at := r.addonPillAt(s); !at.Empty() {
 		// Over an add-on's page, in its name bar beside the way out, clear of the add-on's name.
-		x, y = at.Min.X+pad, at.Min.Y
+		pill = at
 	}
 	fill, ink := walnut, amber
 	if s.micOffSaid() {
@@ -1698,9 +1824,17 @@ func (r *renderer) headerAt(s scene, y int) {
 		// it), so this never lights a dark bedroom.
 		fill, ink = muteRed, color.RGBA{0, 0, 0, 0xff}
 	}
-	pill := image.Rect(x-pad, y, x+w+pad, y+r.s(28))
 	r.roundButton(pill, float64(r.s(14)), fill)
-	r.text(r.tiny, line, x, y+r.s(21), ink)
+	switch {
+	case s.addonMicShown() && line == "":
+		r.drawAddonListeningMark(pill.Min.X+pill.Dx()/2, pill.Min.Y+pill.Dy()/2, r.s(16), colAddonListening)
+	case s.addonMicShown():
+		markW, gap := r.s(14), r.s(8)
+		r.drawAddonListeningMark(pill.Min.X+pad+markW/2, pill.Min.Y+pill.Dy()/2, r.s(16), colAddonListening)
+		r.text(r.tiny, line, pill.Min.X+pad+markW+gap, pill.Min.Y+r.s(21), ink)
+	default:
+		r.text(r.tiny, line, pill.Min.X+pad, pill.Min.Y+r.s(21), ink)
+	}
 	if s.linkDown == linkPortal {
 		r.setPortalPill(pill)
 	}

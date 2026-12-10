@@ -34,8 +34,13 @@ func (r *renderer) addonPage(s scene) {
 	pill := r.addonPillAt(s).Min.X
 	var lay, chips *sceneLayout
 	if v.has {
-		chips, content = r.addonBarChips(&r.addon.bar, v.id, v.name, v.sc, bar, closeAt, content, pill)
-		lay = r.laid(&r.addon.page, v.id, v.sc, v.local, content, false, v.images)
+		if v.full && v.sc.Root.Type == addonapi.BlockCanvas {
+			content = image.Rect(0, 0, r.w, r.h)
+			lay = r.laidCanvas(&r.addon.page, v.id, v.sc, v.local, content, canvasSurface{full: true}, v.images)
+		} else {
+			chips, content = r.addonBarChips(&r.addon.bar, v.id, v.name, v.sc, bar, closeAt, content, pill)
+			lay = r.laid(&r.addon.page, v.id, v.sc, v.local, content, false, v.images)
+		}
 		if v.full {
 			lay.thumbClear = closeAt
 		}
@@ -64,16 +69,16 @@ func (r *renderer) addonPage(s scene) {
 	r.zmu.Unlock()
 }
 
-// addonPillAt is where the device's own pill (the microphone off, a lost connection: headerLine) goes
-// over an add-on's page: in its name bar, at the end before the way out, rather than across the middle of
-// the bar where it covered the add-on's name, which says whose page it is. Empty with no pill.
+// addonPillAt is where the device's own pill (the microphone off, a lost connection, or the add-on
+// listening mark) goes over an add-on's page: in its name bar, at the end before the way out,
+// rather than across the middle of the bar where it covered the add-on's name, which says whose
+// page it is. Empty with no pill.
 func (r *renderer) addonPillAt(s scene) image.Rectangle {
-	line := headerLine(s)
-	if line == "" || s.addonPage == nil {
+	pw := r.headerPillWidth(s)
+	if pw == 0 || s.addonPage == nil {
 		return image.Rectangle{}
 	}
 	bar, closeAt, _ := r.addonPageRoomsFor(s.addonPage.full)
-	w, pad := r.width(r.tiny, line), r.s(14)
 	right := closeAt.Min.X - r.s(14)
 	if s.addonPage.held {
 		right = r.w - r.s(cardInBase)
@@ -84,7 +89,7 @@ func (r *renderer) addonPillAt(s scene) image.Rectangle {
 		full, _ := r.addonFullRooms()
 		top = full.Min.Y + (full.Dy()-r.s(28))/2
 	}
-	return image.Rect(right-w-2*pad, top, right, top+r.s(28))
+	return image.Rect(right-pw, top, right, top+r.s(28))
 }
 
 // addonCardRoom is where the card goes over the clock: along the foot, where the Next up card is, at most
@@ -110,6 +115,19 @@ func (r *renderer) addonCard(s scene) {
 	if s.addonCard == nil || addonCardUnpainted {
 		return
 	}
+	if s.addonCard.line() {
+		lay, box := r.addonLineAt(s)
+		night := s.redClockFace()
+		line := func() { r.addonLineIn(s.addonCard, box, lay, &r.addon, timersIn(s.timers), night, &r.nightBuf) }
+		if s.slideshow != nil && !night {
+			// On the photo the clock stands on, its words looked after as the clock's are. walnut is read
+			// inside, in the palette onPhoto puts in force, as the clock's own patches are.
+			onPhoto(func() { r.readableOver(s.slideshow, walnut, slideshowWash, line) })
+		} else {
+			line()
+		}
+		return
+	}
 	box, inner := r.addonCardRoom(s)
 	r.addonCardIn(s.addonCard, box, inner, &r.addon, timersIn(s.timers), s.redClockFace(), &r.nightBuf)
 }
@@ -118,6 +136,10 @@ func (r *renderer) addonCard(s scene) {
 func (r *renderer) addonCardReserve(s scene) int {
 	if s.addonCard == nil {
 		return 0
+	}
+	if s.addonCard.line() {
+		_, box := r.addonLineAt(s)
+		return r.h - box.Min.Y + r.s(nightInfoGap)
 	}
 	box, inner := r.addonCardRoom(s)
 	return r.h - box.Max.Y + r.addonCardHeight(s.addonCard, box, inner, &r.addon, s.redClockFace()) + r.s(nightInfoGap)
@@ -130,18 +152,82 @@ func (p *paint) addonCardHeight(v *addonCardView, box, inner image.Rectangle, dr
 	return min(box.Dy(), lay.height+2*m.pad+lineH(sceneFace(p.faceKey(), m.text[0], true))+m.gap[1])
 }
 
-// addonCardTop is where the card over the clock begins, as tall as what it holds; 0 with none.
+// addonCardTop is where the card over the clock begins, as tall as what it holds; 0 with none, and with
+// a line card by a clock at the foot, which keeps its place (addonLineByClock).
 func (r *renderer) addonCardTop(s scene) int {
-	if s.addonCard == nil {
+	if s.addonCard == nil || addonLineByClock(s) {
 		return 0
+	}
+	if s.addonCard.line() {
+		_, box := r.addonLineAt(s)
+		return box.Min.Y
 	}
 	box, inner := r.addonCardRoom(s)
 	return box.Max.Y - r.addonCardHeight(s.addonCard, box, inner, &r.addon, s.redClockFace())
 }
 
-// addonClear forgets where the add-on's page and card were drawn, for a frame that draws neither.
+// addonLineByClock is whether a line card goes by a clock at the foot that keeps its place there, in its
+// corner or between them (Clock position): the compact clock, or a style's small version. The card moves
+// such a clock up and draws it whole; a line is one line, and sits just above it instead. A style that
+// keeps the whole screen at the foot too (cornerStyle), the big timer, the night clock and the C64's
+// screen have the line along the foot, as the card.
+func addonLineByClock(s scene) bool {
+	if s.addonCard == nil || !s.addonCard.line() || s.redClockFace() || c64Skin() {
+		return false
+	}
+	if _, foot := clockAlign(); !foot || (timerStyle() == timerBig && len(runningTimers(s)) > 0) {
+		return false
+	}
+	return cornerStyle(s.style.style())
+}
+
+// addonLineAt is a line card's layout and its box over the clock: just above a clock at the foot that
+// keeps its place there, on its side (addonLineByClock), its mark where the clock's left edge is, its end
+// where its right edge is, or in the middle over a clock in the middle; else along the foot in the
+// middle, where the card goes, under the date of a clock across the middle, which moves up clear of it
+// as it does for the card. It is at most as wide as the card.
+func (r *renderer) addonLineAt(s scene) (*sceneLayout, image.Rectangle) {
+	foot, _ := r.addonCardRoom(s)
+	lay, sz := r.addonLineLaid(s.addonCard, foot.Dx(), &r.addon, s.redClockFace())
+	if addonLineByClock(s) && r.footTop > 0 {
+		x := max(foot.Min.X, (r.w-sz.X)/2)
+		switch align, _ := clockAlign(); {
+		case align < 0:
+			x = r.margin
+			if s.callButton {
+				x = r.callButtonRect().Max.X + r.s(24) // where the clock starts, clear of the Call button
+			}
+			x = min(x, foot.Max.X-sz.X)
+		case align > 0:
+			x = r.w - r.margin - sz.X
+		}
+		bottom := r.footTop - r.s(8)
+		return lay, image.Rect(x, bottom-sz.Y, x+sz.X, bottom)
+	}
+	x := max(foot.Min.X, (r.w-sz.X)/2)
+	return lay, image.Rect(x, foot.Max.Y-sz.Y, x+sz.X, foot.Max.Y)
+}
+
+// addonLineYields is whether a tap at p on a line card is the date's: a line along the foot sits close
+// under the clock's date, and the date's tap room, a finger's width round it, reaches a few pixels into
+// the line's top (most with a style that draws its date at the foot of its box, as Flip and LED do).
+// There the date opens the calendar, as it does without the line. With no calendar shown the date opens
+// nothing, and the tap is the line's.
+func (d *Display) addonLineYields(p image.Point) bool {
+	return calendarsShown() && d.r.dateTapped(p)
+}
+
+// addonFace draws the chosen add-on's page as the home screen: whole screen, no name bar, no ×,
+// with the optional small time overlay and the temporary style name tag after a swipe.
+func (r *renderer) addonFace(s scene) {
+	r.addonFaceDraw(s.addonFace, s.now, &r.addon, timersIn(s.timers), r.headerPillAt(s))
+	r.styleNameTag(s)
+}
+
+// addonClear forgets where the add-on's page, face and card were drawn, for a frame that draws them no more.
 func (r *renderer) addonClear(s scene) {
 	r.addonForget(&r.addon, s.addonPage == nil, s.addonCard == nil)
+	r.addonForgetFace(&r.addon, s.addonFace == nil)
 }
 
 // openAddon puts the add-on's page up: the drawer goes, and the page is drawn once nothing more pressing
@@ -216,9 +302,43 @@ func (d *Display) addonScene(s *scene, now time.Time) {
 	_ = now
 }
 
+// addonFaceScene fills in the chosen add-on's home face when the frame is the daytime clock slot
+// and reports face.state (shown / night / preempted) for addonSettle.
+func (d *Display) addonFaceScene(s *scene, boring bool, now time.Time) {
+	chosen, ok := addonFaceID(clockStyle())
+	if !ok {
+		d.addonFaceClearDue()
+		return
+	}
+	if s.redClockFace() {
+		d.addonFaceClearDue()
+		d.addonFaceReason(addonapi.FaceReasonNight)
+		return
+	}
+	fullCover := !boring || s.nowPlaying || s.redClock || s.sunrise > 0 || s.slideshowScreensaver != nil ||
+		s.pin.open || s.setupAsking || s.showVideoAsk || s.portal != nil || s.qrscan != nil || s.camtest != nil ||
+		(timerStyle() == timerBig && len(runningTimers(*s)) > 0)
+	if fullCover {
+		d.addonFaceClearDue()
+		d.addonFaceReason(addonapi.FaceReasonPreempted)
+		return
+	}
+	overlayCover := s.showDrawer || s.appsPop || s.showAnnouncement || s.announceRecording ||
+		s.showReminder || s.showNotification || s.popup != nil
+	if v := d.addonFaceNow(addonHost(), chosen, now); v != nil {
+		s.addonFace = v
+		s.nextUp, s.glance = nil, nil
+	}
+	if overlayCover {
+		d.addonFaceReason(addonapi.FaceReasonPreempted)
+		return
+	}
+	d.addonFaceShown(chosen)
+}
+
 // addonCardScene fills in the newest card over the clock, when the frame is the clock (by day, not under
 // the screensaver or the light before an alarm, nor with the drawer or a strip over it) or the night
-// clock with nothing over it.
+// clock with nothing over it. An add-on's own card is not drawn over its own home face.
 func (d *Display) addonCardScene(s *scene, clock bool) {
 	h := addonHost()
 	if h == nil {
@@ -230,15 +350,24 @@ func (d *Display) addonCardScene(s *scene, clock bool) {
 	if !night && !day {
 		return
 	}
-	best := d.addonCardNow(h, night)
+	skip := ""
+	if !night && s.addonFace != nil {
+		skip = s.addonFace.id
+	}
+	best := d.addonCardNowSkip(h, night, skip)
 	if best == nil {
 		return
 	}
 	v := *best
 	v.local = d.addonChangedIn(v.id, addonapi.OnCard, &v.sc)
 	s.addonCard = &v
-	// It takes the foot: the Next up card and the chips wait under it until it goes.
-	s.nextUp, s.glance = nil, nil
+	// It takes the foot: the Next up card and the chips wait under it until it goes. A line by a clock at
+	// the foot that keeps its place there (addonLineByClock) sits above the clock and leaves the foot as
+	// it is without one: the chips stay under the clock, which moves up clear of them as ever (Next up is
+	// not drawn beside such a clock either way).
+	if !addonLineByClock(*s) {
+		s.nextUp, s.glance = nil, nil
+	}
 	d.mu.Lock()
 	d.addon.frameCard = addonShown{best.id, best.sc.Set}
 	d.mu.Unlock()

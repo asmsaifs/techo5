@@ -145,7 +145,7 @@ func categoryRows(sv sheetView) (rows []settingRow, note string) {
 		// The light first, then each group under its name: what is changed most near the top.
 		rows = append(rows, settingRow{label: tr("look"), kind: ctlHeading})
 		if hasSkins {
-			rows = append(rows, settingRow{id: "skin", label: tr("skin"), sub: tr("a_whole_look_over_the_theme_and_font"), kind: ctlChoice, value: skins[skinIndex()].label})
+			rows = append(rows, settingRow{id: "skin", label: tr("skin"), sub: tr("a_whole_look_over_the_theme_and_font"), kind: ctlChoice, value: skinChosen().label})
 		}
 		rows = append(rows, themeRows()...)
 		rows = append(rows,
@@ -404,6 +404,14 @@ func generalRows(sv sheetView) []settingRow {
 	if !update.Published() {
 		// A panel's app updates it from one place: no channel to choose, only the button.
 		updates.kind, updates.value = ctlButton, ""
+		// Android turned the app's last install down: an Echo's own failures have the update dialog,
+		// a panel's are said here (the Install button stays while the update is still offered).
+		if why := fw.Failed(); why != "" && !st.checking {
+			updates.sub = fmt.Sprintf(tr("update_install_failed"), why)
+			if firmware.VerifierBlocked(why) {
+				updates.sub = tr("update_install_failed_verifier")
+			}
+		}
 	}
 	restart := settingRow{id: "restart", label: tr("restart"), sub: tr("back_in_about_a_minute"), kind: ctlDanger, button: tr("restart")}
 	if !st.restartArm.IsZero() && st.now.Sub(st.restartArm) < restartWindow {
@@ -818,7 +826,8 @@ func pickerForRaw(id string, sv sheetView) (pickerView, bool) {
 	case "textsize":
 		return textSizePicker()
 	case "skin":
-		return pickerView{title: tr("skin"), opts: skinOptions(), cur: skinIndex()}, true
+		list := skinList()
+		return pickerView{title: tr("skin"), opts: skinOptionsIn(list), cur: skinIndexIn(list)}, true
 	case "clockpos", "weatherpos", "datecolor", "glancesize", "glancemusic":
 		return clockLayoutPicker(id)
 	case "camtime":
@@ -975,8 +984,6 @@ func (d *Display) choose(id string, i int) {
 		d.setFont(i)
 	case "textsize":
 		d.setTextSize(i)
-	case "skin":
-		setSkin(d.skinSel(), i)
 	case "clockpos", "weatherpos", "datecolor", "glancesize", "glancemusic":
 		d.chooseClockLayout(id, i)
 	case "clock":
@@ -1175,7 +1182,7 @@ func (d *Display) nextTap(x, y int) {
 		id := d.picker
 		d.picker = ""
 		d.mu.Unlock()
-		d.tapOption(id, z.label, z.opt)
+		d.tapOption(id, z.label, z.opt, z.value)
 	case zoneRow:
 		d.tapRow(z)
 	}
@@ -1194,12 +1201,25 @@ func (d *Display) tapRow(z zone) {
 // while locked only when the lock came back with it up, or when it was opened from afar; the PIN then
 // opens the lock and nothing more, since the list it was chosen from has gone and may read differently
 // when it is opened again.
-func (d *Display) tapOption(id, what string, opt int) {
+//
+// The skins are chosen by drawn, the words of the choice tapped: an add-on's skin coming or going
+// between the frame and the tap moves the others in the list, and its place would pick a neighbor.
+func (d *Display) tapOption(id, what string, opt int, drawn string) {
 	if rowLocked(id) {
 		gate(id, what, d.sheetUp, nil)
 		return
 	}
-	gate(id, what, d.sheetUp, func() { d.choose(id, opt) })
+	gate(id, what, d.sheetUp, func() {
+		if id == "skin" {
+			setSkinNamed(d.skinSel(), drawn)
+			return
+		}
+		if id == "clockstyle" {
+			d.setClockStyleDrawn(drawn)
+			return
+		}
+		d.choose(id, opt)
+	})
 }
 
 // rowTap is a tap on a row's control, past the settings lock: tapRow asks for the PIN first.

@@ -30,6 +30,65 @@ func (r *renderer) artWeather(s scene) {
 	}
 }
 
+// skyOver lays the weather art's rain or snow over the clock page once the frame is done, in front of
+// the panels and the time rather than behind them: the frames that only move the sky (skyAgain) then
+// lay it again over the frame kept here, and draw nothing else, where each used to draw the whole page
+// again (a Skylight's 1920x1080 took about 380 ms a frame). Only where skyFront says: a frame that
+// keeps nothing lets go of the picture it kept, a Skylight's 8 MB, until rain or snow falls again.
+func (r *renderer) skyOver(s scene) {
+	if !r.skyLast || !skyFront(s) {
+		r.skyUnder = nil
+		return
+	}
+	if r.skyUnder == nil || r.skyUnder.Rect != r.dst.Rect {
+		r.skyUnder = image.NewRGBA(r.dst.Rect)
+	}
+	copy(r.skyUnder.Pix, r.dst.Pix)
+	r.skyKept = true
+	onPhoto(func() { r.artWeather(s) })
+}
+
+// skyAgain is a frame that only moves the sky: the frame kept by the last one that drew everything,
+// with the rain or snow laid on it at s.now. It says whether it could: false when no frame was kept.
+func (r *renderer) skyAgain(s scene) bool {
+	if !r.skyKept || r.skyUnder == nil || r.skyUnder.Rect != r.dst.Rect {
+		return false
+	}
+	copy(r.dst.Pix, r.skyUnder.Pix)
+	r.artDrawn = false
+	onPhoto(func() { r.artWeather(s) })
+	return true
+}
+
+// skyCovered is something over the clock page that the weather does not fall on: a drawer, sheet or
+// card over the clock has none, and that frame moves nothing.
+func skyCovered(s scene) bool {
+	return s.showDrawer || s.showSheet || s.popup != nil || s.appsPop || s.showWifi || s.bt.Pairing || s.pin.open ||
+		s.showNotification || s.showReminder || s.showAnnouncement || s.setupAsking || s.showVolume || s.cue != "" ||
+		s.updateActive || s.announceRecording || s.photoHide != nil
+}
+
+// skyOnPage is something drawn on the clock page, among its own words, that rain or snow in front of
+// the page would land on: an add-on's card, the music strip, the volume slider, the Call button, or a
+// call's Hang up and details over the page.
+func skyOnPage(s scene) bool {
+	return s.addonCard != nil || s.strip || s.volSlider.open || s.callButton || s.callOverPage()
+}
+
+// skyFront is the weather art's rain or snow going in front of the clock page (skyOver), the frame
+// under it kept for the frames that only move it (skyAgain): only what falls, over a page with nothing
+// on it that the weather would cover. A storm's flash and bolt, fog and wind would wash over the digits.
+func skyFront(s scene) bool {
+	return s.artFx.falls() && !skyCovered(s) && !skyOnPage(s)
+}
+
+// skyBehind is the weather art's weather moving under the clock page, drawn with the art as it was
+// before rain and snow went in front: a storm, fog or wind, or rain or snow while something is on the
+// page. Each of its frames draws the whole page again, so it has no clockFrameKey.
+func skyBehind(s scene) bool {
+	return s.artFx != fxNone && !s.artFx.calm() && !skyCovered(s) && !skyFront(s)
+}
+
 // slideshowScreensaverPage is Screensaver mode: the photo full-bleed, and — unless the overlay is
 // off — the wash plus a clock, small (cornerClock) or normal size (the same layout bigClock uses,
 // without its weather and timers, which belong to the ordinary idle page).
@@ -38,6 +97,7 @@ func (r *renderer) slideshowScreensaverPage(s scene) {
 	if s.slideshowOverlay == config.SlideshowOverlayOff {
 		draw.Draw(r.dst, r.dst.Rect, s.slideshowScreensaver, s.slideshowScreensaver.Bounds().Min, draw.Src)
 		r.artWeather(s)
+		r.collageTitleStrip(s)
 		if len(s.slideshowCaptions) > 0 {
 			// No wash with no clock, and none for the words alone: readable.go darkens just under them.
 			r.readableOver(s.slideshowScreensaver, walnut, 0, func() { r.photoCaptions(s.slideshowCaptions, false) })
@@ -47,6 +107,7 @@ func (r *renderer) slideshowScreensaverPage(s scene) {
 	// Washed as the background is, and kept for the second when it is the weather art (washedArt).
 	r.washed.lay(r.dst, s.slideshowScreensaver, washOf(walnut, slideshowWash))
 	r.artWeather(s)
+	r.collageTitleStrip(s)
 	r.readableOver(s.slideshowScreensaver, walnut, slideshowWash, func() {
 		// The date and place on the side the clock is not: the foot unless the clock is there (#573).
 		at := s.slideshowClockAt
@@ -168,9 +229,28 @@ func (r *renderer) saverWeather(w home.Weather, x, base, align int) {
 	r.text(r.small, w.Temp, left, base, cream)
 }
 
+// collageTitleStrip draws the "On this day · 2018 · 2015" bar in the band collageLayout reserved
+// along the top edge.
+func (r *renderer) collageTitleStrip(s scene) {
+	if s.slideshowCollageTitle == "" {
+		return
+	}
+	stripH := max(r.h*9/100, r.s(40))
+	draw.Draw(r.dst, image.Rect(0, 0, r.w, stripH), image.NewUniform(color.RGBA{A: 150}), image.Point{}, draw.Over)
+	maxW := r.w - 2*r.margin
+	// Leave room for a corner clock at the top right when the screensaver puts one there.
+	if s.slideshowScreensaver != nil &&
+		(s.slideshowOverlay == config.SlideshowOverlaySmall || s.slideshowOverlay == config.SlideshowOverlayMedium) &&
+		s.slideshowClockAt == "" {
+		maxW = r.w*2/3 - r.margin
+	}
+	line := r.clipTo(r.tiny, s.slideshowCollageTitle, maxW)
+	r.text(r.tiny, line, r.margin, stripH/2+r.s(9), cream)
+}
+
 // photoCaptions writes when and where each photo up was taken in its bottom left corner: the place,
-// and the day under it. Each of a pair has its own, in its own half. top has them in the top left corner
-// instead, for a clock along the foot (#573), the place still over the day.
+// the day under it, and for a memory photo how many years ago it was taken. Each of a pair has its
+// own, in its own half. top has them in the top left corner instead, for a clock along the foot (#573).
 func (r *renderer) photoCaptions(caps []home.PhotoCaption, top bool) {
 	for _, c := range caps {
 		x, w := r.margin, r.w-2*r.margin
@@ -182,6 +262,10 @@ func (r *renderer) photoCaptions(caps []home.PhotoCaption, top bool) {
 		}
 		if top {
 			y := r.margin + r.s(26)
+			if c.YearsAgo > 0 {
+				r.text(r.tiny, r.clipTo(r.tiny, locale.YearsAgo(screenLang(), c.YearsAgo), w), x, y, cream)
+				y += r.s(30)
+			}
 			if c.Place != "" {
 				r.text(r.tiny, r.clipTo(r.tiny, c.Place, w), x, y, cream)
 				y += r.s(30)
@@ -192,6 +276,10 @@ func (r *renderer) photoCaptions(caps []home.PhotoCaption, top bool) {
 			continue
 		}
 		y := r.h - r.margin
+		if c.YearsAgo > 0 {
+			r.text(r.tiny, r.clipTo(r.tiny, locale.YearsAgo(screenLang(), c.YearsAgo), w), x, y, cream)
+			y -= r.s(30)
+		}
 		if !c.When.IsZero() {
 			r.text(r.tiny, r.clipTo(r.tiny, locale.PhotoDate(c.When, screenLang()), w), x, y, cream)
 			y -= r.s(30)
@@ -200,4 +288,14 @@ func (r *renderer) photoCaptions(caps []home.PhotoCaption, top bool) {
 			r.text(r.tiny, r.clipTo(r.tiny, c.Place, w), x, y, cream)
 		}
 	}
+}
+
+// falls is whether fx is rain or snow falling: the weather that goes in front of the clock page over
+// the weather art (skyFront).
+func (fx skyFx) falls() bool {
+	switch fx {
+	case fxRain, fxPour, fxSnow, fxSleet, fxHail:
+		return true
+	}
+	return false
 }

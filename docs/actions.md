@@ -371,7 +371,7 @@ Assistant's bus, with:
 | Field | |
 |---|---|
 | `ended` | `answered`, `no_speech` (nothing said, or only what speech-to-text writes for noise), `canceled` (stopped, interrupted, cut off by another sound, or answered by another device), or `error` |
-| `reason` | Only when `ended` is `canceled`: `stopped` (the button, the stop word or Home Assistant ended it), `interrupted` (the wake word again, once it was thinking or answering), `cut_off` (another sound took the speaker from the reply), or `answered_elsewhere` (another device heard the wake word first, which is the nearest device feature working) |
+| `reason` | Only when `ended` is `canceled`: `stopped` (the button, the stop word or Home Assistant ended it), `interrupted` (the wake word again, once it was thinking or answering), `cut_off` (another sound took the speaker from the reply), `answered_elsewhere` (another device heard the wake word first, which is the nearest device feature working), or `wake_rejected` (Home Assistant's check of the wake word, with Next-generation voice and a verifier, said it wasn't the word, and the device ended the turn quietly) |
 | `error` | Only when `ended` is `error`: Home Assistant's error code, like `stt-stream-failed`, or `timeout` when the pipeline took longer than the slot allows |
 | `trigger` | What opened it: `wake_word`, `button`, `follow_up` (listening again after a reply), or `home_assistant` (an announcement that asked for an answer) |
 | `wake_word` | The slot's wake word. It picked the pipeline, so it is there for a button or follow-up too |
@@ -1461,6 +1461,34 @@ actions:
     target:
       entity_id: light.kitchen
 ```
+
+## Timers set here in Home Assistant's timer list
+
+Home Assistant 2026.12 gives the device a timer list, `timer_list.<node>_timers`. Timers set by voice,
+on a dashboard or by an automation with `timer_list.create_timer` are in it, and are counted down and
+rung here. The device's own timers, set on the screen, on the setup page, by the assistant or with
+`timer_start`, are not: they run from the device's clock so they ring with Home Assistant away.
+
+When the device may perform Home Assistant actions, they are in the list too: each one gets a
+stand-in there, and dashboards, automations and voice see it beside Home Assistant's own:
+
+- Pausing, resuming, adding or removing time and canceling it in Home Assistant does the same to the
+  timer here, and doing it here does it there.
+- The timer here still counts down and rings, once, also when the stand-in finishes first.
+- A timer set while Home Assistant is away is added once it is back, one changed or canceled
+  meanwhile is changed or canceled there, and one whose stand-in is gone gets a new one. Right after
+  Home Assistant is back, the device's timer wins over what Home Assistant had before it went.
+- Silent timers (`timer_start_silent`) stay out: they show a wait that an automation keeps. So do an
+  add-on's timers: they belong to the add-on and are not kept over a restart.
+
+The device adds the stand-ins through actions, which needs **Allow the device to perform Home Assistant
+actions** on in the device's ESPHome options (Settings > Devices & services > ESPHome > the device >
+Configure). There is no setting on the device for it: the device cannot tell whether that is on, so it
+asks once per connection, when it first has a timer of its own. With actions off, Home Assistant does
+not answer and raises one repair saying how to turn them on; the device then leaves its timers out of
+the list until Home Assistant connects again. Nothing is asked while the device has no timers of its
+own, and Home Assistant versions before 2026.12 are never asked.
+
 
 ## Follow Home Assistant helpers as alarms
 
@@ -2689,16 +2717,57 @@ the default dashboard when streamed.
 
 ## Show or hide the dashboard
 
-In YAML, refer to these actions as `esphome.<node>_dashboard_show` and `esphome.<node>_dashboard_hide`.
+In YAML, refer to these actions as `esphome.<node>_dashboard_show`, `esphome.<node>_dashboard_show_view`
+and `esphome.<node>_dashboard_hide`.
 
-`dashboard_show` puts the dashboard up, the same as swiping it in (on a Spot, the Dashboard item in
-the ring menu). It stays up until `dashboard_hide`, a swipe or "go home" takes it down. It doesn't
-time out the way one opened by hand does (after **Dashboard returns to the clock after**, 10 minutes
-unless changed). If the settings, a camera or a call has the screen, the dashboard comes up once
-they're done. The **Dashboard** setting must not be **Off**.
+`dashboard_show` takes no arguments and puts the device's saved dashboard up in its saved **Dashboard**
+mode (which must not be **Off**), the same as swiping it in (on a Spot, the Dashboard item in the ring
+menu). It stays up until `dashboard_hide`, a swipe or "go home" takes it down — it doesn't time out
+after **Dashboard returns to the clock after** (10 minutes unless changed). If the settings, a camera
+or a call has the screen, the dashboard comes up once they're done.
 
-`dashboard_hide` goes back to the clock. With **Dashboard when idle** on, the clock stays for 2
-minutes, then the dashboard comes back, the same as swiping it away.
+`dashboard_show_view` opens a specific `path` and/or `mode` (`drawn`, `streamed` or `tessera`)
+**without changing the saved Dashboard setting or path** (and without writing to the device's
+storage). Only one dashboard renderer runs at a time: opening the view closes whichever renderer was
+up, and leaving it closes it again and restores the saved mode. A mode the device does not offer
+(such as `tessera` on a Spot), `streamed` with no dashcast server set, or a mode that isn't one of
+the three is refused and leaves whatever is on the screen untouched. The reason is in the device's
+log; Home Assistant shows the action as run, as it does for every ESPHome action.
+
+When `mode` differs from the saved **Dashboard** setting (and the saved setting is not **Off**),
+the view opens as a **secondary view**:
+
+- **Two-level swipe:** swiping in from the left edge (or tapping the dashboard handle; on a Spot,
+  picking **Clock** in the ring menu) closes the secondary view and returns to the saved mode's
+  dashboard first (on the path it was on before the secondary view opened). A second swipe then goes
+  back to the clock as usual.
+- **`dashboard_hide`, "go home" and the timeout:** `dashboard_hide`, saying "go home", and leaving
+  the view untouched for **Dashboard returns to the clock after** all end the secondary view too and
+  go straight back to the clock.
+- **One level only:** calling `dashboard_show_view` with `mode` again while a secondary view is open
+  replaces that secondary view rather than stacking another level on top.
+- **When saved mode is Off:** `dashboard_show_view` with `mode` still opens that view, and a single
+  swipe goes straight back to the clock.
+
+### path (`dashboard_show_view`, can be empty)
+
+*string*
+
+The dashboard view to open, as in Home Assistant's address bar (`dashboard-example/second-view`,
+`lovelace/0`, `energy`, or `web:Status` for a dashcast web page). Pass `""` to use the device's
+saved **Dashboard to show** path.
+
+### mode (`dashboard_show_view`, can be empty)
+
+*string*
+
+`drawn`, `streamed` or `tessera` to open the view in that mode without changing the saved setting.
+Pass `""` for the device's saved **Dashboard** mode. Home Assistant requires both arguments on every
+`dashboard_show_view` call, so pass `""` for whichever one you leave out.
+
+`dashboard_hide` goes back to the clock (ending any secondary view too). With **Dashboard when
+idle** on, the clock stays for 2 minutes, then the dashboard comes back, the same as swiping it
+away.
 
 For example, show a Now Playing dashboard while a speaker plays:
 
@@ -2721,6 +2790,22 @@ actions:
       - action: esphome.office_dashboard_show
     else:
       - action: esphome.office_dashboard_hide
+```
+
+A button on a Drawn dashboard can open a single Streamed (or Tessera) view directly with no Home
+Assistant script in between — for example, a Mushroom button calling `dashboard_show_view` with
+`path` and `mode`:
+
+```yaml
+type: custom:mushroom-template-card
+primary: Energy
+icon: mdi:solar-power
+tap_action:
+  action: perform-action
+  perform_action: esphome.office_dashboard_show_view
+  data:
+    path: dashboard-example/second-view
+    mode: streamed
 ```
 
 ## Press a deck button
@@ -2908,7 +2993,8 @@ Sample scripts, for stream addresses, Radio Browser and TuneIn stations, are und
 > - Favorites (`stations`) play through the script in `service`, which the device calls over its
 >   ESPHome connection, not through `home_assistant`. That needs **Allow the device to perform Home
 >   Assistant actions** turned on in the device's ESPHome entry (Configure). Without it, picking a
->   favorite does nothing, and nothing on the device says why.
+>   favorite starts nothing, and after a few seconds the screen says Home Assistant didn't start the
+>   stream (see [Radio](install.md#radio)).
 > - The Radio Browser stations near your home, shown alongside your favorites, come through
 >   `home_assistant` and its Radio Browser integration. Without either, the device asks
 >   radio-browser.info itself, for stations near the place set on its setup page (or Home
@@ -3121,6 +3207,52 @@ actions:
   - action: esphome.office_home_slideshow
     data:
       source: "media-source://media_source/local/Photos"
+```
+
+### Entities, multiple sources, memories, and updating several Shows at once
+
+Screen devices also expose these entities alongside `sensor.<node>_slideshow_folder`:
+
+- `text.<node>_slideshow_source` (**Slideshow source**, configuration): the primary source ID directly. Setting it has the same effect as calling `home_slideshow` (and sending the current source again rescans it).
+- `text.<node>_slideshow_sources` (**Slideshow extra sources**, configuration): comma-separated additional source IDs gathered alongside the primary source into one shared slideshow. Longer lists are kept from the setup page under **Screen → Photo source** (**Add this folder too**): when the stored list exceeds Home Assistant's 255-character text limit, the entity shows as much as fits ending with `…` and ignores Home Assistant echoing that shortened value back.
+- `text.<node>_slideshow_exclude` (**Slideshow exclude**, configuration): comma-separated folder paths to leave out of each source's walk. Changing it saves and rescans right away. Home Assistant limits `text` entities to 255 characters; longer lists are kept from the setup page under **Screen → Photo source** — when truncated with `…`, an echoed shortened value from Home Assistant is ignored so the full list is never cut down.
+- `switch.<node>_slideshow_memories` (**Slideshow on this day**, configuration): enables "On this day" memories with collages (first run after 05:00 local time and about once an hour, using dates from filenames, folder paths, or Immich listings without opening image files).
+- `sensor.<node>_slideshow_scan` (**Slideshow scan**, diagnostic): what the last completed scan found across all configured sources — total photos seen, folders walked, folders left out (excluded, hidden, and NAS system folders), and when it finished (for example, `8,412 photos in 212 folders, 3 folders left out, scanned 14:05`).
+
+Long-pressing a slideshow photo on the screen opens a sheet to **Hide this photo** or **Hide this folder** (moving on at once and skipping it in future scans); hidden items are listed and can be unhidden on the setup page under **Screen → Photo source**.
+
+**Exclude rules:**
+
+- Paths are relative to each configured source, separated by `/` (leading and trailing slashes are ignored).
+- Matching is case-insensitive.
+- `*` acts as a wildcard within a single path segment (for example `*/Raw`, `2020/*_tmp`, or `Private*`).
+- Excluding a folder excludes everything under it; the scan does not descend into excluded or hidden folders.
+
+**NAS system folders skipped automatically:** Synology, QNAP, and OS bookkeeping folders are always skipped during the walk without needing an exclude rule: `@eaDir`, `#recycle`, `#snapshot`, `.@__thumb`, `@Recycle`, `@Recently-Snapshot`, `$RECYCLE.BIN`, `.Trash`, `.Trashes`, `.Trash-*`, `lost+found`, `.snapshot`, `.snapshots`, and `@ShareBin`.
+
+Each Show keeps its own `slideshow_source` and `slideshow_exclude` values. To apply the same source and exclude list to several Shows at once, call `text.set_value` on all of them in a script:
+
+```yaml
+script:
+  set_house_slideshow:
+    alias: Set slideshow on all Shows
+    sequence:
+      - action: text.set_value
+        target:
+          entity_id:
+            - text.office_slideshow_source
+            - text.kitchen_slideshow_source
+            - text.living_room_slideshow_source
+        data:
+          value: "media-source://media_source/photos/."
+      - action: text.set_value
+        target:
+          entity_id:
+            - text.office_slideshow_exclude
+            - text.kitchen_slideshow_exclude
+            - text.living_room_slideshow_exclude
+        data:
+          value: "Private, Receipts, */Raw"
 ```
 
 ## List saved voice recordings

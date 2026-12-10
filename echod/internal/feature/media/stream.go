@@ -103,8 +103,10 @@ type Stream struct {
 	// says pause. Ending the duck must not release a hold that a reply put there.
 	duckHeld bool
 
-	// gate is closed to let the stream carry on, and non-nil for as long as it may not.
-	gate chan struct{}
+	// gate is closed to let the stream carry on, and non-nil for as long as it may not. gates counts
+	// the gates made, so a hold that came and went between two looks is seen (heldSince).
+	gate  chan struct{}
+	gates uint64
 
 	// rewind is what was queued but not heard when the speaker was taken away, put back at the
 	// front when playing resumes so the track carries on rather than jumping forward.
@@ -136,6 +138,10 @@ type track struct {
 	// started (MarkLive): fetched again when it drops, and given up on sooner when it goes quiet
 	// (resume.go).
 	live atomic.Bool
+	// heardAt is when a received track last sent something audible (receive), in Unix nanoseconds: a
+	// sender holding its session open on silence is not audio arriving (ReceivedAudibleAt). The
+	// track's own, so a Bluetooth track's audio does not count for a network track after it.
+	heardAt atomic.Int64
 
 	// heard closes when the track's first samples go to the speaker, and done when it has stopped for
 	// good, with failed saying why if it failed: how a caller that has to answer whether it is playing
@@ -336,7 +342,9 @@ func (m *Stream) play(url string, handOff bool, title *Title, guarded bool) *tra
 		return nil
 	}
 
-	live := liveURL(url)
+	// A track explicitly titled (media_title, news update) or played for an add-on on the device is
+	// never live radio, so it neither takes a pending station claim nor gets fetched again when it ends.
+	live := title == nil && !guarded && liveURL(url)
 	t := &track{item: url, heard: make(chan struct{}), done: make(chan struct{}), handOff: handOff, title: title, guarded: guarded}
 	t.live.Store(live)
 	t, ctx := m.start(t)
@@ -446,7 +454,7 @@ func (m *Stream) markLive(url string) bool {
 	m.mu.Lock()
 	t := m.track
 	m.mu.Unlock()
-	if t == nil || t.item != url {
+	if t == nil || t.received || len(t.sounds) > 0 || t.title != nil || t.guarded || t.item != url {
 		return false
 	}
 	select {
@@ -456,6 +464,18 @@ func (m *Stream) markLive(url string) bool {
 	}
 	t.live.Store(true)
 	return true
+}
+
+// Live reports whether the track loaded now (playing or paused) is live radio: marked by SetLive
+// when it started or by MarkLive as it started. Generated noise, received audio and plain media
+// tracks are not live.
+func (m *Stream) Live() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.track != nil && m.track.live.Load()
 }
 
 // start makes a track the one being played, dropping whatever was.
@@ -497,10 +517,32 @@ func (m *Stream) tellEnd(t *track, how End) {
 }
 
 // Pause stops the track where it is. What was queued but not heard is kept, so resuming does not
-// skip it. A phone's over Bluetooth that is told of the pause (ReceiverControl) is the exception: the
-// phone stops where it is and plays on from there, so what was queued here is a tail it plays again
-// after a gap, the time the phone takes to start sending once more. It is dropped instead.
+// skip it. A received track whose sender has the pause too (pausedAtSender) is the exception: the
+// sender stops where it is and plays on from there, so what was queued here is a tail it sends again
+// after a gap, the time the sender takes to start sending once more. It is dropped instead.
 func (m *Stream) Pause() { m.pause(false) }
+
+// pausedAtSender is whether a pause of t, by its sender (bySender) or from here, is one its sender has
+// too: a received track whose sender paused on its own (ReceiverPaused), or is told of a pause here
+// (ReceiverControl). Such a sender stops where it is and plays on from there: a phone over Bluetooth,
+// and an AirPlay sender, classic or AirPlay 2, which has the receiver flush what it holds and sends
+// again from the paused frame. What was on its way here as it paused is a tail it sends again, so it is
+// dropped rather than kept for the resume, and what the receiver hands over while paused is read and
+// dropped (receive). Kept, an AirPlay track came back with the quarter second its queue held (about
+// airplayLead) played at once, then the queue ran dry while the sender started up again, and the song
+// went on from the paused frame: the tail twice over a gap, heard as a hiccup and logged as received
+// audio running short. A video's sound (KeepWhileHeld) is its picture's clock, and is kept.
+func pausedAtSender(t *track, bySender bool) bool {
+	return t != nil && t.received && !keepsWhileHeld(t.item) && (bySender || receiverControl(t.item) != nil)
+}
+
+// pausedWithSender is whether t is the track loaded and paused, by a pause its sender has too
+// (pausedAtSender).
+func (m *Stream) pausedWithSender(t *track) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.track == t && m.paused && pausedAtSender(t, m.bySender)
+}
 
 // senderPause is Pause for the received track's sender pausing on its own (ReceiverPaused). A track
 // the listener already paused stays the listener's pause.
@@ -519,13 +561,15 @@ func (m *Stream) pause(bySender bool) {
 	m.paused, m.bySender = true, bySender
 	m.pauses++
 	m.pauseTaken = time.Time{}
-	m.block()
-	ours := m.holds == 0
-	live := m.track.received && strings.HasPrefix(m.track.item, BluetoothPrefix) &&
-		receiverControl(m.track.item) != nil
+	live := pausedAtSender(m.track, bySender)
 	if live {
 		m.rewind = nil
+		// A reader already held up (a reply has the speaker) is let go, to find the track paused and
+		// read on (receive); the hold goes on under a gate of its own.
+		m.unblock()
 	}
+	m.block()
+	ours := m.holds == 0
 	m.mu.Unlock()
 
 	switch {
@@ -675,6 +719,7 @@ func (m *Stream) forget() {
 func (m *Stream) block() {
 	if m.gate == nil {
 		m.gate = make(chan struct{})
+		m.gates++
 	}
 }
 
@@ -861,14 +906,37 @@ func (m *Stream) held() bool {
 	return m.gate != nil
 }
 
+// holdState is held, and the count of holds so far for heldSince.
+func (m *Stream) holdState() (held bool, holds uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.gate != nil, m.gates
+}
+
+// heldSince is whether the track is held up now, or was at any time since holdState counted holds: a
+// hold that began and ended in between counts too.
+func (m *Stream) heldSince(holds uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.gate != nil || m.gates != holds
+}
+
 // wait holds the stream until it may play and the queue has room for more.
-func (m *Stream) wait(ctx context.Context) error {
+func (m *Stream) wait(ctx context.Context) error { return m.waitUnless(ctx, nil) }
+
+// waitUnless is wait, except that while the track is held up it returns as soon as readOn, if not nil,
+// says the track is read on through the hold (receive). A pause that comes while it waits on a hold
+// makes a gate of its own, which wakes it to ask again (pause).
+func (m *Stream) waitUnless(ctx context.Context, readOn func() bool) error {
 	for {
 		m.mu.Lock()
 		gate := m.gate
 		m.mu.Unlock()
 
 		if gate != nil {
+			if readOn != nil && readOn() {
+				return nil
+			}
 			select {
 			case <-gate:
 			case <-ctx.Done():

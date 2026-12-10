@@ -174,6 +174,20 @@ echod (dependency)
   github.com/hajimehoshi/go-mp3 — Apache License 2.0
   MP3 decoding for announcements Home Assistant serves unconverted.
 
+echod (dependency)
+  github.com/jfreymuth/oggvorbis v1.0.5 — MIT License, Copyright (c) 2016 Johann Freymuth (the MIT
+  terms as quoted above)
+  Ogg Vorbis stream decoding for Icecast radio and fetched audio (feature/media).
+
+echod (dependency)
+  github.com/jfreymuth/vorbis v1.0.2 — MIT License, Copyright (c) 2016 Johann Freymuth (the MIT terms
+  as quoted above)
+  Vorbis decoding under github.com/jfreymuth/oggvorbis.
+
+echod (dependency)
+  github.com/pion/opus — MIT License, Copyright (c) 2018 (the MIT terms as quoted above)
+  Opus decoding for Ogg Opus streams (feature/media) and Sendspin audio.
+
 echod (findings)
   EchoMuse, https://github.com/wilbowes/EchoMuse — MIT License, Copyright (c) 2026 Wil Bowes
   The Echo 2nd gen's parametric EQ (echod/internal/lib/asp/peq.go) uses the vendor's own filter
@@ -308,19 +322,34 @@ Test audio, echod/internal/lib/mwwfront/testdata (not shipped in any release)
 
 Linux kernel, https://git.kernel.org (GPL-2.0)
   Releases ship a kernel inside the boot images techo5-boot-<version>.img (Echo Show 5 2nd gen,
-  cronos) and techo5-boot-checkers-<version>.img (1st gen, checkers): Linux 4.9.337 for arm64. It is
-  GPL-2.0, and this is where its source is.
+  cronos), techo5-boot-checkers-<version>.img (1st gen, checkers) and techo5-boot-crown-<version>.img
+  (Echo Show 8 1st gen, crown): Linux 4.9.337 for arm64. It is GPL-2.0, and this is where its source is.
     - Source: github.com/amazon-oss/android_kernel_amazon_mt8163, branch cronos/lineage-18.1, at
       commit 8d928c5176cc — the commit the LineageOS 18.1 boot image was built from (`uname -r` on
-      the unit is 4.9.337-g8d928c5176cc). One commit serves both generations; the 1st gen has its own
-      device trees in the same tree.
-    - Configuration: cronos_defconfig for the 2nd gen, checkers_defconfig for the 1st, from that
-      tree, with Bluetooth added. The resulting configurations are recorded in
-      docs/dumps/cronos-lineage-kernel-4.9.337.config (as LineageOS ships it) and
-      docs/dumps/cronos-techo5-kernel-4.9.337-bt.config (as TECHO5 builds it);
-      docs/dumps/cronos-twrp-kernel-4.9.77.config is the TWRP kernel's, for comparison. All three are
-      derived from that GPL-2.0 source and are GPL-2.0 themselves.
-    - Changes: the patches in tools/linux/patches, applied for the 1st gen Show 5 and Show 8 builds.
+      the unit is 4.9.337-g8d928c5176cc). One commit serves all three; the 1st gen Show 5 and the
+      Show 8 have their own device trees in the same tree.
+    - Configuration: cronos_defconfig for the 2nd gen, checkers_defconfig for the 1st and
+      crown_defconfig for the Show 8, from that tree, with Bluetooth added. The configurations are
+      recorded in docs/dumps/cronos-lineage-kernel-4.9.337.config (as LineageOS ships it) and
+      docs/dumps/cronos-techo5-kernel-4.9.337-bt.config (TECHO5's 2nd gen build with Bluetooth added,
+      from before every board carried the patches below; a patched build now also turns
+      LOCALVERSION_AUTO off and sets LOCALVERSION to -g8d928c5176cc, which keeps the release string the
+      vendor modules check); docs/dumps/cronos-twrp-kernel-4.9.77.config is the TWRP kernel's, for
+      comparison. All three are derived from that GPL-2.0 source and are GPL-2.0 themselves.
+    - Changes for every board (cronos, checkers, crown): the patches in tools/linux/patches/mt8163
+      (issue #917). mt8163-0001-spi-late-interrupt-after-timeout.patch changes
+      drivers/spi/spi-mt65xx.c so an SPI interrupt arriving after its transfer timed out no longer
+      panics the kernel. From upstream Linux: a backport of commit f83a96e5f033 ("spi: mediatek:
+      Avoid NULL pointer crash in interrupt"). The same as the fix shipped by the LineageOS Echo
+      Kiosk Satellite project (jxlarrea): the handler forgets a finished or failed transfer, and a new
+      handle_err hook waits for the handler, turns DMA off and resets the controller. TECHO5's own:
+      handle_err reads SPI_STATUS0 after the reset to clear a pending interrupt, and the handler reads
+      the transfer with READ_ONCE and it is cleared with WRITE_ONCE.
+      mt8163-0002-mic-capture-survives-a-failed-transfer.patch changes
+      sound/soc/mediatek/mt_soc_audio_8163_amzn/amzn-spi-pcm/amzn-mt-spi-pcm.c so the microphones
+      keep reading after a failed transfer, the same fix as shipped by that project. They are
+      modifications of that GPL-2.0 source, so they are GPL-2.0 too.
+    - Changes for the 1st gen Show 5 and the Show 8: the patches in tools/linux/patches.
       checkers-0001-mic-enable-on-capture.patch changes drivers/misc/gating.c, include/misc/gating.h
       and sound/soc/mediatek/mt_soc_audio_8163_amzn/mt_soc_machine.c so that releasing the mute
       latch brings the microphone path back; checkers-0002-camera-follows-the-latch.patch changes
@@ -517,16 +546,25 @@ nqptp, https://github.com/mikebrady/nqptp (GPL-2.0)
 librespot, https://github.com/librespot-org/librespot (MIT)
   The Echo Spot's root filesystem carries librespot 0.8.0, the Spotify Connect receiver, as
   /usr/local/bin/techo5-librespot (armv7, statically linked). Copyright (c) 2015 Paul Lietar. Changes:
-  one, tools/linux/librespot-volume-fifo.patch, adds --volume-fifo.
+  two. tools/linux/librespot-volume-fifo.patch adds --volume-fifo. tools/linux/librespot-track-uid.patch,
+  librespot's own later fix (PR #1795 by briandet), changes its librespot-connect 0.8.0 crate so a track
+  picked inside a playlist plays that track, not the playlist's first.
   Its Rust dependencies are the ones its Cargo.lock names, each under its own license (most MIT or
   Apache-2.0), from crates.io. tools/linux/build-librespot.sh builds it. Its license is in
   tools/linux/licenses/librespot and, where it is carried, /usr/share/licenses/librespot.
 
 Mesa, https://mesa3d.org (MIT, with some files under other licenses)
-  The Echo Show 8 2nd gen's (athena) root filesystem carries Mesa 26.1.6's libraries in /usr/lib for its
-  GPU helper (/usr/local/bin/techo5-gpu, TECHO5's own): built with only the panfrost driver, EGL, GLES
-  and GBM, unmodified, by tools/linux/build-mesa.sh from https://mesa.freedesktop.org/archive/mesa-26.1.6.tar.xz
-  (its SHA-512 is in the build script). Most of Mesa is MIT; each source file names its own license, and
+  Every screen model's root filesystem carries Mesa 26.1.6's libraries in /usr/lib for its GPU helper
+  (/usr/local/bin/techo5-gpu, TECHO5's own): built with only the panfrost driver, EGL, GLES and GBM by
+  tools/linux/build-mesa.sh from https://mesa.freedesktop.org/archive/mesa-26.1.6.tar.xz (its SHA-512 is
+  in the build script). The Show 8 2nd gen's and the Skylight's are unmodified; the other Shows' and the
+  Echo Spot's are built with tools/linux/patches/mesa applied (build-mesa.sh --kbase), a backend for
+  Arm's kbase kernel driver. Patches 0001-0003 are bjakra's, from the sauerkraut5 fork of TECHO5
+  (https://github.com/bjakra/sauerkraut5), under the same MIT License as TECHO5; 0004 and 0005 are TECHO5's.
+  So are, from the same fork and under the same terms, the GPU helper's framebuffer path (EGL
+  surfaceless onto /dev/fb0 on the kbase boards), the tools that check the kbase path on a unit
+  (tools/gpu/kbase) and the --kbase and --cross builds of build-mesa.sh (with
+  tools/linux/mesa-armv7-cross.ini). Most of Mesa is MIT; each source file names its own license, and
   the others it uses are with it in tools/linux/licenses/mesa and, where it is carried,
   /usr/share/licenses/mesa.
 
@@ -602,8 +640,9 @@ Alpine Linux packages
   with the source archives at https://dl-cdn.alpinelinux.org/alpine/v3.24/.
 
 Mesa, https://mesa3d.org (MIT License)
-  The 2nd gen Show 8's root filesystem carries a cut-down Mesa (panfrost, EGL, GLES and GBM) for
-  techo5-gpu (tools/gpu), built unmodified from the Mesa release tools/linux/build-mesa.sh names; its source is
+  Every screen model's root filesystem carries a cut-down Mesa (panfrost, EGL, GLES and GBM) for
+  techo5-gpu (tools/gpu), built from the Mesa release tools/linux/build-mesa.sh names, with the kbase
+  patches in tools/linux/patches/mesa for the MT8163 Shows and the Spot; its source is
   https://archive.mesa3d.org.
 
 echod (dependency)

@@ -126,11 +126,48 @@ func (c cascade) use(s []iirSection) {
 }
 
 func (c cascade) process(x []float32) {
-	for _, f := range c {
-		for i, v := range x {
-			x[i] = f.step(v)
-		}
+	if len(x) == 0 {
+		return
 	}
+	var prev *biquad
+	for _, f := range c {
+		// Skip zero-state identity sections; note this passes -0.0 through unchanged rather than
+		// normalizing -0.0 + 0.0 to +0.0 as a live biquad step would.
+		if f.b0 == 1 && f.b1 == 0 && f.b2 == 0 && f.a1 == 0 && f.a2 == 0 && f.z1 == 0 && f.z2 == 0 {
+			continue
+		}
+		if prev == nil {
+			prev = f
+			continue
+		}
+		runPair(prev, f, x)
+		prev = nil
+	}
+	if prev != nil {
+		prev.run(x)
+	}
+}
+
+// runPair runs two biquad sections in series over x in one memory pass, keeping the float32
+// rounding between them bit-exact to calling step on each section.
+func runPair(a, b *biquad, x []float32) {
+	ab0, ab1, ab2, aa1, aa2 := a.b0, a.b1, a.b2, a.a1, a.a2
+	az1, az2 := a.z1, a.z2
+	bb0, bb1, bb2, ba1, ba2 := b.b0, b.b1, b.b2, b.a1, b.a2
+	bz1, bz2 := b.z1, b.z2
+	for i, v := range x {
+		in1 := float64(v)
+		o1 := ab0*in1 + az1
+		az1 = ab1*in1 - aa1*o1 + az2
+		az2 = ab2*in1 - aa2*o1
+		in2 := float64(float32(o1))
+		o2 := bb0*in2 + bz1
+		bz1 = bb1*in2 - ba1*o2 + bz2
+		bz2 = bb2*in2 - ba2*o2
+		x[i] = float32(o2)
+	}
+	a.z1, a.z2 = az1, az2
+	b.z1, b.z2 = bz1, bz2
 }
 
 func (c cascade) reset() {
@@ -193,6 +230,14 @@ type limits struct {
 		HoldMs      float64 `json:"HoldTime_ms"`
 		ReleaseMs   float64 `json:"ReleaseTime_ms"`
 		Excursion   bool    `json:"Enable Excursion Limiter"`
+
+		// The excursion limiter's (the Echo Dot 4th gen's, blockLimiter): the driver's model as two
+		// biquads, each a1, a2, b0, b1, b2 at 48 kHz, the cone travel a full-scale sample out of the
+		// model stands for, and the travel the cone is held to.
+		Model1      []float64 `json:"BiQuad Coeff1"`
+		Model2      []float64 `json:"BiQuad Coeff2"`
+		FullScaleMM float64   `json:"Excursion_Fullscale_mm"`
+		ThresholdMM float64   `json:"Excursion_Threshold_mm"`
 	}
 
 	// USPD is the full-band ceiling per volume level, nil where the chain does not throttle by volume.
@@ -231,8 +276,10 @@ func readLimits(path string) (limits, error) {
 	case m.Bypass || f.Bypass:
 		// Bypassed limiters under a 17 dB bass lift would put it all on the driver.
 		return limits{}, fmt.Errorf("%s: a limiter asks to be bypassed", path)
-	case f.Excursion:
-		return limits{}, fmt.Errorf("%s: the excursion limiter is on, which we do not have", path)
+	case f.Excursion && !travelModel(f.Model1, f.Model2, f.FullScaleMM, f.ThresholdMM):
+		// Asked for and not there to run: nothing would hold the cone.
+		return limits{}, fmt.Errorf("%s: the excursion limiter is on with models %v and %v, %g mm of %g",
+			path, f.Model1, f.Model2, f.ThresholdMM, f.FullScaleMM)
 	case n < 1 || len(m.Crossovers) != n-1 || len(m.ReleaseMs) != n || len(m.ThresholdDB) != n:
 		return limits{}, fmt.Errorf("%s: %d bands, %d crossovers, %d releases, %d thresholds", path, n,
 			len(m.Crossovers), len(m.ReleaseMs), len(m.ThresholdDB))
@@ -256,6 +303,17 @@ func readLimits(path string) (limits, error) {
 		return limits{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return l, nil
+}
+
+// travelModel is whether an excursion limiter can be made of the file's settings: two stable biquads
+// and a threshold inside the scale.
+func travelModel(m1, m2 []float64, fullMM, limitMM float64) bool {
+	for _, m := range [][]float64{m1, m2} {
+		if len(m) != 5 || math.Abs(m[1]) >= 1 || math.Abs(m[0]) >= 1+m[1] {
+			return false
+		}
+	}
+	return limitMM > 0 && fullMM >= limitMM
 }
 
 // readThrottling reads the two throttling tables where the playback chain names them. A table the
@@ -566,6 +624,9 @@ func (t *Tuning) loadCannoli(dir string) error {
 	l, err := readLimits(filepath.Join(dir, t.set.Limits))
 	if err != nil {
 		return err
+	}
+	if l.Fullband.Excursion && !t.set.VendorDynamics {
+		return fmt.Errorf("asp: %s: the excursion limiter is on, which only the vendor's limiters run", t.set.Limits)
 	}
 	// The volume table goes by the volume EQ's steps, so it has to have as many.
 	if l.USPD != nil && len(l.USPD) != len(t.set.VolEQ) {

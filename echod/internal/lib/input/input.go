@@ -310,8 +310,15 @@ func IsExternalAt(sysRoot, path string) bool {
 	return bus == BusBluetooth || bus == BusUSB
 }
 
+// busTypeAt is the bustype of the event node base (eventN) under sysRoot, or 0 when unread.
 func busTypeAt(sysRoot, base string) uint16 {
-	b, err := os.ReadFile(filepath.Join(sysRoot, "class", "input", base, "device", "id", "bustype"))
+	return busType(filepath.Join(sysRoot, "class", "input", base, "device"))
+}
+
+// busType is the bustype of the input device at dir (/sys/class/input/inputN, which an event node's
+// device is), or 0 when unread.
+func busType(dir string) uint16 {
+	b, err := os.ReadFile(filepath.Join(dir, "id", "bustype"))
 	if err != nil {
 		return 0
 	}
@@ -405,6 +412,34 @@ func hidUniqFromUevent(path string) string {
 		}
 	}
 	return ""
+}
+
+// KeysReported says whether every one of codes is reported by some built-in input device under
+// sysRoot (/sys in use) whose name skip does not refuse: from each device's capabilities/key mask, so
+// before any key is pressed. External USB and Bluetooth devices (a remote, a keyboard, a uhid node) are
+// left out, as IsExternal leaves them out of the buttons: a remote's volume keys are not the device's.
+func KeysReported(sysRoot string, skip func(name string) bool, codes ...uint16) bool {
+	dirs, _ := filepath.Glob(filepath.Join(sysRoot, "class", "input", "input*"))
+	found := map[uint16]bool{}
+	for _, dir := range dirs {
+		if bus := busType(dir); bus == BusUSB || bus == BusBluetooth {
+			continue
+		}
+		name, _ := os.ReadFile(filepath.Join(dir, "name"))
+		if skip != nil && skip(strings.TrimSpace(string(name))) {
+			continue
+		}
+		mask, err := os.ReadFile(filepath.Join(dir, "capabilities", "key"))
+		if err != nil {
+			continue
+		}
+		for _, c := range codes {
+			if capBitSet(string(mask), int(c), strconv.IntSize) {
+				found[c] = true
+			}
+		}
+	}
+	return len(found) == len(codes)
 }
 
 func capBitSet(raw string, bit int, defaultWordBits int) bool {

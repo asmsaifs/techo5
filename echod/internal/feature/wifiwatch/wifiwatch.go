@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/component"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wifi"
 )
@@ -86,6 +88,7 @@ type Watch struct {
 	network      func(context.Context) (ssid string, joined bool)
 	renew        func()
 	held         func() bool // whether a setup or the hotspot holds the link (wifi.Held)
+	streaming    func() bool // whether a phone or computer is streaming to the device now (receiving)
 	hasAddress   func() bool
 	restartDHCP  func()
 
@@ -133,6 +136,7 @@ func New() *Watch {
 		},
 		renew:       wifi.RenewLease,
 		held:        wifi.Held,
+		streaming:   receiving,
 		hasAddress:  wifi.HasAddress,
 		restartDHCP: wifi.RestartDHCP,
 		wait:        firstWait,
@@ -146,6 +150,32 @@ func New() *Watch {
 	}
 	return w
 }
+
+// receiving is whether a track a sender on the network plays here (AirPlay, Spotify Connect, DLNA) is
+// playing now, and sent something audible lately (heardWithin). One paused is not: a sender that paused
+// sends nothing, and says nothing about the link. Nor is one whose sender holds the session open on
+// silence, as a receiver can after its sender's link has gone.
+func receiving() bool {
+	p := media.Get()
+	playing, _ := p.Playing()
+	return playing && overNetwork(p.Receiving()) && heardLately(p.ReceivedAudibleAt(), time.Now())
+}
+
+// heardWithin is how recently a received track has to have sent something audible to count: longer than
+// any quiet passage or gap between songs.
+const heardWithin = time.Minute
+
+// heardLately is whether audio heard at at is recent enough at now.
+func heardLately(at, now time.Time) bool {
+	d := now.Sub(at)
+	return !at.IsZero() && d >= 0 && d < heardWithin // a clock set back makes it look later than now: not heard
+}
+
+// overNetwork is whether the received track named name comes over the network: the receivers' (feature
+// home's Receiver). A phone over Bluetooth (media.BluetoothPrefix) and a video's sound (feature/video)
+// are received tracks too, but say nothing about the Wi-Fi: a phone playing over Bluetooth for hours kept
+// the watchers off for as long.
+func overNetwork(name string) bool { return home.Receiver(name) }
 
 // record puts the link's evidence in the log, which is what a diagnostics download carries: enough
 // to show a rekey was the trigger without anybody having to catch it at the console.
@@ -176,6 +206,12 @@ func (w *Watch) Run(ctx context.Context) error {
 			if w.held != nil && w.held() {
 				// A setup or the sign-in hotspot holds the link: no watcher reassociates under it, which
 				// on a one-channel radio would take the hotspot down too, as the keeper's moves would.
+				continue
+			}
+			if w.streaming != nil && w.streaming() {
+				// A sender reaching the device is the link working, whatever the signs say: a reassociation
+				// now would only cut its stream for seconds, every hour Home Assistant stays away
+				// (techo5-dot#96). The watchers look again once it stops.
 				continue
 			}
 			w.look(ctx)

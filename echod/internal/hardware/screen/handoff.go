@@ -101,6 +101,9 @@ func (d *Device) Yield(uid uint32) (PanelInfo, error) {
 	defer d.yieldMu.Unlock()
 
 	_ = d.settle()
+	// A frame given the GPU ahead is waited for, as Close does: stopping the helper while its job still
+	// runs ends the job's GPU context under it, which can crash kbase on the vendor kernel (gpu.go).
+	_ = d.settleGPU()
 	d.revoked = false
 	if !d.yielded {
 		gpu.SetYielded(true)
@@ -110,6 +113,9 @@ func (d *Device) Yield(uid uint32) (PanelInfo, error) {
 				slog.Warn("screen: could not reset panel color before handoff", "err", err)
 			}
 			d.gpu = nil
+			// No frame is ahead by now: settleGPU above waited for it before the helper was stopped.
+			// Cleared all the same, since nothing can be pending on a helper that is gone.
+			d.gpuPath.ahead = false
 			useLift(nil)
 			d.tintTable = tintTable(d.tint)
 		}
@@ -250,6 +256,9 @@ func (d *Device) Reclaim() {
 			_ = ioctl(d.f.Fd(), fbioBlank, nil)
 		}
 	}
+	// The add-on may have left another of the framebuffer's pages on show: the cores' first frame, if
+	// the GPU is not back at once, goes to one not in view.
+	d.pageOnShow()
 	gpu.SetYielded(false)
 	if d.gpuPath.disp != nil && !d.closing {
 		d.gpuPath.wait = 0
